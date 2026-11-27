@@ -252,7 +252,9 @@ class SubprocessSandbox:
             proc = subprocess.run(
                 list(spec.command), capture_output=True, text=True,
                 timeout=limits.wall_clock_s,
-                env={**os.environ, **spec.env}, preexec_fn=_apply_rlimits(limits),
+                env={**os.environ, **spec.env},
+                # rlimits are POSIX; on Windows subprocess refuses any preexec_fn outright.
+                preexec_fn=_apply_rlimits(limits) if os.name == "posix" else None,
             )
         except subprocess.TimeoutExpired:
             return SandboxResult(SandboxOutcome.TIMEOUT, Evidence(crash_type="timeout"),

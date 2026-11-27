@@ -35,6 +35,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from . import terminal
+
 ENDPOINT = "https://mcp.gawk.dev/api/license-status"
 
 #: Exit codes follow cli.py's own vocabulary: 3 = cannot run (this key does not unlock the
@@ -62,7 +64,7 @@ def read_key_from(rest: list[str]) -> tuple[str | None, int]:
         return key, 0
     if rest:
         return rest[0].strip(), 0
-    if sys.stdin.isatty():
+    if terminal.stdin_is_terminal():
         key = getpass.getpass("Paste your licence key (input hidden): ").strip()
         if not key:
             print("mcpgawk login: no licence key entered. Nothing was saved.", file=sys.stderr)

@@ -1,3 +1,4 @@
+import { programName } from "@gawk/sandbox";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -319,7 +320,7 @@ const MCP_REMOTE_LAUNCHERS = new Set(["npx", "npm", "pnpm", "yarn", "bunx"]);
  * time, since `mcp-remote` re-does its own auth negotiation on every fresh spawn.
  */
 export function isMcpRemoteProxy(server) {
-    const base = (server.command ?? "").split("/").pop() ?? "";
+    const base = programName(server.command ?? "");
     if (!MCP_REMOTE_LAUNCHERS.has(base))
         return false;
     return (server.args ?? []).some((a) => a === "mcp-remote" || a.startsWith("mcp-remote@"));

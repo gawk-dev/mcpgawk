@@ -35,6 +35,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from . import state_home
+
 #: Launchers that proxy to a remote server behind an interactive browser sign-in.
 _WRAPPERS = ("mcp-remote", "mcp_remote")
 
@@ -48,7 +50,7 @@ def _store_dir() -> Path:
     as "no login available". A relocated login reported as no login is the ambiguity rule again:
     the swallowed miss returns a value that reads as a real answer.
     """
-    return Path(os.environ.get("GAWK_OAUTH_STORE") or (Path.home() / ".gawk" / "oauth"))
+    return Path(os.environ.get("GAWK_OAUTH_STORE") or (state_home.gawk_dir() / "oauth"))
 
 
 def wrapped_remote_url(entry: dict[str, Any]) -> str:
@@ -168,7 +170,7 @@ def _auth_needed_path() -> Path:
     is the same defect as the product doing it.
     """
     override = os.environ.get("MCPGAWK_AUTH_NEEDED")
-    return Path(override) if override else Path.home() / ".mcpgawk" / "auth-needed.json"
+    return Path(override) if override else state_home.mcpgawk_dir() / "auth-needed.json"
 
 
 def _signin_aside_path() -> Path:
@@ -189,7 +191,7 @@ def _signin_aside_path() -> Path:
     config.json, auth-needed.json); this one is redirectable from the line it was written.
     """
     override = os.environ.get("MCPGAWK_SIGNIN_ASIDE")
-    return Path(override) if override else Path.home() / ".mcpgawk" / "signin-aside.json"
+    return Path(override) if override else state_home.mcpgawk_dir() / "signin-aside.json"
 
 
 def signin_aside(path: Path | None = None) -> dict[str, str]:

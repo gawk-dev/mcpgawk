@@ -75,7 +75,6 @@ def test_both_documents_are_owner_only(name: str, tmp_path: Path):
     and every tool they expose. `~/.gawk` is 0700, so the parent is today's protection — a mode on
     the file is what survives a copy, a tarball and a change to the parent."""
     import os
-    import stat
 
     from mcpgawk import verify as verify_mod
 
@@ -93,4 +92,6 @@ def test_both_documents_are_owner_only(name: str, tmp_path: Path):
         env={**os.environ, "GAWK_BEHAVIOUR_PROFILE": str(profile)})
     target = tmp_path / name
     assert target.is_file(), f"{name} was not written — this assertion would be vacuous"
-    assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
+    # Unix mode bits where they exist; on Windows that protection is a stated limit for 0.1.95.
+    from test_owner_only_is_a_posix_promise import assert_owner_only
+    assert_owner_only(target)

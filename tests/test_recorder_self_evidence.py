@@ -5,10 +5,9 @@ and `status` renders it loudly. None of it may ever raise into the hook's hot pa
 """
 from __future__ import annotations
 
-import os
-import stat
 
 from mcpgawk import spool
+from test_owner_only_is_a_posix_promise import assert_owner_only
 
 
 def test_append_failure_writes_the_sidecar(tmp_path):
@@ -20,8 +19,8 @@ def test_append_failure_writes_the_sidecar(tmp_path):
     health = spool.recorder_health(path=str(target))
     assert health is not None, "a dropped record must leave self-evidence"
     assert health["ts"] and health["reason"]
-    mode = stat.S_IMODE(os.stat(str(target) + spool.ERR_SUFFIX).st_mode)
-    assert mode == 0o600, "the recorder's own health file follows the 0600 rule"
+    assert_owner_only(str(target) + spool.ERR_SUFFIX,
+                      msg="the recorder's own health file follows the 0600 rule")
 
 
 def test_successful_append_leaves_no_failure_note(tmp_path):

@@ -33,6 +33,8 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from .program_name import program_name
+
 _NPX_LIKE = {"npx", "npm", "pnpm", "yarn", "bunx"}
 _PY_LIKE = {"uvx", "uv", "pipx", "pip", "pip3"}
 _TIMEOUT = 5.0
@@ -96,7 +98,7 @@ def _split_pypi_spec(spec: str) -> tuple[str, str | None]:
 def extract_package(command: str, args: list[str]) -> tuple[str, str] | None:
     """Best-effort: (ecosystem, package-spec) from a stdio launch command. None if unrecognised
     (e.g. a bare local binary) — supply-chain check is skipped, not guessed at."""
-    base = command.rsplit("/", 1)[-1]
+    base = program_name(command)
     tokens = [base, *args]
     if base in _NPX_LIKE:
         for t in tokens[1:]:
@@ -153,7 +155,7 @@ def registry_target(command: str, args: list[str]) -> tuple[str, str] | None:
     stricter sibling of `extract_package`. A 404 is evidence a name does not exist only if what we
     asked about was a name, so a path, a script, `uv run`, `npm run` or a git URL never reaches the
     registry: it returns None ("not recognised") instead of a false "does not exist"."""
-    base = command.rsplit("/", 1)[-1]
+    base = program_name(command)
     rest = list(args)
     if base in _NPX_LIKE:
         if base in {"npm", "pnpm", "yarn"}:

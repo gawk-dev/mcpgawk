@@ -73,7 +73,7 @@ _NETWORK_LIBS = {"httpx", "socket", "urllib", "requests", "aiohttp", "http", "ft
 
 def _toplevel_imports(pyfile: pathlib.Path) -> set[str]:
     """Module-level import roots (function-local imports are separate; we assert on the module surface)."""
-    tree = ast.parse(pyfile.read_text())
+    tree = ast.parse(pyfile.read_text(encoding="utf-8"))
     roots: set[str] = set()
     for node in tree.body:  # top-level only
         if isinstance(node, ast.Import):

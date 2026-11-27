@@ -20,14 +20,16 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { gawkDir } from "./state-home.js";
 const VALIDATE_URL = "https://api.lemonsqueezy.com/v1/licenses/validate";
 const CACHE_FORMAT_VERSION = 2;
 const SIGNING_CONTEXT = "gawk.license-cache.v2";
 const PRODUCT_SALT = "gawk-platform/nativerse-ventures/license-cache-integrity";
 const CACHE_TTL_SECONDS = 24 * 60 * 60;
 const TIMEOUT_MS = 5000;
-export const cachePath = () => process.env.GAWK_LICENSE_CACHE || join(homedir(), ".gawk", "license-cache.json");
-const configPath = () => join(homedir(), ".gawk", "config.json");
+export const cachePath = () => process.env.GAWK_LICENSE_CACHE || join(gawkDir(), "license-cache.json");
+// GAWK_CONFIG first, as on the Python side (gawk_platform/cli.py): this reader used to ignore it.
+const configPath = () => process.env.GAWK_CONFIG || join(gawkDir(), "config.json");
 /**
  * Must match licensing.py::_machine_binding exactly - sha256 of hostname and home directory joined
  * by a NUL byte. Same rationale: no privileged lookups, no MAC address (which changes on VPNs and

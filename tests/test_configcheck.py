@@ -24,6 +24,7 @@ import pytest
 from mcpgawk import cli, fleet, panel
 from mcpgawk.configcheck import CONFIG_KINDS, RISKY_KINDS, SHORT, check
 from mcpgawk.label import _SIGNAL_LEAD, _SIGNAL_LEAD_BY_KIND
+from test_the_suite_env_is_portable import home_env
 
 
 def _claude_desktop_config(home):
@@ -223,7 +224,8 @@ def test_panel_rows_shape_and_severity_mapping():
 def fake_home(tmp_path, monkeypatch):
     """Discovery, history and behaviour all under tmp — the developer's real fleet must never
     reach these assertions (same shape as test_panel_renders_the_truth's `machine`)."""
-    monkeypatch.setenv("HOME", str(tmp_path))
+    for k, v in home_env(tmp_path).items():   # USERPROFILE too on Windows
+        monkeypatch.setenv(k, v)
     monkeypatch.setenv("MCPGAWK_HISTORY", str(tmp_path / "history.json"))
     monkeypatch.setenv("GAWK_BEHAVIOUR_PROFILE", str(tmp_path / "behaviour.json"))
     monkeypatch.setenv("MCPGAWK_NO_UPDATE_CHECK", "1")

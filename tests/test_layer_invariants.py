@@ -267,8 +267,10 @@ def test_the_behaviour_profile_has_one_owner_and_an_override():
     import mcpgawk.panel as panel
 
     src = Path(panel.__file__).read_text(encoding="utf-8")
+    # Since 2026-11-26 the folder comes from state_home.gawk_dir() (MCPGAWK_STATE_HOME), not a
+    # literal ".gawk": either spelling beside the file name counts as a derivation.
     hits = [ln.strip() for ln in src.splitlines()
-            if '".gawk"' in ln and "behaviour.json" in ln]
+            if ('".gawk"' in ln or "gawk_dir()" in ln) and "behaviour.json" in ln]
     assert len(hits) == 1, f"the profile path must be derived in ONE place, found: {hits}"
     assert "def behaviour_profile_path" in src
 

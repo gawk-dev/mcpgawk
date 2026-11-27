@@ -1,5 +1,5 @@
 import type { Candidate, ReproResult, ReproRunner } from "@gawk/oracle";
-import type { EgressRecord, Sandbox } from "@gawk/sandbox";
+import { type EgressRecord, type Sandbox } from "@gawk/sandbox";
 import type { Observation, VulnCheck } from "./checks.js";
 import type { ToolAnnotations } from "./classify.js";
 import { type ExecutorEnvelope } from "./dispatch.js";

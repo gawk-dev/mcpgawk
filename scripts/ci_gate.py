@@ -216,5 +216,20 @@ def _judge(proc, unapproved: list[str], max_tokens: int, fail_on_flagged: bool,
     return 0
 
 
+def _utf8_streams() -> None:
+    """stdout and stderr as UTF-8. A Windows runner's piped stdout is cp1252, which cannot encode
+    the summary's status marks: the gate died on `print(summary)` with a UnicodeEncodeError instead
+    of giving its verdict (Windows CI, 2026-11-25). Only a real stream has `reconfigure`."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError, AttributeError):    # a detached buffer: nothing to change
+            pass
+
+
 if __name__ == "__main__":
+    _utf8_streams()
     raise SystemExit(main())

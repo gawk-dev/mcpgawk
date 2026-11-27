@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from mcpgawk import baseline, history
+from test_the_suite_env_is_portable import POSIX_PATH, child_env
 
 REC = {
     "measured_at": "2026-07-27T10:00:00Z",
@@ -89,7 +90,7 @@ def test_the_cli_emits_the_cross_runtime_shape(store, tmp_path):
     r = subprocess.run(
         [sys.executable, "-m", "mcpgawk.cli", "baseline", "--json"],
         capture_output=True, text=True, timeout=60,
-        env={"PATH": "/usr/bin:/bin", "MCPGAWK_HISTORY": store, "HOME": str(tmp_path)},
+        env={**child_env(tmp_path, path=POSIX_PATH), "MCPGAWK_HISTORY": store},
     )
     assert r.returncode == 0, r.stdout + r.stderr
     data = json.loads(r.stdout)
@@ -102,7 +103,7 @@ def test_asking_for_an_unapproved_server_fails_loudly(store, tmp_path):
     r = subprocess.run(
         [sys.executable, "-m", "mcpgawk.cli", "baseline", "--server", "nope"],
         capture_output=True, text=True, timeout=60,
-        env={"PATH": "/usr/bin:/bin", "MCPGAWK_HISTORY": store, "HOME": str(tmp_path)},
+        env={**child_env(tmp_path, path=POSIX_PATH), "MCPGAWK_HISTORY": store},
     )
     assert r.returncode == 2
     assert "nothing approved" in r.stderr.lower()

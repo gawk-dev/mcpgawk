@@ -205,7 +205,9 @@ def test_degraded_machine_status_says_behavioural_checking_is_unavailable(monkey
     _no_node(monkeypatch)
     out = collect_and_render()
     assert "UNAVAILABLE" in out
-    assert "Node.js" in out and "container runtime" in out, "the WHY must be named"
+    assert "Node.js" in out, "the WHY must be named"
+    # Docker is optional (FOUNDER 2026-09-16): its absence is never the reason, and it is not pushed.
+    assert "container runtime" not in out and "docker" not in out.lower()
     assert "DECLARED surface only" in out, "the weaker remaining guarantee must be stated"
     assert "mcpgawk verify" not in out, \
         "a dead command was offered — verify cannot run on this machine"
@@ -291,3 +293,51 @@ def test_stderr_tail_is_bounded_and_redacted_per_line(tmp_path):
     assert len(parts) == STDERR_LINES_KEPT, "only the tail"
     assert all(len(p) <= 200 for p in parts), "each line capped, not only the whole"
     assert "sk-live-abcdefghijklmnopqrstuvwxyz0123456789" not in detail, "redacted at capture"
+
+
+# ── W3 round 5, 2026-11-25: no Docker is NOT "behavioural checking unavailable" ────────────────────
+# FOUNDER 2026-09-16: the proxy sandbox is the default; Docker is optional and never required or
+# pushed. The Windows laptop (Node, no Docker) had verified its server in the proxy sandbox, and the
+# hook said so, while `status` on the same machine said behavioural checking was UNAVAILABLE.
+
+def _node_but_no_docker(monkeypatch):
+    import shutil as _sh
+
+    from mcpgawk import capability
+
+    real_which = _sh.which
+    monkeypatch.setattr(capability, "find_node", lambda: "/usr/bin/fake-node")
+    monkeypatch.setattr(capability.shutil, "which",
+                        lambda name: None if name == "docker" else real_which(name))
+
+
+def test_node_without_docker_can_run_behavioural_checking(monkeypatch):
+    from mcpgawk import capability
+
+    _node_but_no_docker(monkeypatch)
+    ok, missing = capability.behavioural_checking()
+    assert ok and missing == []
+    assert capability.unavailable_line() is None
+
+
+def test_status_without_docker_does_not_say_unavailable_and_says_what_the_proxy_sees(monkeypatch,
+                                                                                    tmp_path):
+    from mcpgawk.status import collect_and_render
+
+    monkeypatch.setenv("MCPGAWK_HISTORY", str(tmp_path / "history.json"))
+    _node_but_no_docker(monkeypatch)
+    out = collect_and_render()
+    assert "UNAVAILABLE" not in out and "DECLARED surface only" not in out
+    assert "proxy sandbox" in out and "optional" in out, "the narrower containment must still be said"
+
+
+def test_with_docker_there_is_no_containment_note(monkeypatch):
+    import shutil as _sh
+
+    from mcpgawk import capability
+
+    real_which = _sh.which
+    monkeypatch.setattr(capability, "find_node", lambda: "/usr/bin/fake-node")
+    monkeypatch.setattr(capability.shutil, "which",
+                        lambda name: "/usr/bin/fake" if name == "docker" else real_which(name))
+    assert capability.containment_note() is None

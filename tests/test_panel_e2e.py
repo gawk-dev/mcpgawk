@@ -42,6 +42,8 @@ from pathlib import Path
 
 import pytest
 
+from test_the_suite_env_is_portable import home_env
+
 REPO = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
@@ -120,12 +122,15 @@ class Panel:
         }))
 
     def write_fixture(self, description: str) -> None:
-        self.fixture.write_text(FIXTURE_SERVER.replace("@DESCRIPTION@", repr(description)))
+        # utf-8 by name: the source holds a non-ASCII character, and Python reads a source file as
+        # utf-8 whatever the machine's own encoding is.
+        self.fixture.write_text(FIXTURE_SERVER.replace("@DESCRIPTION@", repr(description)),
+                                encoding="utf-8")
 
     def env(self) -> dict[str, str]:
         env = dict(os.environ)
+        env.update(home_env(self.home))     # USERPROFILE too on Windows: HOME alone is not the home
         env.update({
-            "HOME": str(self.home),
             # PREPEND, never replace: the suite's PYTHONPATH carries the CI process-tree emulation
             # (tests/fixtures/ci_ancestry). Replacing it let the panel see the agent that launched
             # pytest and refuse the approve button (measured 2026-11-06, full suite under claude).
@@ -155,7 +160,7 @@ class Panel:
         r = subprocess.run(
             [PYTHON, "-m", "mcpgawk.cli", "scan", "--only", "fixture", "--yes"],
             env=self.env(), cwd=self.work, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", timeout=120)
         assert r.returncode == 0, f"seed scan failed:\n{r.stdout}\n{r.stderr}"
         assert self.history.is_file(), "seed scan recorded nothing"
         approved = self.record()["approved"]
@@ -168,7 +173,7 @@ class Panel:
             self.proc = subprocess.Popen(
                 [PYTHON, "-m", "mcpgawk.cli", "panel", "--port", str(port), "--no-open"],
                 env=self.env(), cwd=self.work, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
             threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
@@ -271,13 +276,13 @@ def panel(tmp_path_factory):
 
 # ---------------------------------------------------------------------------------------------
 def test_bare_url_is_read_only_and_never_leaks_the_token(panel):
-    """The untokened page shows state but carries no controls and no token — the contract the
-    beta page tells testers about, asserted over live HTTP against the shipped entry point."""
+    """The untokened URL is refused (401, no page, no controls, no token) since the 2026-11-22
+    founder decision (W32), asserted over live HTTP against the shipped entry point."""
     status, body = panel.get("/", tokened=False)
-    assert status == 200
+    assert status == 401, f"the bare URL was served ({status})"
     assert panel.token not in body, "the bare page leaked the action token"
     assert 'name="act"' not in body, "the bare page rendered action forms"
-    assert "read-only" in body.lower(), "the honesty banner is missing from the bare page"
+    assert "mcpgawk panel" in body, "the refusal does not say how to open the panel"
     # The tokened page, by contrast, offers actions.
     status, body = panel.get("/")
     assert status == 200
@@ -320,7 +325,7 @@ def test_drift_is_pending_until_approved_via_the_button(panel):
     r = subprocess.run(
         [PYTHON, "-m", "mcpgawk.cli", "scan", "--only", "fixture", "--yes"],
         env=panel.env(), cwd=panel.work, stdin=subprocess.DEVNULL,
-        capture_output=True, text=True, timeout=120)
+        capture_output=True, text=True, encoding="utf-8", timeout=120)
     assert r.returncode == 1, f"a drifted scan must exit 1:\n{r.stdout}\n{r.stderr}"
     rec = panel.record()
     assert len(rec["history"]) > runs_before

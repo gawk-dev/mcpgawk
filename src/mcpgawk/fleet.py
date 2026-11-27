@@ -22,6 +22,7 @@ from .signals import is_instruction_finding
 from .ambient import detect_ambient, summarize
 from .redact import redact_url
 from .probe import _missing_program
+from .program_name import program_name
 
 #: Query-param names whose VALUE is a credential — masked before a URL is ever displayed. A security
 #: tool that renders a live API key in its own fleet view (screenshots, screen-shares) is the wrong
@@ -365,7 +366,8 @@ def skipped_row(name: str, entry: dict[str, Any]) -> FleetRow:
     a failed probe reading CLEAN."""
     # Show the command's BASENAME only: an absolute path to an app bundle's binary is 90 characters
     # of noise that wraps the row and tells the reader nothing they don't know.
-    cmd = (entry.get("command") or "?").rsplit("/", 1)[-1]
+    # program_name, not rsplit("/"): a Windows path has the other separator, and the whole path showed.
+    cmd = program_name(entry.get("command") or "?")
     # Whether the program EXISTS is answerable without launching anything — it is a stat, not an
     # execution — so it is answered even here, where consent to run the server was withheld. This
     # was the whole point: a dangling entry is most likely to be found in a default scan, and

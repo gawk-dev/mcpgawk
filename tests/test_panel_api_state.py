@@ -88,9 +88,9 @@ def test_every_collect_key_is_served_or_withheld_on_purpose():
         assert k not in panel.API_ALLOWED
 
 
-def _serve_in_thread() -> int:
-    """The panel's own server in a thread on a free port (self-contained: this file is public,
-    the fuller harness in test_panel_flow is not)."""
+def _serve_in_thread() -> tuple[int, str]:
+    """The panel's own server in a thread on a free port, and its code (reading needs it, W32,
+    2026-11-22). Self-contained: this file is public, the fuller harness in test_panel_flow is not."""
     import re
     import socket
     import threading
@@ -103,16 +103,18 @@ def _serve_in_thread() -> int:
                      daemon=True).start()
     for _ in range(100):
         time.sleep(0.05)
-        if any(re.search(r"http://127\.0\.0\.1:\d+/\?t=", line) for line in seen):
-            return port
+        m = next((re.search(r"http://127\.0\.0\.1:\d+/\?t=([A-Za-z0-9_\-]+)", line)
+                  for line in seen if "?t=" in line), None)
+        if m:
+            return port, m.group(1)
     raise AssertionError(f"panel did not start; log was {seen!r}")
 
 
 def test_the_route_answers_json(monkeypatch):
     monkeypatch.setattr(panel, "collect", _fixture_state)
-    port = _serve_in_thread()
+    port, token = _serve_in_thread()
     import urllib.request
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=10) as r:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state?t={token}", timeout=10) as r:
         assert r.headers.get("Content-Type", "").startswith("application/json")
         assert r.headers.get("Cache-Control") == "no-store"
         assert r.headers.get("X-Content-Type-Options") == "nosniff"

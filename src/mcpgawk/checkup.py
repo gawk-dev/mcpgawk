@@ -30,6 +30,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import terminal
+
 from . import report
 from .report_redact import clean_text, scrub_paths
 
@@ -217,7 +219,7 @@ def _panel_tabs(outputs: dict[str, str], strict: bool = False) -> Step:
 def _ask(prompt: str, assume_yes: bool) -> bool:
     if assume_yes:
         return True
-    if not sys.stdin.isatty():
+    if not terminal.stdin_is_terminal():
         return False
     try:
         return input(f"{prompt} [y/N] ").strip().lower() in {"y", "yes"}

@@ -45,7 +45,7 @@ needs_slice = pytest.mark.xfail(not _built, strict=True, reason="slice not built
 
 
 def _src(path: Path) -> str:
-    return path.read_text() if path.exists() else ""
+    return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
 def _calls_security_with(src: str, verb: str) -> bool:
@@ -163,6 +163,8 @@ def test_configcheck_treats_a_keychain_reference_as_the_right_pattern_today():
 
 # --- 6. testable without the keychain ----------------------------------------------------------
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no macOS Keychain and no `security` "
+                                              "program for a test to reach")
 @needs_slice
 def test_the_default_resolver_calls_only_the_shim_and_is_refused_here(_never_the_real_keychain):
     inject = importlib.import_module("mcpgawk.inject")

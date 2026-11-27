@@ -34,6 +34,7 @@ import pytest
 
 from mcpgawk import cli, history
 from mcpgawk.probe import ServerSnapshot
+from test_the_suite_env_is_portable import home_env
 
 FIXTURE = Path(__file__).parent / "fixtures" / "toy_http_mcp_server.py"
 QUIET = ServerSnapshot(name="notes", transport="http", protocol_version=None,
@@ -334,7 +335,8 @@ def test_a_sign_in_wall_is_not_offered_a_retry(home, capsys, monkeypatch):
 
 def _child_env(home) -> dict:
     env = {k: v for k, v in os.environ.items() if k not in history.AGENT_ENV_MARKERS}
-    env.update(HOME=str(home / "home"), MCPGAWK_NO_UPDATE_CHECK="1",
+    env.update(home_env(home / "home"))     # USERPROFILE too on Windows
+    env.update(MCPGAWK_NO_UPDATE_CHECK="1",
                MCPGAWK_HISTORY=str(home / "history.json"), MCPGAWK_TEST_ANCESTRY="")
     return env
 
@@ -342,7 +344,8 @@ def _child_env(home) -> dict:
 def test_a_closed_port_with_no_terminal_exits_1_without_asking(home):
     url = f"http://127.0.0.1:{_free_port()}/mcp"
     r = subprocess.run([sys.executable, "-m", "mcpgawk", "scan", "--http", url],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", timeout=60,
                        env=_child_env(home))
     assert "What next?" not in r.stdout + r.stderr
     assert "nothing is listening" in r.stdout + r.stderr

@@ -77,6 +77,15 @@ def agents_on_this_machine(entries: dict[str, Any] | None) -> dict[str, int]:
     return counts
 
 
+def account_connectors(home=None, exclude=None) -> dict[str, int]:
+    """{client: count} of claude.ai account connectors (discover.detect_unscannable): no local
+    endpoint, so never scanned, but Claude Code's hook sees their calls. Without them a
+    connectors-only Claude Code user was told "No MCP-using agents found" (W14, 2026-11-21)."""
+    from .discover import detect_unscannable
+    n = sum(1 for f in detect_unscannable(home, exclude=exclude) if f.get("kind") == "account-hosted")
+    return {"claude-code": n} if n else {}
+
+
 def hook_health_by_client() -> dict[str, str]:
     """{client id: "absent"|"broken"|"ok"} — asked of EACH agent's own config.
 
@@ -118,6 +127,142 @@ REFUSE_WORDS = {
     "some": "the guard hook refuses calls to them where it is installed",
     "none": "no guard hook is installed here to refuse calls to them (run `mcpgawk` to add it)",
 }
+
+
+def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors: int,
+             approved: int, by_name: int = 0, error: str | None = None,
+             copy: str | None = None, org_untrusted: str | None = None,
+             builtins: bool = False) -> str:
+    """What a running guard hook DOES with this agent's MCP calls, in the hook's own terms.
+
+    THE ROW FOLLOWS THE HOOK, NOT THE STORE. Until 0.1.95 this row was worded from the store alone
+    ("no server has an approved baseline yet, so calls are seen and logged, not checked") while the
+    hook, since W1 class G, HOLDS every call to a server no person approved, and every claude.ai
+    connector not allowed by name. Measured 2026-11-26 on the 0.1.95 candidate: the hook denied the
+    call and this row said it was not checked; with a verify profile and nothing approved, it said
+    "every MCP call checked against your baseline" when there was no baseline. Each wording below is
+    the hook's own outcome for that state, and tests/test_status_says_what_the_hook_does.py runs the
+    real hook in each one.
+
+    `mode` is guard_hook's own answer (`_machine_mode_detail`); None is read as personal (callers
+    that render without collecting). `approved` counts only servers whose approval the hook accepts
+    (on a locked machine, signed ones). `by_name` counts servers allowed by name only, which pass
+    with their tools not checked. `copy` is the hook's own cause when its copy of the approvals is
+    stale or unreadable (every server is then held); `org_untrusted` why an organisation anchor
+    cannot be trusted (everything held). `builtins`: this agent's hook also sees Claude Desktop's
+    own tools (guard_hook.AGENT_BUILTIN_SERVERS), which pass and are not MCP servers, so a "held"
+    claim names them as the exception. No approval command is named: an agent can read this screen,
+    and the hook's own message to the person names the step."""
+    if error:
+        return (f"hook running; status could not read what the hook checks here ({error}), so it "
+                f"cannot say which calls pass")
+    if mode == "organisation":
+        if org_untrusted:
+            return (f"hook running; this machine's organisation anchor cannot be trusted "
+                    f"({org_untrusted}), so every call to an MCP server is held until your "
+                    f"administrator repairs it")
+        # guard_hook._decide_org: the signed list decides; a developer cannot approve here.
+        return ("hook running; this machine follows your organisation's signed list: a server not "
+                "on it is held until your administrator approves it")
+    if mode == "undecidable":
+        why = f" ({mode_why})" if mode_why else ""
+        return (f"hook running; it cannot tell how this machine is set up{why}, so every MCP call "
+                f"is held until your administrator repairs it")
+    if copy:
+        # NOT_APPROVED_PERSON["copy"]: every server is held, built-ins too (they need a fresh copy).
+        return (f"hook running; {copy}, so every call to an MCP server is held until you run "
+                f"`mcpgawk scan` in your own terminal to rebuild it (that approves nothing)")
+    named = (f"; {by_name} server(s) allowed by name pass, their tools not checked"
+             if by_name else "")
+    held = ("every call to an MCP server is held"
+            + (" (Claude Desktop's own tools are not)" if builtins else ""))
+    if servers == 0 and connectors:
+        return ("hook running; a call to a claude.ai connector is held until you allow that "
+                "connector by name in your own terminal (its tools are then not checked)" + named)
+    if servers == 0:
+        return "hook running; no MCP server is configured for this agent yet" + named
+    if approved == 0:
+        if mode == "locked":
+            return ("hook running; this machine is locked and no server has an approval signed "
+                    f"with your passphrase, so {held} until you approve one in your own "
+                    "terminal" + named)
+        return (f"hook running; no server is approved yet, so {held} until you run `mcpgawk` in "
+                "your own terminal to scan your servers and approve them" + named)
+    # Since B4 the hook checks the DECLARED surface and, where verify has recorded observations,
+    # OBSERVED behaviour: say both, or the stronger free tier reads as if it did not exist.
+    return ("every call to an MCP server checked against your baseline + observed behaviour "
+            "(where recorded)" + named)
+
+
+def runtime_facts(store: dict | None, covered: "Iterable[str]" = (),
+                  store_path: "str | Path | None" = None) -> dict:
+    """The facts `on_words` needs, read by the hook's own rules:
+      * the machine's mode: `guard_hook._machine_mode_detail`, the hook's own answer;
+      * the approved servers the hook will ACCEPT. Personal: a baseline a person stands behind
+        (history.VOUCHED_ORIGINS, which the hook mirrors as PERSON_ORIGINS); a first sighting is
+        held (class G) even though `at_approved_baseline` lists it. Locked: a valid signature
+        (`history.signature_state`); an approval from before the lock is refused;
+      * the servers allowed by name only, which pass unchecked (locked: signed ones only).
+    If any of it cannot be read, `facts_error` says so and the row claims neither "held" nor
+    "checked": a swallowed error must never read as a plausible answer (cross-check 2026-11-27:
+    a NameError here rendered "0 allowed by name" beside a name-only server the hook passed).
+
+    STATED LIMIT: the hook's store is `guard_hook.history_path()` as THIS process resolves it. The
+    installed hook, under -E, drops every MCPGAWK_*/GAWK_* variable and takes HOME from the account
+    database (guard_hook.py, the isolated start). The two agree in every documented case (a normal
+    HOME, with or without MCPGAWK_STATE_HOME, which the hook never reads). They differ only under
+    the undocumented MCPGAWK_HISTORY override or a HOME that is not the account's own; there the row
+    describes the overridden store. The test suite models the hook with that very override."""
+    from . import history
+    covered = list(covered)
+    facts: dict = {"machine_mode": None, "machine_mode_why": None, "name_only_total": 0,
+                   "usable_total": 0, "facts_error": None, "copy_problem": None,
+                   "org_untrusted": None}
+    try:
+        from . import guard_hook
+        mode, why = guard_hook._machine_mode_detail()
+        facts["machine_mode"], facts["machine_mode_why"] = mode, why
+        if mode == "organisation":
+            from . import org_trust
+            anchor = org_trust.read_org_anchor()
+            if anchor.status != "trusted":         # guard_hook: an untrusted one holds everything
+                facts["org_untrusted"] = anchor.why or anchor.status
+            return facts
+        if mode != "personal" and mode != "locked":
+            return facts
+        # THE STORE THE HOOK READS, which is not always the one this screen shows: the hook never
+        # follows MCPGAWK_STATE_HOME (round 10, 2026-11-26), so with it set the row must describe
+        # the approvals in the person's own home, where the hook checks every call.
+        hook_path = Path(guard_hook.history_path())
+        if store_path is not None and hook_path != Path(store_path):
+            from .protect import at_approved_baseline
+            store, problem = history.load_checked(str(hook_path))
+            if problem:
+                raise RuntimeError("the hook's own store cannot be read")
+            covered = at_approved_baseline(store)
+        # The hook's own verdict on its copy of the approvals: stale or unreadable holds every
+        # server (NOT_APPROVED_PERSON["copy"]). Asked through the hook's reader, never re-derived.
+        _rec, note, _refuse, _others = guard_hook._lookup("mcpgawk-status-probe", hook_path)
+        facts["copy_problem"] = guard_hook._unreadable_cause(note)
+        if store is None:
+            return facts
+        by_name = history.name_only_approvals(store)
+        if mode == "locked":
+            # A VALID signature, not "not listed by needs_signature": that lists only entries with
+            # an approved record, so a first sighting (refused when locked) slipped through it.
+            from . import approval_lock as al
+            usable = [k for k in covered if history.signature_state(store, k) == "valid"]
+            pub = al.trusted_public_key()
+            by_name = {n: v for n, v in by_name.items()
+                       if pub and al.verify(pub, al.name_only_payload(n, v.get("approved_at")),
+                                            v.get("sig"))}
+        else:
+            usable = [k for k in covered
+                      if history.baseline_origin(store, k) in history.VOUCHED_ORIGINS]
+        facts["usable_total"], facts["name_only_total"] = len(usable), len(by_name)
+    except Exception as exc:                       # noqa: BLE001 - said, never a plausible number
+        facts["facts_error"] = type(exc).__name__
+    return facts
 
 
 #: What "keep" / "not yet" leaves behind, said by the same three states.
@@ -188,10 +333,16 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            behaviour_tools: int | None, enforce_available: bool,
            last_activity: str | None, activity: dict | None = None,
            muted_total: int = 0, behavioural_unavailable: str | None = None,
+           behavioural_note: str | None = None,
            monitor_open: int | None = None, baseline_error: str | None = None,
            agents_error: str | None = None, unprotected: str | None = None,
            appeared: dict | None = None, appeared_since: str | None = None,
-           appeared_states: dict | None = None, appeared_error: str | None = None) -> str:
+           appeared_states: dict | None = None, appeared_error: str | None = None,
+           hook_problems: dict | None = None, connectors: dict | None = None,
+           machine_mode: str | None = None, machine_mode_why: str | None = None,
+           name_only_total: int = 0, usable_total: int | None = None,
+           facts_error: str | None = None, copy_problem: str | None = None,
+           org_untrusted: str | None = None) -> str:
     """The whole picture, ordered by what the reader must act on.
 
     `behaviour_tools is None` means "no profile" — distinct from 0, which would mean a profile that
@@ -203,6 +354,14 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
     protected?" must say NO, loudly, rather than showing the hooks as if they still guarded.
     """
     out: list[str] = ["", "  RUNTIME CHECKING"]
+    # Round 10 on the Windows laptop (2026-11-26): with MCPGAWK_STATE_HOME set this screen showed
+    # the moved store ("no server has an approved baseline yet") while the installed hook, which
+    # ignores the variable by design, went on checking against the real one. Say which is which.
+    root = os.environ.get("MCPGAWK_STATE_HOME")
+    if root:
+        out.append(f"      ⚠ MCPGAWK_STATE_HOME is set: this shows the state under {os.path.abspath(root)}.")
+        out.append("      Your agents' hook does not follow it: it checks every call against the "
+                   "approvals in your own home.")
     if unprotected:
         out.append("      ⚠ UNPROTECTED — your trial has "
                    + ("ended" if unprotected == "ended" else "ended (the grant is still valid)")
@@ -210,6 +369,9 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         out.append("      Your agents still work; they are not protected. Subscribe at "
                    "https://mcp.gawk.dev/pricing.html, or `mcpgawk enforce uninstall` to remove it.")
 
+    connectors = {c: n for c, n in (connectors or {}).items() if isinstance(n, int) and n > 0}
+    if connectors and not agents_error:
+        agents = {**{c: 0 for c in connectors}, **agents}
     if not agents:
         if agents_error:
             out.append(f"      Agent discovery FAILED ({agents_error}) — whether anything on this")
@@ -222,23 +384,51 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
     for client, count in sorted(agents.items(), key=lambda kv: -kv[1]):
         name = _label(client)
         health = hook_health.get(client, "absent")
-        if client in HOOK_CAPABLE and health == "ok":
-            # Since B4 the hook checks the DECLARED surface and, where verify has recorded
-            # observations, OBSERVED behaviour — say both, or the stronger free tier reads as
-            # if it did not exist (the old wording pre-dated Task 0's answer).
-            out.append(f"      {name:<{width}}  ON   every MCP call checked against your baseline "
-                       f"+ observed behaviour (where recorded)")
+        if client in HOOK_CAPABLE and health == "ok" and baseline_error:
+            # The store cannot be read (laptop, 2026-11-26: an elevated run had left it closed to
+            # the user). The hook then HOLDS: it cannot show that a server is approved. Saying
+            # "seen and logged, not checked" here contradicted the deny the agent had just got.
+            out.append(f"      {name:<{width}}  ON   hook running; your approved baseline cannot be "
+                       f"read here, so this cannot say what is checked. The hook holds any "
+                       f"server it cannot show is approved")
+        elif client in HOOK_CAPABLE and health == "ok":
+            # What the hook DOES with this agent's calls (on_words). W18 (2026-11-22) stopped this
+            # row claiming "checked" with nothing approved; its replacement, "seen and logged, not
+            # checked", became false when class G made the hook hold those calls.
+            words = on_words(mode=machine_mode, mode_why=machine_mode_why, servers=count,
+                             connectors=connectors.get(client, 0),
+                             approved=baseline_total if usable_total is None else usable_total,
+                             by_name=name_only_total, error=facts_error, copy=copy_problem,
+                             org_untrusted=org_untrusted, builtins=client == "claude-code")
+            out.append(f"      {name:<{width}}  ON   {words}")
+        elif client in HOOK_CAPABLE and health == "broken" and (hook_problems or {}).get(
+                f"{client}:stale"):
+            # Runs and checks, but its fail-closed setting or launcher is not what this machine's
+            # mode needs, or it predates `-I` (W1 class C). Not "cannot run", not "unchecked".
+            out.append(f"      {name:<{width}}  BROKEN  hook runs but is not set up for this "
+                       f"machine; {hook_problems[f'{client}:stale']}")
+        elif client in HOOK_CAPABLE and health == "broken" and (hook_problems or {}).get(client):
+            # Runnable, but the organisation's managed settings tell the agent to ignore it
+            # (2026-11-21). Not "repair it": `guard install` cannot change an admin's policy.
+            out.append(f"      {name:<{width}}  BROKEN  hook installed but not run — {count} "
+                       f"server(s) going UNCHECKED; {hook_problems[client]}")
         elif client in HOOK_CAPABLE and health == "broken":
             # Configured but unrunnable. This must NOT read as ON (nothing is checked) and must
             # NOT read as OFF (the user did install it, and `run mcpgawk` is not the fix).
             out.append(f"      {name:<{width}}  BROKEN  hook installed but cannot run — "
                        f"{count} server(s) going UNCHECKED; `mcpgawk guard install` repairs it")
         elif client in HOOK_CAPABLE:
-            out.append(f"      {name:<{width}}  OFF  {count} server(s) unchecked — run `mcpgawk`")
+            out.append(f"      {name:<{width}}  OFF  " + (f"{count} server(s) unchecked" if count
+                                                             else "hook not installed")
+                       + " — run `mcpgawk`")
         else:
             # The honest one. Saying nothing here is how a gap becomes a belief of safety.
             out.append(f"      {name:<{width}}  --   no hook point; {count} server(s) reachable "
                        f"without a check")
+        if connectors.get(client):
+            n = connectors[client]
+            out.append(f"      {'':<{width}}  plus {n} claude.ai connector(s) in your Anthropic "
+                       f"account: named, not measured (no local endpoint to scan)")
     # EACH AGENT'S OWN HOOK FILE, and only where that agent has one. One path — Claude Code's
     # settings.json — was printed whenever ANY agent had a hook, so a Cursor-only machine read
     # "hook: ~/.claude/settings.json", a file that did not exist (e2e, 2026-10-05). A bare Path is
@@ -270,6 +460,10 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         out.append("      server author chooses.            mcpgawk verify  (records what they DO)")
     else:
         out.append(f"      {behaviour_tools} tool(s) with observed behaviour from verify")
+    if behavioural_note and not behavioural_unavailable:
+        # No warning mark: the proxy sandbox is the default, working as designed (FOUNDER
+        # 2026-09-16). What it does not contain is still said.
+        out.append(f"      {behavioural_note}")
     if muted_total:
         # Suppression must stay a countable, visible decision — a mute the user forgot about is a
         # blind spot they chose once and inherit forever unless something keeps saying so.
@@ -350,13 +544,27 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                        "(written before the distinction existed)")
         else:
             out.append(f"      {checked} actually checked against a baseline")
+        by_all = activity.get("window_deferred_by_server") or {}
+        to_connectors = sum(v for k, v in by_all.items()
+                            if isinstance(k, str) and k.startswith("claude_ai_") and isinstance(v, int))
+        try:
+            from .guard_hook import AGENT_BUILTIN_SERVERS as _builtins
+        except Exception:                          # noqa: BLE001 - a missing line, not a verdict
+            _builtins = frozenset()
+        # Claude Desktop's own tools: logged by builds before the hook stopped treating them as
+        # servers (W6), and still logged on locked machines. No scan covers them either.
+        to_builtins = sum(v for k, v in by_all.items() if k in _builtins and isinstance(v, int))
+        # The scan advice only where a scan could help (laptop round 4, 2026-11-22).
+        only_connectors = bool(by_all) and to_connectors + to_builtins == sum(
+            v for v in by_all.values() if isinstance(v, int))
         if deferred:
             # The usual cause is a server never approved on this machine; a stale copy of the
             # baselines is the rarer one (audit 2026-11-10, item I). Lifetime count kept, with
             # what is true NOW beside it — never instead of it (spool.read summary).
             out.append(f"      ⚠ {deferred} call(s) NOT checked — the guard had nothing to check "
                        f"them against (a server not approved on this machine, or a baseline copy "
-                       f"that was out of date) and let them through. Run `mcpgawk scan`.")
+                       f"that was out of date) and let them through."
+                       + ("" if only_connectors else " Run `mcpgawk scan`."))
             w = activity.get("window_deferred")
             if isinstance(w, int):
                 days = activity.get("window_days") or 7
@@ -364,6 +572,14 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                 top = ", ".join(f"{k} ({v})" for k, v in list(by.items())[:5])
                 out.append(f"        {w} in the last {days} days"
                            + (f": {top}" if w and top else ""))
+                if to_builtins:
+                    out.append(f"        {to_builtins} of them were Claude Desktop's own built-in "
+                               f"tools, which are not MCP servers you configured")
+                if to_connectors:
+                    # claude.ai connectors run in the person's Anthropic account: scan lists them
+                    # as not scannable, so no scan will ever check these (laptop, 2026-11-22).
+                    out.append(f"        {to_connectors} of them went to claude.ai connectors, which "
+                               f"run in your Anthropic account and cannot be scanned or checked")
         denied = activity.get("denied") or 0
         out.append(f"      {denied} denied" if denied else "      none denied")
         no_session = activity.get("no_session") or 0
@@ -438,6 +654,9 @@ def collect() -> dict:
         from .protect import at_approved_baseline
         _covered = at_approved_baseline(store, pending_keys)
         baseline_total = len(_covered)
+        # What the hook will do with a call, by its own rules (on_words reads these).
+        runtime = runtime_facts(None if baseline_error else store, _covered,
+                                store_path=history.default_path())
         # The words follow the records' origins — history's one rule, shared with the bare
         # run's Protected line and the panel's See step (2026-10-09).
         baseline_words = history.at_baseline_words_for(store, _covered)
@@ -452,6 +671,7 @@ def collect() -> dict:
         baseline_words = None
         baseline_error = f"{type(exc).__name__}: {exc}"
         store = None
+        runtime = runtime_facts(None)
 
     # APPEARED — the one helper the scan and the panel use, over the same store and discovery.
     appeared: dict = {}
@@ -525,7 +745,8 @@ def collect() -> dict:
         from pathlib import Path as _P
 
         import sqlite3
-        db = os.environ.get("GAWK_MONITOR_DB") or str(_P.home() / ".gawk" / "monitor.db")
+        from . import state_home as _state_home
+        db = os.environ.get("GAWK_MONITOR_DB") or str(_state_home.gawk_dir() / "monitor.db")
         if _P(db).is_file():
             # READ-ONLY, deliberately, and NOT through SqliteMonitorStore. This module's contract
             # is that it opens stores and never writes them; the store class applies schema
@@ -557,12 +778,36 @@ def collect() -> dict:
         activity = None
 
     try:
-        from .capability import unavailable_line
+        from .capability import containment_note, unavailable_line
         behavioural_unavailable = unavailable_line()
+        behavioural_note = containment_note()
     except Exception:                              # noqa: BLE001
         behavioural_unavailable = None
+        behavioural_note = None
 
-    return dict(hook_health=hook_health, guard_path=guard_path, agents=agents,
+    hook_problems: dict[str, str] = {}
+    try:
+        from . import guard as _guard
+        from .agents import ADAPTERS as _ADAPTERS
+        for _k, _a in _ADAPTERS.items():
+            if hook_health.get(_k) == "broken":
+                _why = _guard.hook_problem_for(_a)
+                if _why:
+                    hook_problems[_k] = _why
+                elif _guard.configured_commands(_a) and all(
+                        _guard._still_runs(c) for c in _guard.configured_commands(_a)):
+                    # Runs, but not as this machine's mode needs (W1 class C): never "cannot run".
+                    _stale = _guard.stale_problem_for(_a)
+                    if _stale:
+                        hook_problems[f"{_k}:stale"] = _stale
+    except Exception:                              # noqa: BLE001
+        hook_problems = {}
+    try:
+        connectors = account_connectors(exclude={str(k) for k in (entries or {})}) if not agents_error else {}
+    except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
+        connectors = {}
+    return dict(hook_health=hook_health, hook_problems=hook_problems, guard_path=guard_path, agents=agents,
+                connectors=connectors,
                   agents_error=agents_error,
                   baseline_total=baseline_total, baseline_words=baseline_words,
                   pending=pending, pending_keys=pending_keys, pending_queued=pending_queued,
@@ -570,15 +815,84 @@ def collect() -> dict:
                   behaviour_tools=behaviour_tools, enforce_available=enforce_available,
                   last_activity=last_activity, activity=activity, muted_total=muted_total,
                   behavioural_unavailable=behavioural_unavailable,
+                  behavioural_note=behavioural_note,
                   monitor_open=monitor_open, unprotected=unprotected,
                   appeared=appeared, appeared_since=appeared_since,
-                  appeared_states=appeared_states, appeared_error=appeared_error)
+                  appeared_states=appeared_states, appeared_error=appeared_error,
+                  **runtime)
 
 
 def collect_and_render() -> str:
     """Gather from every store and render — the text face of `collect()`."""
-    return render(**collect())
+    # BEFORE collecting: a hook a person installed and something else removed is put back first,
+    # so the lines below describe the machine as it now is, and the put-back is said (hook_watch).
+    notes: list[str] = []
+    try:
+        from . import hook_watch
+        notes = [w["message"] for w in hook_watch.watch_all()]
+        if notes:
+            from . import hook_job
+            job = hook_job.status()
+            windows = hook_job._platform().startswith("win")
+            if job == "absent":
+                # The command that adds it. On Windows mcpgawk adds the task itself (FOUNDER
+                # 2026-11-27 "go with a") and refuses from an administrator window, so the window
+                # is named here too. Said once (round 11 found the instruction said twice).
+                manual = hook_job.setup_words()
+                notes.append("This is checked only when you run `mcpgawk status` or have the panel "
+                             "open. " + (WINDOWS_ADD if windows else
+                                         f"To check every 15 minutes: {manual}" if manual else
+                                         "To check every 15 minutes, run `mcpgawk guard watch "
+                                         "--install`."))
+            elif job == "broken":
+                failing = hook_job.windows_failing_words() if windows else None
+                notes.append(("Background check: " + failing) if failing else
+                             "The 15-minute background check points at a Python that no longer "
+                             "exists. Run `mcpgawk guard watch --install` to fix it.")
+    except Exception:                              # noqa: BLE001 - status must still print
+        notes = []
+    try:
+        from . import org_send
+        said = org_send.notice()
+        if said:
+            notes.append(said)
+    except Exception:                              # noqa: BLE001 - status must still print
+        pass
+    # W1 class H, H1 (FOUNDER 2026-11-24): a personal machine is pointed at `approvals lock`.
+    from .lock_hint import lock_hint
+    hint = lock_hint()
+    if hint:
+        notes.append(hint)
+    collected = collect()
+    # NO CHECK SET UP (row 6, FOUNDER 2026-11-27): said whenever a hook is installed and no check
+    # is, where mcpgawk cannot add one here, and always on Windows: there the person may have said
+    # yes from an administrator window, where it is refused, and then run status from another.
+    try:
+        from . import hook_job
+        manual = hook_job.setup_words()
+        windows = hook_job._platform().startswith("win")
+        installed = any(h in ("ok", "broken") for h in (collected.get("hook_health") or {}).values())
+        said = any(hook_job.WINDOWS_TASK in n or "background check" in n for n in notes)
+        if (manual or windows) and installed and not said:
+            state = hook_job.status()
+            if state == "absent":
+                notes.append("No background check is set up, so a hook something else removes is "
+                             "put back only when you run `mcpgawk status` or have the panel open. "
+                             + (WINDOWS_ADD if windows else manual))
+            elif state == "broken" and windows:
+                # Round 11: the task existed and failed on every run, and status said nothing.
+                failing = hook_job.windows_failing_words()
+                if failing:
+                    notes.append("Background check: " + failing)
+    except Exception:                              # noqa: BLE001 - status must still print
+        pass
+    text = render(**collected)
+    return text + ("\n\n" + "\n".join(f"  ! {n}" for n in notes) if notes else "")
 
+
+#: How a missing check is added on Windows: mcpgawk adds the task itself, from an ordinary window.
+WINDOWS_ADD = ("To check every 15 minutes, run `mcpgawk guard watch --install` in an ordinary window "
+               "(not Run as administrator).")
 
 STATUS_SCHEMA = "gawk.status/1"
 

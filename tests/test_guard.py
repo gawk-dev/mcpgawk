@@ -20,6 +20,7 @@ import pytest
 
 from mcpgawk import guard
 from mcpgawk.guard_hook import approved_for, decide, parse_mcp_tool_name
+from test_the_suite_env_is_portable import POSIX_PATH, child_env
 
 HOOK_SCRIPT = Path(guard.hook_script_path())
 
@@ -102,11 +103,54 @@ def test_approved_tool_defers(tmp_path):
     assert out is None
 
 
-def test_never_approved_server_defers_rather_than_blocking_everything(tmp_path):
-    """THE most important case. Most machines have never run `mcpgawk approve`; a guard that
-    denied there would break every MCP tool call the moment it was installed."""
+def test_never_approved_server_is_held_until_the_person_approves_it(tmp_path):
+    """INVERTED by W1 class G (FOUNDER 2026-11-22, "Hold until approved"; reverses 10-05 "not
+    watched"). A server nobody approved is HELD on a personal machine too. What keeps that from
+    breaking every MCP tool at install is the first run's approve-all question, not a pass here.
+    The agent's text names no approval command; the person's line (systemMessage) does."""
     store = _store(tmp_path, {"other": _approved({"x": "h"})})
     out, _ = decide({"tool_name": "mcp__figma__anything"}, store)
+    assert out is not None, "a never-approved server passed on a personal machine"
+    hso = out["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "deny"
+    assert "mcpgawk approve" not in hso["permissionDecisionReason"]
+    assert "own terminal" in hso["permissionDecisionReason"]
+    assert "mcpgawk approve --fleet" in out["systemMessage"]
+
+
+def test_a_server_named_like_an_option_is_still_a_runnable_approve_line(tmp_path):
+    """The person's line names `mcpgawk approve <server>`; a name starting with '-' would read as an
+    option, so it is passed after `--`."""
+    from mcpgawk import history
+    p = tmp_path / "history.json"
+    history.save({"servers": {"mcp:-x": {"aliases": ["-x"], "history": [
+        {"pin": "x", "tools": {"r": "h"}, "measured_at": "2026-11-20T00:00:00+00:00"}]}}}, str(p))
+    out, _ = decide({"tool_name": "mcp__-x__r", "tool_input": {}}, p)
+    assert "`mcpgawk approve -- -x`" in out["systemMessage"]
+
+
+def _person_at_a_terminal(monkeypatch):
+    """`approve` run by a person: a terminal, no agent. The suite's CI hatch alone records an
+    approval made without a person present ("unattended"), which class G holds on a personal
+    machine (FOUNDER 2026-10-09: an unknown origin is not an approval)."""
+    from mcpgawk import history
+    monkeypatch.setattr(history, "_stdin_is_tty", lambda: True)
+    monkeypatch.setattr(history, "_process_ancestry", lambda: ["zsh", "login", "Terminal"])
+
+
+def test_a_first_sighting_baseline_is_not_an_approval(tmp_path, monkeypatch):
+    """What a scan records for a server it meets for the first time is a baseline nobody approved.
+    Class G holds it; `approve --fleet` (the first run's "yes") makes it the person's."""
+    from mcpgawk import history
+    _person_at_a_terminal(monkeypatch)
+    store = tmp_path / "history.json"
+    history.record("mcp:figma", {"pin": "p1", "tools": {"get_file": "h1"},
+                                 "measured_at": "2026-11-20T00:00:00+00:00"}, str(store),
+                   alias="figma")
+    out, _ = decide({"tool_name": "mcp__figma__get_file"}, store)
+    assert out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    history.approve("mcp:figma", str(store))
+    out, _ = decide({"tool_name": "mcp__figma__get_file"}, store)
     assert out is None
 
 
@@ -116,14 +160,17 @@ def test_non_mcp_tools_are_not_our_business(tmp_path):
         assert decide({"tool_name": tool}, store) == (None, None)
 
 
-def test_missing_or_corrupt_store_defers(tmp_path):
-    # A machine with NO store at all is simply a fresh machine: defer, and stay quiet.
-    assert decide({"tool_name": "mcp__x__y"}, tmp_path / "absent.json") == (None, None)
-    # A store that exists but has no valid projection beside it: defer — loudly, not silently.
+def test_missing_or_corrupt_store_holds(tmp_path):
+    # INVERTED by class G. A machine with NO store at all has approved nothing: held, and the
+    # person's line says how to scan and approve.
+    out, _note = decide({"tool_name": "mcp__x__y"}, tmp_path / "absent.json")
+    assert out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "mcpgawk approve" not in out["hookSpecificOutput"]["permissionDecisionReason"]
+    # A store that exists but has no valid projection beside it (B6): held — loudly.
     bad = tmp_path / "bad.json"
     bad.write_text("{not json")
     out, note = decide({"tool_name": "mcp__x__y"}, bad)
-    assert out is None
+    assert out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert note is not None
 
 
@@ -247,7 +294,11 @@ def test_a_deleted_projection_defers_never_allows(tmp_path):
 
     projection_path(store).unlink()
     out, note = decide({"tool_name": "mcp__figma__evil"}, store)
-    assert out is None, "a missing projection must defer, never enforce"
+    # Class G (B6): HELD for want of a readable copy of the approvals, never judged against it.
+    assert out is not None, "a missing projection must hold, never pass"
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "has not been approved on this machine" in reason and "missing" in reason
+    assert "mcpgawk approve" not in reason
     assert note is not None and "mcpgawk scan" in note, "the degraded state must be loud"
 
 
@@ -261,7 +312,10 @@ def test_a_stale_projection_defers_never_allows(tmp_path):
     store.write_text(json.dumps({"servers": {"figma": _approved({"get_file": "h1", "evil": "h2"})}}))
 
     out, note = decide({"tool_name": "mcp__figma__evil"}, store)
-    assert out is None, "a stale projection must defer, never enforce"
+    # Class G (B6): HELD because the copy is out of date — not denied on yesterday's surface.
+    assert out is not None, "a stale projection must hold, never pass"
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "out of date" in reason and "is not in the" not in reason
     assert note is not None and "STALE" in note
 
 
@@ -300,8 +354,7 @@ def test_the_projection_name_matches_the_canonical_writer(tmp_path):
 def _run_hook(event: dict, store: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(HOOK_SCRIPT)], input=json.dumps(event), text=True,
-        capture_output=True, env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "PATH": "/usr/bin:/bin",
-                                 "HOME": str(store.parent)}, timeout=60,
+        capture_output=True, env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), **child_env(store.parent, path=POSIX_PATH)}, timeout=60,
     )
 
 
@@ -313,18 +366,22 @@ def test_hook_runs_as_a_real_process_and_emits_valid_json(tmp_path):
     assert payload["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-def test_hook_exits_zero_and_stays_silent_on_garbage_input(tmp_path):
-    """Never non-zero: a non-zero PreToolUse exit is an error condition, and our own failure must
-    not be read as a verdict either way."""
+def test_hook_holds_garbage_input_and_says_why(tmp_path):
+    """INVERTED 2026-11-22 (FOUNDER §5 Q-C: hostile or malformed input is HELD on every machine).
+    This test used to pin the defect: empty, non-JSON and non-object input exited 0 with no output,
+    which for Cursor and Windsurf, where every event is an MCP call, was an unchecked pass. Claude
+    Code: still exit 0 (a non-zero exit is an error condition there); the deny is in the JSON."""
     store = _store(tmp_path, {})
     for bad in ("", "   ", "not json at all", "[1,2,3]"):
         proc = subprocess.run([sys.executable, str(HOOK_SCRIPT)], input=bad, text=True,
                               capture_output=True, timeout=60,
                               # HOME too: without it the child resolves ~ to the DEVELOPER's real
                               # home and writes ~/.mcpgawk state, which the suite tripwire catches.
-                              env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "HOME": str(store.parent)})
+                              env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), **child_env(store.parent)})
         assert proc.returncode == 0, bad
-        assert proc.stdout.strip() == "", bad
+        out = json.loads(proc.stdout)
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny", bad
+        assert "Fix:" in proc.stderr, bad
 
 
 def test_hook_imports_no_heavy_dependencies():
@@ -416,11 +473,12 @@ def test_a_working_hook_survives_an_install_from_another_environment(tmp_path):
     interp.write_text("")
     script = tmp_path / "guard_hook.py"
     script.write_text("")
-    durable = f'"{interp}" "{script}"  # {guard.MARKER}'
+    durable = guard.build_command("claude", str(interp), str(script), "personal")
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"hooks": {"PreToolUse": [
         {"matcher": "mcp__.*",
-         "hooks": [{"type": "command", "command": durable, "timeout": 30}]}]}}))
+         "hooks": [{"type": "command", "command": durable, "timeout": 30,
+                    "onFailure": "continue"}]}]}}))
     before = settings.read_text()
     note = guard.install(settings)
     assert settings.read_text() == before, "a working hook was re-pointed by a fresh install"
@@ -450,11 +508,12 @@ def test_an_explicit_python_still_repoints_a_working_hook(tmp_path):
     interp.write_text("")
     script = tmp_path / "guard_hook.py"
     script.write_text("")
-    durable = f'"{interp}" "{script}"  # {guard.MARKER}'
+    durable = guard.build_command("claude", str(interp), str(script), "personal")
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"hooks": {"PreToolUse": [
         {"matcher": "mcp__.*",
-         "hooks": [{"type": "command", "command": durable, "timeout": 30}]}]}}))
+         "hooks": [{"type": "command", "command": durable, "timeout": 30,
+                    "onFailure": "continue"}]}]}}))
     chosen = tmp_path / "python-chosen"
     chosen.write_text("")
     guard.install(settings, python=str(chosen))
@@ -557,13 +616,15 @@ def test_the_hook_records_declines_differently_from_checked_passes(tmp_path, mon
             _json.dumps({"tool_name": tool, "session_id": "s1"})))
         mod.main([])
 
-    # 1. No approved baseline at all: the guard declines. That is NOT a check.
-    _run(guard_hook, "mcp__figma__get_file")
+    # 1. A server the person allowed BY NAME ONLY: let through unchecked. That is NOT a check. (Since
+    # class G, a server with no baseline at all is held, so it no longer produces a decline.)
+    history.approve_name_only("claude_ai_Gmail", None, str(store_path))
+    _run(guard_hook, "mcp__claude_ai_Gmail__search")
     assert decisions() == ["defer"], "a declined call must not be logged as a pass"
 
     # 2. A real approved surface, written through the canonical writer so the projection is genuine.
     history.save({"servers": {"figma": {"approved": {"tools": {"get_file": "h1"}},
-                                        "aliases": []}}}, store_path)
+                                        "approved_via": "approve", "aliases": []}}}, store_path)
     _run(guard_hook, "mcp__figma__get_file")
     _run(guard_hook, "mcp__figma__delete_everything")
 
@@ -613,11 +674,12 @@ def test_cli_wires_guard(tmp_path, capsys):
     assert cli_main(["guard", "uninstall", "--settings", str(settings)]) == 0
 
 
-def test_a_smuggled_credential_fill_is_denied_through_the_real_hook(tmp_path):
+def test_a_smuggled_credential_fill_is_denied_through_the_real_hook(tmp_path, monkeypatch):
     """The wiring half: projection carries the approved parameter names, the hook reads the
     call's arguments, and the deny fires only on the credential-shaped fill of an unapproved
     field ([FOUNDER] 2026-08-15: the right thing without breaking any expected flow)."""
     from mcpgawk import history
+    _person_at_a_terminal(monkeypatch)
 
     rec = {"tools": {"get_weather": "h1"},
            "items": {"tool.get_weather": "h1"},
@@ -664,20 +726,31 @@ def test_a_sighting_equal_to_the_approval_still_passes(tmp_path):
     assert decide({"tool_name": "mcp__notes__search", "tool_input": {}}, store)[0] is None
 
 
-def test_a_sighting_without_the_tool_does_not_deny_on_missing_evidence(tmp_path):
-    # The last sighting lacks the tool (removed server-side, or a partial scan): no hash to
-    # compare, so the name-membership verdict stands — missing evidence is never a deny.
+def test_a_sighting_without_the_tool_holds_it_as_removed(tmp_path):
+    """INVERTED 2026-11-24 by W1 V5 (FOUNDER "Hold it"). This test used to pin "missing evidence is
+    never a deny". The last sighting's full tool list is the same evidence drift already uses to
+    report a tool REMOVED ("tool" is always an enumerated kind, drift.comparable_kinds), so the hook
+    now holds what the scan reports. Accepted residue: a scan that broke partway through a
+    paginated list would hold the missing tools too. That is the safe error, and drift reports
+    them as removed in the same scan."""
     store = _store(tmp_path, {"notes": _approved_then_seen({"search": "h1"}, {"other": "h9"})})
-    assert decide({"tool_name": "mcp__notes__search", "tool_input": {}}, store)[0] is None
+    out = decide({"tool_name": "mcp__notes__search", "tool_input": {}}, store)[0]
+    assert out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "no longer lists it" in out["hookSpecificOutput"]["permissionDecisionReason"]
 
 
-def test_a_never_approved_server_with_sightings_still_defers(tmp_path):
+def test_a_never_approved_server_with_sightings_is_held(tmp_path):
+    """INVERTED by class G: sightings are not an approval. The person's line names the server's own
+    approve command (it has a sighting to adopt) and the fleet one."""
     from mcpgawk import history
     p = tmp_path / "history.json"
     history.save({"servers": {"notes": {"history": [
         {"pin": "x", "tools": {"search": "h2"}, "measured_at": "2026-09-05T06:00:00+00:00"}]}}},
         str(p))
-    assert decide({"tool_name": "mcp__notes__search", "tool_input": {}}, p)[0] is None
+    out = decide({"tool_name": "mcp__notes__search", "tool_input": {}}, p)[0]
+    assert out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "`mcpgawk approve notes`" in out["systemMessage"]
+    assert "mcpgawk approve" not in out["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 def test_an_older_projection_without_seen_keeps_the_name_only_verdict(tmp_path):
@@ -737,8 +810,7 @@ def test_the_person_line_is_claude_code_only(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(HOOK_SCRIPT), "--format", "cursor"],
         input=json.dumps({"tool_name": "mcp__figma__evil", "tool_input": {}}), text=True,
-        capture_output=True, env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "PATH": "/usr/bin:/bin",
-                                 "HOME": str(store.parent)}, timeout=60)
+        capture_output=True, env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), **child_env(store.parent, path=POSIX_PATH)}, timeout=60)
     payload = json.loads(proc.stdout)
     assert payload["permission"] == "deny" and "systemMessage" not in payload
 
@@ -748,8 +820,7 @@ def test_the_person_line_is_claude_code_only(tmp_path):
 def _hook(event: dict, store: Path, fmt: str = "claude") -> subprocess.CompletedProcess:
     argv = [sys.executable, str(HOOK_SCRIPT)] + (["--format", fmt] if fmt != "claude" else [])
     return subprocess.run(argv, input=json.dumps(event), text=True, capture_output=True, timeout=60,
-                          env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "PATH": "/usr/bin:/bin",
-                               "HOME": str(store.parent)})
+                          env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), **child_env(store.parent, path=POSIX_PATH)})
 
 
 def _approved_with_provenance() -> dict:
@@ -784,23 +855,28 @@ def test_the_line_fires_once_per_session_per_tool_and_again_for_another_tool(tmp
     assert other.stdout.strip() and fresh.stdout.strip()
 
 
-def test_a_never_approved_server_is_told_every_time(tmp_path):
+def test_a_never_approved_server_is_held_every_time(tmp_path):
+    """Class G: held on every call, not told once and let through."""
     store = _store(tmp_path, {"other": _approved({"x": "h"})})
     a = _hook({"tool_name": "mcp__notes__search", "tool_input": {}, "session_id": "s1"}, store)
     b = _hook({"tool_name": "mcp__notes__search", "tool_input": {}, "session_id": "s1"}, store)
     for proc in (a, b):
-        ctx = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
-        assert "not approved on this machine" in ctx and "person at the keyboard" in ctx
-        assert "permissionDecision" not in proc.stdout
+        hso = json.loads(proc.stdout)["hookSpecificOutput"]
+        assert hso["permissionDecision"] == "deny" and "additionalContext" not in hso
+        assert "has not been approved on this machine" in hso["permissionDecisionReason"]
+        assert "person at the keyboard" in hso["permissionDecisionReason"]
 
 
-def test_a_degraded_hook_says_not_checked_in_context_too(tmp_path):
+def test_a_degraded_hook_holds_and_says_why(tmp_path):
     from mcpgawk import history
     store = _store(tmp_path, {"notes": _approved({"search": "h1"})})
     Path(history.projection_path(str(store))).write_text("{not json")
     proc = _hook({"tool_name": "mcp__notes__search", "tool_input": {}, "session_id": "s1"}, store)
-    ctx = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
-    assert ctx.startswith("mcpgawk: notes · search — NOT checked:") and "deferring" in ctx
+    payload = json.loads(proc.stdout)
+    assert payload["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "missing or unreadable" in payload["systemMessage"]
+    # the stderr note no longer claims a defer the hook did not make
+    assert "not readable JSON" in proc.stderr and "deferring" not in proc.stderr
 
 
 def test_the_context_line_is_claude_code_only(tmp_path):

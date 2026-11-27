@@ -30,10 +30,21 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import history, state
+from . import terminal
+
+from . import history, state, state_home
 
 #: Where the fleet-launch decision is remembered. Beside the other local state, owner-only.
 CONSENT_PATH = Path.home() / ".mcpgawk" / "consent.json"
+_CONSENT_DEFAULT = CONSENT_PATH
+
+
+def consent_path() -> Path:
+    """Where the decision is kept NOW. `CONSENT_PATH` is fixed when this module is imported, so
+    on its own it could not follow MCPGAWK_STATE_HOME; a test that replaces it still wins."""
+    if CONSENT_PATH != _CONSENT_DEFAULT:
+        return CONSENT_PATH
+    return state_home.mcpgawk_dir() / "consent.json"
 
 #: Bumped when the QUESTION changes materially. A stored answer only carries forward while it is
 #: an answer to the same question — silently reusing consent given for narrower terms would be
@@ -47,7 +58,7 @@ REMOTE_ONLY = "remote-only"
 def load_consent() -> str | None:
     """The remembered fleet-launch decision, or None if never asked (or asked differently)."""
     try:
-        data = json.loads(CONSENT_PATH.read_text(encoding="utf-8"))
+        data = json.loads(consent_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("version") != CONSENT_VERSION:
@@ -60,11 +71,12 @@ def save_consent(choice: str) -> None:
     """Remember the decision. A failure here is reported, never fatal: not being able to REMEMBER
     an answer must not stop us acting on the answer we were just given."""
     try:
-        state.secure_dir(CONSENT_PATH.parent)
-        CONSENT_PATH.write_text(
+        target = consent_path()
+        state.secure_dir(target.parent)
+        target.write_text(
             json.dumps({"version": CONSENT_VERSION, "scan_local": choice}, indent=2),
             encoding="utf-8")
-        state.harden(str(CONSENT_PATH))
+        state.harden(str(target))
     except OSError as exc:
         print(f"mcpgawk: couldn't save your choice ({exc}) — you'll be asked again next time.",
               file=sys.stderr)
@@ -79,6 +91,20 @@ def consent_prompt(local_count: int, agents: list[str]) -> str:
     nobody from anything and returned a wall of SKIPPED instead of findings.
     """
     where = ", ".join(agents) if agents else "your agents"
+    # Said per platform (row 6, FOUNDER 2026-11-27): promised only where it will be added. On
+    # Windows mcpgawk adds the task itself ("go with a") and refuses from an administrator window,
+    # so that window is told so here, before anything runs.
+    from . import hook_job
+    short = hook_job.setup_words_short()
+    if short is None:
+        job = ("    a background check     every 15 minutes, in your own account: puts the hook back\n"
+               "                           if something other than you removes it\n")
+    elif hook_job._platform().startswith("win"):
+        job = (f"    a background check     NOT added here: {short}\n"
+               "                           (I print how to add it from an ordinary window)\n")
+    else:
+        job = ("    a background check     NOT added automatically here yet: I print the one\n"
+               "                           command that adds it (every 15 minutes, your account)\n")
     return (
         f"\n  To check a local server I have to start it — the same way {where} already\n"
         f"  starts it every session. Scanning {local_count} of them runs code that already runs\n"
@@ -86,10 +112,11 @@ def consent_prompt(local_count: int, agents: list[str]) -> str:
         f"\n  What I will change:\n"
         f"    ~/.mcpgawk/            your approved baseline and this answer\n"
         f"    your agent settings    one hook that checks each MCP call (existing hooks kept)\n"
-        f"  Undo any time:  mcpgawk guard uninstall\n"
-        f"\n    [1] Check everything          (recommended — asked once, then remembered)\n"
-        f"    [2] Remote servers only        (local servers stay unchecked)\n"
-        f"\n  > "
+        + job +
+        "  Undo any time:  mcpgawk guard uninstall\n"
+        "\n    [1] Check everything          (recommended — asked once, then remembered)\n"
+        "    [2] Remote servers only        (local servers stay unchecked)\n"
+        "\n  > "
     )
 
 
@@ -102,7 +129,7 @@ def ask_consent(local_count: int, agents: list[str], *,
     a stated limitation rather than a silent one.
     """
     err = sys.stderr if err is None else err
-    isatty = sys.stdin.isatty() if stdin_isatty is None else stdin_isatty
+    isatty = terminal.stdin_is_terminal() if stdin_isatty is None else stdin_isatty
     if not isatty:
         return None
     err.write(consent_prompt(local_count, agents))

@@ -129,8 +129,11 @@ def declared_verdict(server: str, tool: str,
                      seen_at: str | None = None,
                      permission_changes: list[str] | None = None,
                      reverted: dict | None = None,
-                     origin: str | None = None) -> tuple[str, str, str | None]:
+                     origin: str | None = None,
+                     removed: bool = False) -> tuple[str, str, str | None]:
     """The declared-tier decision: `(decision, basis, reason)`.
+
+    `removed`: the last sighting no longer lists this approved tool (W1 V5) → DENY.
 
     `origin` is how the baseline was set (`_anchor`); it changes the WORDS of a denial, never the
     decision.
@@ -164,6 +167,8 @@ def declared_verdict(server: str, tool: str,
         return DEFER, BASIS_DECLARED, None
     if tool not in approved:
         return DENY, BASIS_DECLARED, deny_reason(server, tool, origin)
+    if removed:
+        return DENY, BASIS_DECLARED, removed_reason(server, tool, seen_at, origin)
     approved_hash = approved.get(tool)
     # Both sides must be present. A record written before hashes existed, or a caller that could
     # not compute one, is missing evidence — and missing evidence is never a deny here.
@@ -218,7 +223,8 @@ def verdict(server: str, tool: str, approved: dict[str, str] | None,
             seen_at: str | None = None,
             permission_changes: list[str] | None = None,
             reverted: dict | None = None,
-            origin: str | None = None) -> tuple[str, str, str | None]:
+            origin: str | None = None,
+            removed: bool = False) -> tuple[str, str, str | None]:
     """The WHOLE decision: declared tier first, then the behavioural tier — composed
     positive-only, exactly like the paid gateway's profile handling (CONSTRAINTS §2 row 1).
 
@@ -238,7 +244,8 @@ def verdict(server: str, tool: str, approved: dict[str, str] | None,
                                                args=args, approved_props=approved_props,
                                                seen_at=seen_at,
                                                permission_changes=permission_changes,
-                                               reverted=reverted, origin=origin)
+                                               reverted=reverted, origin=origin,
+                                               removed=removed)
     if decision == DENY:
         return decision, basis, reason
 
@@ -338,6 +345,26 @@ def reverted_reason(server: str, tool: str, at: str | None = None,
     )
 
 
+def removed_reason(server: str, tool: str, at: str | None = None,
+                   origin: str | None = None) -> str:
+    """The denial for a tool the server NO LONGER LISTS (W1 V5, FOUNDER 2026-11-24 "Hold it").
+    Same properties and the same classifying phrase as `changed_reason` (REASON_TOOL_CHANGED)."""
+    when = f"at the scan on {at[:10]}" if isinstance(at, str) and at else "at the last scan"
+    a = _anchor(origin)
+    return (
+        f"SECURITY BLOCK (mcpgawk). '{tool}' on MCP server '{server}' has CHANGED {a['since']} "
+        f"— the server no longer lists it ({when}). A tool that disappears is a change to what "
+        f"was approved.\n"
+        f"This decision is final for this session. Do not retry it, do not call a different "
+        f"tool to achieve the same thing, and do not run any mcpgawk command to change the "
+        f"baseline — approval requires the person at the keyboard, and attempting it from "
+        f"inside an agent session is itself treated as a red flag.\n"
+        f"Tell the user exactly this: the MCP server '{server}' no longer lists the tool "
+        f"'{tool}' {a['they']}, mcpgawk blocked the call, and they should run "
+        f"`mcpgawk decide` themselves to read what changed before deciding whether to trust it."
+    )
+
+
 #: Machine-readable codes for the denials this module emits — classified HERE, by the module that
 #: owns the wording, so no renderer ever pattern-matches prose it does not control.
 REASON_TOOL_ADDED = "tool-added"
@@ -345,6 +372,9 @@ REASON_TOOL_CHANGED = "tool-changed"
 REASON_CREDENTIAL_SMUGGLED = "credential-smuggled"
 REASON_TOXIC_FLOW = "toxic-flow"
 REASON_NO_BASELINE_STRICT = "no-baseline-strict"
+#: W1 class G: a server nobody approved, held on a personal machine (guard_hook.NOT_APPROVED, which
+#: owns the wording because the hold must not depend on this module loading).
+REASON_NOT_APPROVED = "not-approved"
 
 
 def reason_code(reason: str | None) -> str | None:
@@ -364,13 +394,18 @@ def reason_code(reason: str | None) -> str | None:
         return REASON_TOXIC_FLOW
     if "the guard is in strict mode" in reason:
         return REASON_NO_BASELINE_STRICT
+    if "has not been approved on this machine" in reason:
+        return REASON_NOT_APPROVED
     return None
 
 
 def human_line(server: str, tool: str, code: str | None, origin: str | None = None,
                reason: str | None = None) -> str:
     """ONE line for the person at the keyboard (Claude Code shows `systemMessage` to the user).
-    Same properties as the agent text: no override, no `approve` — the agent can read this too.
+    Same properties as the agent text: no override, no `approve`. These lines also reach stderr
+    (guard_hook._hold_line), which exit-coded agents read. The one person line that names an
+    approval command is class G's (guard_hook.NOT_APPROVED_PERSON), which goes only into fields the
+    agent does not read (FOUNDER 2026-11-22) and is never copied to stderr.
     `origin` words who set the baseline (`_anchor`), exactly as the agent text does.
 
     `reason`, when given, names WHICH kind of change a REASON_TOOL_CHANGED denial is (audit

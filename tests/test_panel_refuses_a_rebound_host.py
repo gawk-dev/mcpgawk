@@ -1,5 +1,5 @@
 """The panel binds 127.0.0.1, but DNS rebinding lets a web page reach it under the page's OWN
-hostname. Its token-free routes (/api/state, the call-log export) must answer only loopback names
+hostname. Its routes (which, since 2026-11-22, also need the panel's code) (/api/state, the call-log export) must answer only loopback names
 and refuse a cross-site browser request. Found 2026-11-05 in the shipped 0.1.82 panel."""
 from __future__ import annotations
 
@@ -32,7 +32,10 @@ def _serve_in_thread() -> int:
                      daemon=True).start()
     for _ in range(100):
         time.sleep(0.05)
-        if any(re.search(r"http://127\.0\.0\.1:\d+/\?t=", line) for line in seen):
+        m = next((re.search(r"http://127\.0\.0\.1:\d+/\?t=([A-Za-z0-9_\-]+)", line)
+                  for line in seen if "?t=" in line), None)
+        if m:
+            _serve_in_thread.token = m.group(1)  # type: ignore[attr-defined]  # reading needs it (W32)
             return port
     raise AssertionError(f"panel did not start; log was {seen!r}")
 
@@ -62,4 +65,6 @@ def test_a_post_from_a_foreign_host_is_refused(port):
 
 @pytest.mark.parametrize("host", ["127.0.0.1:{p}", "localhost:{p}", "[::1]:{p}"])
 def test_loopback_names_are_served(port, host):
-    assert _get(port, "/api/state", {"Host": host.format(p=port), "Sec-Fetch-Site": "same-origin"}) == 200
+    token = _serve_in_thread.token  # type: ignore[attr-defined]
+    assert _get(port, f"/api/state?t={token}",
+                {"Host": host.format(p=port), "Sec-Fetch-Site": "same-origin"}) == 200

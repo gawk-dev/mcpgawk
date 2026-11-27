@@ -17,6 +17,8 @@ import os
 import sys
 from typing import Any, Callable
 
+from . import terminal
+
 Target = tuple[str, dict[str, Any]]
 
 
@@ -91,7 +93,7 @@ def gate_stdio_consent(
     # (test_scan_button_respects_the_consent_boundary).
     if _FRONT_DOOR_CONSENT or (os.environ.get(CONSENT_GIVEN_ENV) == "1" and assume_yes):
         return list(targets)
-    isatty = sys.stdin.isatty() if stdin_isatty is None else stdin_isatty
+    isatty = terminal.stdin_is_terminal() if stdin_isatty is None else stdin_isatty
     n = len(stdio)
     print(f"\n⚠  {n} local server{'s' if n != 1 else ''} would be LAUNCHED to scan "
           f"— this RUNS their code on your machine:", file=err)
@@ -110,7 +112,15 @@ def gate_stdio_consent(
 
     err.write(f"Launch {'these' if n != 1 else 'this'} {n} local server{'s' if n != 1 else ''}? [y/N] ")
     err.flush()
-    reply = (ask() or "").strip().lower()
+    # CLOSED INPUT IS "NO" (Windows laptop, 2026-11-22): in Claude Code's shell there, stdin says it
+    # is a terminal but is closed; input() raised EOFError and bare `mcpgawk` exited 1 with a
+    # traceback. protect.ask_consent already read EOF as no answer; this question now does too.
+    try:
+        reply = (ask() or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print(f"\n→ NOT launched: no answer (input closed). Scanning {len(remote)} remote "
+              f"server(s) only. Run `mcpgawk` in a terminal to approve local servers.", file=err)
+        return remote
     if reply in ("y", "yes"):
         return list(targets)
     print(f"→ skipped. Scanning {len(remote)} remote server(s) only.", file=err)

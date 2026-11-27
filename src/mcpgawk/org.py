@@ -1,0 +1,131 @@
+"""Joining an organisation: this machine's standing choice to report to its organisation's page.
+
+A separate path from the individual licence, on purpose (FOUNDER 2026-11-21 "organisation should be
+on a separate license path completely"): its own key format, its own file, and no code shared with
+`mcpgawk login`. The organisation key can only submit reports; the admin names, expires and revokes
+it by its id (the middle part), which is the only part ever printed.
+
+A machine joins only when a person on it has seen what will be sent and said yes
+(design-organisation-view-v1, non-negotiable 1). This module records that choice and has no
+network code; the sending is `org_send`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+STORE_ENV = "MCPGAWK_ORG"
+VERSION = 1
+#: gawkorg.<key id>.<secret>. The id is what an admin sees, names and revokes.
+KEY_RE = re.compile(r"^gawkorg\.([a-z0-9]{8,24})\.([A-Za-z0-9_-]{32,128})$")
+
+#: Windows opens a file in TEXT mode unless asked: os.write then turns every "\n" byte into "\r\n".
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def path() -> Path:
+    """`MCPGAWK_ORG`, else beside the history store (a moved store takes this with it)."""
+    override = os.environ.get(STORE_ENV)
+    if override:
+        return Path(override)
+    from . import history                          # the ONE module that knows where the store is
+    return Path(os.path.dirname(os.path.abspath(history.default_path()))) / "org.json"
+
+
+def key_id(key: str) -> str | None:
+    m = KEY_RE.match(key or "")
+    return m.group(1) if m else None
+
+
+def joined() -> dict[str, Any] | None:
+    try:
+        doc = json.loads(path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) and key_id(str(doc.get("key") or "")) else None
+
+
+def what_is_sent(*, tool_names: bool, hostname: bool, member: str) -> str:
+    """The screen a person reads before saying yes. Kept beside the code that builds the report
+    (`org_report`); `mcpgawk org report --print` shows the exact report."""
+    yn = lambda b: "yes" if b else "no"              # noqa: E731
+    return (
+        "\n  What this machine will send to your organisation, every 15 minutes:\n"
+        "    a random id for this install (not its name)\n"
+        "    mcpgawk's version, the operating system, whether the approval lock is on\n"
+        "    each coding agent here and whether its guard hook is on\n"
+        "    each MCP server: its name, how many tools, whether it still matches its baseline\n"
+        "    each change waiting for you: what kind and how many tools, not their text\n"
+        f"    names of changed tools: {yn(tool_names)}\n"
+        f"    this machine's hostname: {yn(hostname)}\n"
+        f"    a label for you: {member or 'no'}\n"
+        "\n  Never sent: tool descriptions, the text of a change, tool arguments or results,\n"
+        "  environment values, credentials, file paths, your user name.\n"
+        "\n  See the exact report any time:  mcpgawk org report --print\n"
+        "  Stop any time:                  mcpgawk org leave\n"
+    )
+
+
+def _confirm(question: str) -> bool:
+    """Asked on the controlling terminal only: a piped 'y' is not a person."""
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            tty.write(question)
+            tty.flush()
+            return tty.readline().strip().lower() in ("y", "yes")
+    except OSError:
+        return False
+
+
+def join(key: str, *, tool_names: bool = False, hostname: bool = False, member: str = "",
+         via: str = "person") -> dict[str, Any]:
+    """`via` records whose consent the join rests on: "person" (they saw what is sent and said yes)
+    or "device-management" (D3: the organisation enrolled a managed laptop through its root-owned
+    anchor)."""
+    kid = key_id(key)
+    if kid is None:
+        raise ValueError("that is not an organisation key (it should start with gawkorg.)")
+    doc = {"v": VERSION, "key": key, "key_id": kid, "tool_names": bool(tool_names),
+           "hostname": bool(hostname), "member": str(member or "")[:200],
+           "joined_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "via": via if via in ("person", "device-management") else "person"}
+    p = path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _BINARY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2, sort_keys=True)
+        os.replace(tmp, p)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return doc
+
+
+def remember(**fields: Any) -> None:
+    """Add to the joined record (the machine's own token, issued by the site on first report)."""
+    doc = joined()
+    if doc is None:
+        return
+    doc.update(fields)
+    p = path()
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _BINARY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def leave() -> bool:
+    """Stop reporting: remove this module's one file. True if there was one."""
+    p = path()
+    p.with_name("org-state.json").unlink(missing_ok=True)      # what the last reply said
+    if not p.exists():
+        return False
+    p.unlink()
+    return True

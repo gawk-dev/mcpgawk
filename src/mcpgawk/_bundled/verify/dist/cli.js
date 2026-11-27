@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { behaviourProfile, mergeBehaviourProfiles } from "./behaviour.js";
@@ -13,6 +12,7 @@ import { redactAuditEvent, redactDocument, redactText } from "./redact.js";
 import { buildReport, drifted, exitCodeForStatus, groupCheckErrors, groupEgressByHost, toCsv, } from "./report.js";
 import { toSarif } from "./sarif.js";
 import { serve } from "./serve.js";
+import { gawkDir } from "./state-home.js";
 import { loadSuppressions, saveSuppressions, withSuppression } from "./suppressions.js";
 import { verifyServer } from "./verify.js";
 const USAGE = `usage: mcpgawk verify <config.json> [--unsafe] [--isolate] [--json] [--html <file>] [--csv <file>]
@@ -30,9 +30,9 @@ config.json:
   }
 }
 Local (stdio) servers: the checks run in a sandbox whose egress checks observe HTTP(S) only
-(raw-socket / DNS / UDP exfiltration is not detected; --isolate blocks it). Each local server
-is first started once outside the sandbox, with its normal environment and network, to list
-its tools.
+(raw-socket / DNS / UDP exfiltration is not detected; --isolate blocks it). The first start of
+each local server, to list its tools, runs inside the sandbox too (package registries allowed);
+if it cannot start there it is started outside once, and the report says so.
 Remote (http/sse) servers can't be sandboxed — only output-based checks (tool-poisoning) apply.
 \${VAR_NAME} in "headers"/"env" values is substituted from the environment at load time — so a
 config.json committed to a repo never needs to contain a literal secret (export MCP_TOKEN=... and
@@ -485,7 +485,7 @@ licenseOpts = {}) {
         // stripped its `verified` map. It was diagnosed as a "mystery writer" twice. Two runtimes share
         // this file; an override only one of them respects is not an override.
         const targets = [
-            process.env.GAWK_BEHAVIOUR_PROFILE || join(homedir(), ".gawk", "behaviour.json"),
+            process.env.GAWK_BEHAVIOUR_PROFILE || join(gawkDir(), "behaviour.json"),
         ];
         if (behaviourPath && !targets.includes(behaviourPath))
             targets.push(behaviourPath);

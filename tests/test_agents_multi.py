@@ -24,10 +24,17 @@ from pathlib import Path
 import pytest
 
 from mcpgawk import agents, guard
+from test_the_suite_env_is_portable import POSIX_PATH, child_env
 
 HOOK = Path(__file__).resolve().parents[1] / "src" / "mcpgawk" / "guard_hook.py"
-APPROVED = {"servers": {"mcp:notes": {"aliases": ["notes"],
-                                      "approved": {"tools": {"read_note": "h1"}}}}}
+#: `approved_via: approve` marks a PERSON's approval: since W1 class G a personal machine holds a
+#: baseline no person stands behind (an unmarked one reads as "unknown" origin).
+APPROVED = {"servers": {"mcp:notes": {"aliases": ["notes"], "approved_via": "approve",
+                                      "approved": {"tools": {"read_note": "h1"}}},
+                        # Approved too (W1 class G holds a never-approved server on a personal
+                        # machine, so an unapproved source would be held before it could deliver).
+                        "mcp:mail": {"aliases": ["mail"], "approved_via": "approve",
+                                     "approved": {"tools": {"read_inbox": "h2"}}}}}
 
 
 
@@ -63,7 +70,7 @@ def _run(fmt: str, event: dict, store: Path) -> subprocess.CompletedProcess:
         [sys.executable, str(HOOK), "--format", fmt], input=json.dumps(event), text=True,
         capture_output=True, timeout=60,
         env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "MCPGAWK_SPOOL": str(store.parent / "c.jsonl"),
-             "PATH": "/usr/bin:/bin", "HOME": str(store.parent)})
+             **child_env(store.parent, path=POSIX_PATH)})
 
 
 # --- one decision, three dialects -------------------------------------------------------------- #
@@ -101,10 +108,12 @@ def test_cursor_gets_cursors_shape_not_claudes(tmp_path):
 def test_cursor_tool_input_arrives_as_a_json_string(tmp_path):
     """Cursor documents tool_input as a JSON-stringified string. Decoded in the adapter so the
     decision core keeps exactly one input shape."""
-    name, args = agents.parse_event("cursor", {"tool_name": "t", "tool_input": '{"a": 1}'})
-    assert (name, args) == ("t", {"a": 1})
+    ev = {"hook_event_name": "beforeMCPExecution", "mcp_server_name": "s"}
+    name, args = agents.parse_event("cursor", {**ev, "tool_name": "t", "tool_input": '{"a": 1}'})
+    assert (name, args) == ("mcp__s__t", {"a": 1})
     # Malformed JSON must degrade to empty args, never raise on the hot path.
-    assert agents.parse_event("cursor", {"tool_name": "t", "tool_input": "{oops"}) == ("t", {})
+    assert agents.parse_event("cursor", {**ev, "tool_name": "t", "tool_input": "{oops"}) == (
+        "mcp__s__t", {})
 
 
 def test_exit_two_denies_only_where_it_means_deny(tmp_path):
@@ -120,16 +129,18 @@ def test_exit_two_denies_only_where_it_means_deny(tmp_path):
 
 # --- installation ------------------------------------------------------------------------------ #
 
-def test_cursor_install_sets_failClosed(tmp_path, monkeypatch):
-    """THE one that matters. Cursor ALLOWS the call when a hook errors unless failClosed is set, so
-    omitting it installs something that looks like protection and is not."""
+def test_cursor_install_writes_failClosed_explicitly(tmp_path, monkeypatch):
+    """Cursor ALLOWS the call when a hook errors unless failClosed is true, so the field is always
+    written: false on a personal laptop (this suite's mode), true on locked and organisation
+    machines (FOUNDER 2026-11-22, Q-E; every mode is pinned in
+    test_the_installed_hook_cannot_be_steered_and_fails_by_mode.py). Was pinned True everywhere."""
     cfg = tmp_path / "hooks.json"
     adapter = agents.AgentAdapter(key="cursor", label="Cursor", config=cfg, fmt="cursor",
                                   parse=agents._parse_cursor, deny=agents._deny_cursor)
     guard.install_for(adapter)
     data = json.loads(cfg.read_text())
     entry = data["hooks"]["beforeMCPExecution"][0]
-    assert entry["failClosed"] is True
+    assert entry["failClosed"] is False
     assert data["version"] == 1
     assert "--format cursor" in entry["command"]
 
@@ -154,16 +165,35 @@ def test_a_working_hook_survives_a_scan_from_another_environment(tmp_path):
     interp.write_text("")
     script = tmp_path / "guard_hook.py"
     script.write_text("")
-    durable = f'"{interp}" "{script}" --format cursor  # {guard.MARKER}'
+    durable = guard.build_command("cursor", str(interp), str(script), "personal")
     cfg = tmp_path / "hooks.json"
     cfg.write_text(json.dumps({"version": 1, "hooks": {"beforeMCPExecution": [
-        {"command": durable, "timeout": 30, "failClosed": True}]}}), encoding="utf-8")
+        {"command": durable, "timeout": 30, "failClosed": False}]}}), encoding="utf-8")
     adapter = agents.AgentAdapter(key="cursor", label="Cursor", config=cfg, fmt="cursor",
                                   parse=agents._parse_cursor, deny=agents._deny_cursor)
     before = cfg.read_text()
     note = guard.install_for(adapter)
     assert cfg.read_text() == before, "a working hook was re-pointed by a scan"
     assert "left where it is" in note
+
+
+def test_a_working_hook_in_an_old_form_is_rewritten_where_it_points(tmp_path):
+    """W1 class C: a hook from before `-E` (or with the other mode's knob) is rewritten, but the
+    keep rule still holds: the same interpreter and script, never the scanning environment's."""
+    interp = tmp_path / "python-durable"
+    interp.write_text("")
+    script = tmp_path / "guard_hook.py"
+    script.write_text("")
+    old = f'"{interp}" "{script}" --format cursor  # {guard.MARKER}'
+    cfg = tmp_path / "hooks.json"
+    cfg.write_text(json.dumps({"version": 1, "hooks": {"beforeMCPExecution": [
+        {"command": old, "timeout": 30, "failClosed": True}]}}), encoding="utf-8")
+    adapter = agents.AgentAdapter(key="cursor", label="Cursor", config=cfg, fmt="cursor",
+                                  parse=agents._parse_cursor, deny=agents._deny_cursor)
+    guard.install_for(adapter)
+    entry = json.loads(cfg.read_text())["hooks"]["beforeMCPExecution"][0]
+    assert entry["command"] == guard.build_command("cursor", str(interp), str(script), "personal")
+    assert entry["failClosed"] is False
 
 
 def test_a_broken_hook_is_healed_by_the_next_scan(tmp_path):
@@ -178,7 +208,7 @@ def test_a_broken_hook_is_healed_by_the_next_scan(tmp_path):
     ours = [e for e in entries if guard.MARKER in e.get("command", "")]
     assert len(ours) == 1
     assert sys.executable in ours[0]["command"], "a dead hook must be re-pointed at a live env"
-    assert ours[0]["failClosed"] is True
+    assert ours[0]["failClosed"] is False           # this suite's machine is personal (Q-E)
 
 
 def test_uninstall_removes_only_ours(tmp_path):
@@ -539,7 +569,7 @@ def _run_behavioural(tmp_path: Path, event: dict, profile: dict) -> subprocess.C
         [sys.executable, str(HOOK)], input=json.dumps(event), text=True, capture_output=True,
         timeout=60,
         env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "MCPGAWK_SPOOL": str(tmp_path / "c.jsonl"),
-             "GAWK_BEHAVIOUR": str(behaviour), "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+             "GAWK_BEHAVIOUR": str(behaviour), **child_env(tmp_path, path=POSIX_PATH)})
 
 
 #: mail.read_inbox observed delivering untrusted content; notes.read_note observed egressing.
@@ -588,7 +618,7 @@ def test_the_installed_hook_blocks_the_sink_with_no_spool_variable_set(tmp_path)
     behaviour.write_text(json.dumps({"schema": "gawk.behaviour/1", "servers": _PROFILE}),
                          encoding="utf-8")
     env = {**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "GAWK_BEHAVIOUR": str(behaviour),
-           "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+           **child_env(tmp_path, path=POSIX_PATH)}
     env.pop("MCPGAWK_SPOOL", None)
 
     def run(event):
@@ -646,5 +676,5 @@ def test_no_profile_leaves_the_hook_exactly_as_before(tmp_path):
         text=True, capture_output=True, timeout=60,
         env={**_test_harness_env(), "MCPGAWK_HISTORY": str(store), "MCPGAWK_SPOOL": str(tmp_path / "c.jsonl"),
              "GAWK_BEHAVIOUR": str(tmp_path / "absent.json"),
-             "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+             **child_env(tmp_path, path=POSIX_PATH)})
     assert r.returncode == 0 and _no_verdict(r.stdout)

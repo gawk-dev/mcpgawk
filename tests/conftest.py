@@ -31,6 +31,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -67,8 +68,18 @@ def _never_the_real_keychain(tmp_path_factory):
                    f'printf "%s\\n" "$*" >> "{log}"\n'
                    'echo "mcpgawk test suite: the real Keychain is off limits" >&2\nexit 1\n')
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    prior = {k: os.environ.get(k) for k in ("GAWK_OAUTH_KEY_BACKEND", "PATH")}
+    prior = {k: os.environ.get(k) for k in ("GAWK_OAUTH_KEY_BACKEND", "PATH", "MCPGAWK_NO_HOOK_JOB",
+                                            "MCPGAWK_PROTECTED")}
     os.environ["GAWK_OAUTH_KEY_BACKEND"] = "file"
+    # 2026-11-20. Bare `mcpgawk` adds a real 15-minute job (a LaunchAgent / systemd timer, outside
+    # every folder the suite watches), and `status` / the panel write the record of protected
+    # agents. Neither may ever happen to the machine a test run is on. The platform conftest sets
+    # its own values first; these are for the public suite, which has only this file.
+    os.environ["MCPGAWK_NO_HOOK_JOB"] = "1"
+    os.environ.setdefault("MCPGAWK_PROTECTED", str(shim / "protected-agents.json"))
+    os.environ.setdefault("MCPGAWK_INSTALL_ID_FILE", str(shim / "install-id"))
+    os.environ.setdefault("MCPGAWK_ORG", str(shim / "org.json"))
+    os.environ["MCPGAWK_NO_ORG_SEND"] = "1"
     os.environ["PATH"] = f"{shim}{os.pathsep}{prior['PATH'] or ''}"
     try:
         yield log
@@ -177,6 +188,22 @@ def _no_real_signin_child(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _never_the_real_managed_settings(monkeypatch):
+    """No test reads this machine's Claude Code managed settings (managed_policy, 2026-11-21).
+
+    They live in system folders (/Library/Application Support/ClaudeCode, /etc/claude-code, the
+    managed-preferences domain, HKLM) that no HOME redirect moves. A machine whose organisation sets
+    allowManagedHooksOnly would otherwise turn every Claude Code hook in the suite "broken". A test
+    that needs managed settings patches these same functions after this fixture runs."""
+    from mcpgawk import managed_policy
+    monkeypatch.setattr(managed_policy, "_system_dirs", lambda: [])
+    monkeypatch.setattr(managed_policy, "_mdm_plists", lambda: [])
+    monkeypatch.setattr(managed_policy, "_windows_registry", lambda: [])
+    monkeypatch.setattr(managed_policy, "_remote_cache",
+                        lambda: Path("/nonexistent/mcpgawk-test/remote-settings.json"))
+
+
+@pytest.fixture(autouse=True)
 def _never_the_real_agent_configs(request, tmp_path_factory):
     """No test reads the developer's real agent configs unless it says so (`@pytest.mark.real_home`).
 
@@ -190,6 +217,8 @@ def _never_the_real_agent_configs(request, tmp_path_factory):
         discover_report, detect_unscannable, skills, ambient, wrap, the panel's config globs.
       * import-time constants: `agents.ADAPTERS[*].config` and `guard.CLAUDE_USER_SETTINGS` were
         fixed to the real home when the module loaded, and `collect()` reads the hook configs.
+        So were the guard hook's store and profile (`guard_hook.DEFAULT_HISTORY`,
+        `DEFAULT_BEHAVIOUR`), which its in-process `main()` writes beside (W7, below).
 
     NOT the working directory. discover_report also sweeps project-scope files (.mcp.json,
     .vscode/mcp.json, ...) under `Path.cwd()`, but moving the cwd of 4300 tests is a wider change
@@ -218,7 +247,7 @@ def _never_the_real_agent_configs(request, tmp_path_factory):
 
 def _repoint_import_time_paths(mp: pytest.MonkeyPatch, home: Path) -> None:
     try:
-        from mcpgawk import agents, guard
+        from mcpgawk import agents, guard, guard_hook
     except Exception:                              # noqa: BLE001 — a partial checkout may lack them
         return
     for key, adapter in agents.ADAPTERS.items():
@@ -228,17 +257,109 @@ def _repoint_import_time_paths(mp: pytest.MonkeyPatch, home: Path) -> None:
     rel = _relative_to_real_home(guard.CLAUDE_USER_SETTINGS)
     if rel is not None:
         mp.setattr(guard, "CLAUDE_USER_SETTINGS", home / rel)
+    # W7, MEASURED 2026-11-27: every public-suite run appended two rows (server "mailer", session
+    # "s") to the developer's REAL ~/.mcpgawk/calls.jsonl. The hook cannot import the package, so
+    # it fixes its store and profile from Path.home() at IMPORT, before any test moves HOME, and
+    # with no MCPGAWK_HISTORY its in-process main() logged the call beside the real store. The
+    # platform suite escaped only through its session MCPGAWK_HISTORY. None (no home at import,
+    # which the hook holds on) is left alone. tests/test_a_test_never_writes_the_real_call_log.py
+    for name in ("DEFAULT_HISTORY", "DEFAULT_BEHAVIOUR"):
+        current = getattr(guard_hook, name, None)
+        rel = _relative_to_real_home(current) if current is not None else None
+        if rel is not None:
+            mp.setattr(guard_hook, name, home / rel)
 
 
 #: The home the suite started under, read at import — before any test redirects HOME.
 _REAL_HOME = Path.home()
 
 
+def _in_a_temp_root_inside_the_real_home(path: Path, *temp_roots: Path) -> bool:
+    """True when `path` lies in a temp root (tempfile.gettempdir(), plus any given, such as
+    pytest's basetemp) that is itself strictly INSIDE the real home.
+
+    Why (Windows CI class 12, 2026-11-24): on Windows the temp dir is
+    %USERPROFILE%\\AppData\\Local\\Temp, so every pytest tmp_path, and the temp HOME this file
+    makes, sits under the real home, and "refusing to write the real home" refused the temp home
+    itself. Only such a temp root is exempt. A temp root that IS the real home (or lies outside
+    it, as on macOS and Linux) exempts nothing, so a broken redirect is still refused."""
+    real = _REAL_HOME.resolve()
+    p = Path(path).resolve()                       # resolve both: a Windows 8.3 short temp path
+    for root in (Path(tempfile.gettempdir()), *temp_roots):
+        r = Path(root).resolve()
+        if r != real and r.is_relative_to(real) and p.is_relative_to(r):
+            return True
+    return False
+
+
+def in_the_real_home(path: Path, *temp_roots: Path) -> bool:
+    """The one rule for "would this write the developer's real home?": under the real home and
+    not in a temp root inside it (see _in_a_temp_root_inside_the_real_home)."""
+    return (Path(path).resolve().is_relative_to(_REAL_HOME.resolve())
+            and not _in_a_temp_root_inside_the_real_home(path, *temp_roots))
+
+
 def _relative_to_real_home(path: Path) -> Path | None:
+    if _in_a_temp_root_inside_the_real_home(path):
+        return None                                # already a temp path (a test's own patch)
     try:
         return path.relative_to(_REAL_HOME)
     except ValueError:                             # already somewhere else (a test's own patch)
         return None
+
+
+def _real_state_dirs() -> tuple[Path, Path]:
+    """The developer's REAL ~/.gawk and ~/.mcpgawk, under the home read at import."""
+    return (_REAL_HOME / ".gawk", _REAL_HOME / ".mcpgawk")
+
+
+@pytest.fixture
+def real_state_dirs() -> tuple[Path, Path]:
+    """The folders the tripwire below watches, for a test that checks a path against them. Asked
+    for by name because no test can import this file: in the public repo it lands as conftest.py."""
+    return _real_state_dirs()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _the_real_home_state_must_survive_the_suite():
+    """Fail the run if anything under the REAL ~/.gawk or ~/.mcpgawk was created, removed, or
+    rewritten.
+
+    In BOTH suites since 2026-11-27 (W7). It lived only in the platform conftest, so the public suite
+    had no tripwire, and two of its tests appended rows to the founder's real calls.jsonl on every
+    run with nothing failing. tests/real_home_tripwire.py travels with this file
+    (public_sync.CONFTEST_SUPPORT); the platform conftest imports this fixture.
+
+    The redirects (the per-test HOME above; the platform's session variables) guard the source,
+    but a stale installed artefact predating an env-var override ignores them entirely. That is
+    exactly how the "third writer" of behaviour.json stayed invisible for three sessions: every
+    in-repo writer honoured GAWK_BEHAVIOUR_PROFILE, while the uv-tool install of 0.1.20 (built
+    before the override existed) hardcoded the real path and rewrote the founder's profile on every
+    full run. Redirection guards the source; this tripwire guards the artefact.
+
+    Compares inode + mtime_ns + size, not content — the observed failure rewrote IDENTICAL
+    bytes, so a hash check would have stayed green while the writer lived on. If this fires on a
+    developer machine, first suspect a stale `uv tool install` and reinstall from source; only a
+    concurrent non-test process (a live `gawk serve` in another terminal) is a false positive.
+
+    Covers ~/.mcpgawk as well, added 2026-08-02. It did not, and that is exactly how the FREE
+    engine's trust store escaped: the founder's real ~/.mcpgawk/history.json was found holding
+    servers named `s` and `srv` — pytest placeholders from tests/test_monitor_approve_cli.py — so
+    `mcpgawk status` reported 15 approved servers where 13 were real. The redirect env var existed;
+    nothing checked that it had actually HELD for the whole run, and the per-test size check in
+    test_no_real_home_writes.py (platform only) can only see the instant it runs, not the run.
+    """
+    import real_home_tripwire as _tw
+
+    real_dirs = _real_state_dirs()
+    before = _tw.snapshot(real_dirs)
+    yield
+    failures, attributed = _tw.explain(before, _tw.snapshot(real_dirs),
+                                       _tw.agent_session_ids(_REAL_HOME))
+    for line in attributed:   # proven not a test: reported, not failed (tests/real_home_tripwire.py)
+        print(f"\nreal-home tripwire: {line}", file=sys.stderr)
+    if failures:
+        raise AssertionError(_tw.message(failures, attributed, _tw.live_mcpgawk_processes()))
 
 
 #: Where the fixture fleet lives, relative to the (temp) home — a Cursor config, the plainest shape.
@@ -256,7 +377,8 @@ def seeded_fleet(request):
     Returns the server names."""
     home = request.getfixturevalue("_never_the_real_agent_configs")
     assert home is not None, "seeded_fleet needs the temp home; do not combine it with real_home"
-    assert not home.resolve().is_relative_to(_REAL_HOME.resolve()), "refusing to write the real home"
+    basetemp = request.getfixturevalue("tmp_path_factory").getbasetemp()
+    assert not in_the_real_home(home, basetemp), "refusing to write the real home"
     here = Path(__file__).resolve().parent
     fleet = {
         "fleet-fixture": {"command": sys.executable,

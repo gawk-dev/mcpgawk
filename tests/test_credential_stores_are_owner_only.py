@@ -31,6 +31,8 @@ from pathlib import Path
 
 import pytest
 
+from test_owner_only_is_a_posix_promise import assert_owner_only, posix_modes_only
+
 
 def _mode(path: str | Path) -> int:
     return stat.S_IMODE(os.stat(path).st_mode)
@@ -47,6 +49,7 @@ def store(monkeypatch, tmp_path: Path):
     importlib.reload(oauth_login)
 
 
+@posix_modes_only
 def test_a_token_file_is_created_owner_only(store):
     fresh = store.FileTokenStorage("https://fresh.invalid/mcp")
     fresh._write({"access_token": "CANARY_TOKEN_98765"})
@@ -65,13 +68,14 @@ def test_the_token_file_is_owner_only_even_if_chmod_fails(store, monkeypatch):
 
     monkeypatch.setattr(Path, "chmod", refuse)
     fresh._write({"access_token": "CANARY_TOKEN_98765"})
-    assert _mode(fresh._path) == 0o600
+    assert_owner_only(fresh._path)
     assert "CANARY_TOKEN_98765" in json.dumps(fresh._read()), \
         "sanity: the token really was written, so the mode assertion is not vacuous"
     assert "CANARY_TOKEN_98765" not in Path(fresh._path).read_text(encoding="utf-8"), \
         "T2-3: the token must not be readable on disk"
 
 
+@posix_modes_only
 def test_a_store_written_before_the_fix_is_repaired_on_the_next_write(store):
     """O_CREAT honours a mode only for a NEW file. An 0644 file left by the old code has to be
     narrowed on the next token refresh, or the fix never reaches anyone who already logged in."""

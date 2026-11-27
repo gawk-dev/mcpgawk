@@ -111,6 +111,25 @@ def test_normal_mode_still_consults_an_approved_alias_records_baseline(tmp_path)
     output, _note = _call(path, "x", "write")
     assert output is not None
     assert "'stdio:x'" in output["hookSpecificOutput"]["permissionDecisionReason"]
+    # W1 class G: a tool the approved alias record allows is still HELD, because the record
+    # `resolve` picks for 'x' was never approved (it used to pass here).
+    held = _call(path, "x", "read")[0]
+    assert held is not None
+    assert "has not been approved" in held["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_a_person_approved_record_still_meets_its_approved_alias_records_baseline(tmp_path):
+    """The over-deny coverage the test above lost to class G, restored with records a person
+    approved: `resolve('x')` is the approved `mcp:x`, which allows `write`; `stdio:x`, also approved
+    and answering to `x`, never had `write`, so the call is refused and the reason names whose
+    baseline refused it. A tool every candidate allows passes."""
+    wide = dict(SIGHTING, tools={"read": "aaaaaaaaaaaa", "write": "bbbbbbbbbbbb"},
+                items={"tool.read": "aaaaaaaaaaaa", "tool.write": "bbbbbbbbbbbb"})
+    path = _save(tmp_path, {"mcp:x": dict(_approved([]), history=[dict(wide)], approved=dict(wide)),
+                            "stdio:x": _approved(["x"])}, strict=False)
+    output, _note = _call(path, "x", "write")
+    assert output is not None
+    assert "'stdio:x'" in output["hookSpecificOutput"]["permissionDecisionReason"]
     assert _call(path, "x", "read")[0] is None
 
 
@@ -162,11 +181,11 @@ def test_an_approved_alias_candidate_still_denies_what_its_baseline_refuses(tmp_
 
 
 def test_the_credential_shape_in_both_modes(tmp_path):
-    """The full table: normal mode passes `read` (no baseline refuses it) and denies `evil`;
-    strict mode denies both (`resolve` picks a never-approved record)."""
+    """The full table: both modes deny both (`resolve` picks a never-approved record). Normal mode
+    passed `read` until W1 class G, which holds a never-approved server on a personal machine."""
     normal = _credential_store(tmp_path / "n", strict=False)
     strict = _credential_store(tmp_path / "s", strict=True)
-    assert _call(normal, "x", "read")[0] is None
+    assert _call(normal, "x", "read")[0] is not None
     assert _call(normal, "x", "evil")[0] is not None
     assert _call(strict, "x", "read")[0] is not None
     assert _call(strict, "x", "evil")[0] is not None

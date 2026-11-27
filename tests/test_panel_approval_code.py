@@ -23,7 +23,7 @@ def _start(tmp_path, monkeypatch):
     """Self-contained (this file may be public): start the panel, return (port, token, log)."""
     monkeypatch.setenv("MCPGAWK_HISTORY", str(tmp_path / "history.json"))
     (tmp_path / "history.json").write_text(json.dumps({"servers": {}}))
-    monkeypatch.setattr(baseline, "approval_blocked_reason", lambda: None)
+    monkeypatch.setattr(baseline, "approval_blocked_reason", lambda *_a, **_k: None)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

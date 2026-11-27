@@ -16,7 +16,8 @@ A wrapper stands INSIDE it. The client's config launches
 so the real server is started by us, in the client's own environment, with the client's own
 credentials, and every byte of the session passes through:
 
-  * `initialize` — the protocol version and the server's own name
+  * `initialize` — the protocol version and the server's own name (a modern agent asks
+    `server/discover` instead, and the name comes from its `_meta` serverInfo)
   * `tools/list` — THE BASELINE, recorded without a scan and without a login
   * every `tools/call` — checked against that baseline as it happens
 
@@ -67,6 +68,11 @@ class Session:
         self.recorded = False
         self.key: str | None = None
         self.notes: list[str] = []
+        #: The server command this wrap launched (set by `run`), and the login fingerprint of OUR
+        #: config entry, looked up once at the first baseline (None = no login, or not certain).
+        self.argv: list[str] = []
+        self.credential_fingerprint: str | None = None
+        self.fingerprint_looked_up = False
 
     @property
     def label(self) -> str:
@@ -93,6 +99,7 @@ def _snapshot(session: Session):
         protocol_version=session.protocol_version,
         tools=list(session.tools),
         server_info=dict(session.server_info),
+        credential_fingerprint=session.credential_fingerprint,
         # WHAT THIS CONNECTION ACTUALLY ASKED FOR, and no more. A wrap rides the client's own
         # session and sees exactly the `tools/list` the client sent — never prompts/list or
         # resources/list, because the client had no reason to send them. Leaving this empty is
@@ -102,6 +109,45 @@ def _snapshot(session: Session):
         # so it says so.
         enumerated=["tool"],
     )
+
+
+def own_login_fingerprint(session: Session, environ: dict[str, str] | None = None) -> str | None:
+    """The login fingerprint of the config entry that launched THIS wrap, exactly as a scan stamps it.
+
+    `scan` files a server whose entry carries a login under `mcp:<name>#<fingerprint>` (ADR-0012
+    addendum: two accounts on one server must not share an approval). wrap used to stamp nothing,
+    so the agent's own session was filed under `mcp:<name>`: a second record for the same server
+    and account (modern-protocol audit gap 2b, 2026-11-20).
+
+    Found with the reader a scan uses (`discover_servers`) and hashed with the function it uses.
+    The match is strict: a wrapped entry with this `--name`, launching this command, whose declared
+    env is the env we were started with. Nothing matching, or several matching with DIFFERENT
+    logins, gives None (as before): a wrong merge would let an approval of one account cover
+    another, which is worse than a split. Any error is None too (rule 2)."""
+    if not session.config_name or not session.argv:
+        return None
+    env = os.environ if environ is None else environ
+    try:
+        from .configedit import is_wrapped, unwrapped_entry
+        from .credentials import fingerprint
+        from .discover import discover_servers
+        found: set[str | None] = set()
+        for entry in discover_servers(cwd=os.getcwd()).values():
+            if not isinstance(entry, dict) or not is_wrapped(entry):
+                continue
+            args = [str(a) for a in (entry.get("args") or [])]
+            if "--name" not in args or args[args.index("--name") + 1:args.index("--name") + 2] != [session.config_name]:
+                continue
+            inner = unwrapped_entry(entry) or {}
+            if [str(inner.get("command") or "")] + [str(a) for a in (inner.get("args") or [])] != session.argv:
+                continue
+            declared = entry.get("env") or {}
+            if not isinstance(declared, dict) or any(env.get(str(k)) != str(v) for k, v in declared.items()):
+                continue
+            found.add(fingerprint(entry))
+        return found.pop() if len(found) == 1 else None
+    except Exception:                              # noqa: BLE001 — rule 2: never break the pipe
+        return None
 
 
 def record_baseline(session: Session, *, now: str | None = None) -> str | None:
@@ -129,6 +175,9 @@ def record_baseline(session: Session, *, now: str | None = None) -> str | None:
         from .measure import measure as _measure   # the package re-exports the FUNCTION under
         # this name, so `from . import measure` binds a function, not the module (cost: one
         # AttributeError swallowed by rule 2, i.e. a silently unrecorded baseline)
+        if not session.fingerprint_looked_up:
+            session.fingerprint_looked_up = True
+            session.credential_fingerprint = own_login_fingerprint(session)
         sn = _snapshot(session)
         m = _measure(sn)
         stamp = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -255,6 +304,22 @@ def _observe(session: Session, raw: bytes, *, from_client: bool) -> None:
             session.server_info = info
             if isinstance(info.get("name"), str):
                 session.server_name = info["name"]
+    elif method == "server/discover":
+        # The MODERN agent's opening (2026-07-28 and the current draft): no `initialize`, and the
+        # server states who it is in `_meta["io.modelcontextprotocol/serverInfo"]` (a SHOULD).
+        # Reading it files this session under the same `mcp:<name>` record a scan uses (scan goes
+        # legacy-first and reads the same name from `initialize`). Before, a modern agent's
+        # session was filed under the config name: two baselines for one server, and an approval
+        # of one did not cover the other (modern-protocol audit, 2026-11-20).
+        # The protocol version is deliberately NOT recorded here: drift compares it only when both
+        # records carry one, so a dual-era server seen modern by an agent and legacy by a scan
+        # would otherwise flip-flop into "protocol changed".
+        meta = result.get("_meta")
+        info = meta.get("io.modelcontextprotocol/serverInfo") if isinstance(meta, dict) else None
+        if isinstance(info, dict) and not session.server_info:
+            session.server_info = info
+            if isinstance(info.get("name"), str):
+                session.server_name = info["name"]
     elif method == "tools/list":
         tools = result.get("tools")
         if isinstance(tools, list):
@@ -312,6 +377,7 @@ def run(argv: list[str], *, name: str | None = None,
     cin = stdin if stdin is not None else sys.stdin.buffer
     cout = stdout if stdout is not None else sys.stdout.buffer
     session = Session(name=name)
+    session.argv = [str(a) for a in argv]
     # `GITHUB_TOKEN=keychain:gh-work` in the config becomes the real token HERE, in the child's
     # environment only. Our own environment keeps the reference; a reference that does not resolve
     # refuses to start the server (inject.py: fail closed, name the reference, never a value).

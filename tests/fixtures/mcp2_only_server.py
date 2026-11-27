@@ -54,8 +54,10 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "tools": TOOLS, "resultType": "complete", "cacheScope": "private", "ttlMs": 0}})
     elif method == "tools/call":
+        # `resultType` is required on modern results (the draft's every example carries it); the
+        # SDK client validates it strictly, so a gateway forwarding this call needs it present.
         send({"jsonrpc": "2.0", "id": mid, "result": {
-            "content": [{"type": "text", "text": "ok"}], "isError": False}})
+            "content": [{"type": "text", "text": "ok"}], "isError": False, "resultType": "complete"}})
     elif method == "ping":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     else:

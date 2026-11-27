@@ -9,6 +9,7 @@ half-way must still produce a file. Everything else is detail.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import zipfile
 
@@ -126,7 +127,7 @@ def test_verify_step_hands_the_engine_a_fleet_config(tmp_path, monkeypatch):
     verify = next(s for s in walk["steps"] if s["name"] == "verify")
     assert verify["outcome"] == checkup.OK
     cmd = verify["command"]                       # recorded paths are pseudonymised (<user>)
-    assert cmd[-4] == "verify" and cmd[-3].endswith("/fleet.json"), cmd
+    assert cmd[-4] == "verify" and cmd[-3].endswith(os.sep + "fleet.json"), cmd
     assert cmd[-2:] == ["--server-timeout", "60"], cmd
 
 

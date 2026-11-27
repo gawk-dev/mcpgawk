@@ -178,7 +178,7 @@ def test_the_on_row_claims_the_behavioural_tier_without_overclaiming_it():
     """B6: the free hook checks observed behaviour since B4 — an ON row that only mentions the
     baseline hides the stronger free tier; one that flatly claims it overclaims on a machine
     where verify has recorded nothing. The hedge is part of the wording."""
-    out = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 1})
+    out = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 1}, baseline_total=1)
     row = next(ln for ln in out.splitlines() if "Claude Code" in ln)
     assert "observed behaviour" in row
     assert "where recorded" in row
@@ -244,7 +244,12 @@ def test_collect_and_render_is_render_over_collect():
     from mcpgawk import status
     collected = status.collect()
     assert isinstance(collected, dict) and "hook_health" in collected
-    assert status.render(**collected) == status.collect_and_render()
+    # Render over collect, then only the "  ! " notes (hook put-backs, org notices, and on a
+    # personal machine the `approvals lock` hint, W1 class H step H1).
+    body, text = status.render(**collected), status.collect_and_render()
+    assert text.startswith(body)
+    tail = text[len(body):]
+    assert tail == "" or all(ln.startswith("  ! ") for ln in tail.lstrip("\n").splitlines())
 
 
 def test_collect_reads_the_profile_the_rest_of_the_product_writes(tmp_path, monkeypatch):

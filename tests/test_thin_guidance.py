@@ -14,6 +14,7 @@ that says a server is reachable but under-states what it can do to you has faile
 from __future__ import annotations
 
 import asyncio
+import sys
 
 from mcpgawk.fleet import state_of
 from mcpgawk.measure import measure
@@ -117,7 +118,7 @@ def test_a_declared_destructive_tool_with_no_description_is_flagged():
 
 def test_missing_program_detection():
     assert _missing_program("/Applications/Nope.app/Contents/MacOS/nope") is True
-    assert _missing_program("/bin/sh") is False
+    assert _missing_program(sys.executable) is False      # a program that is there on every platform
     assert _missing_program("definitely-not-a-real-binary-xyz") is True
     assert _missing_program("") is False
 
@@ -157,6 +158,6 @@ def test_a_dangling_entry_is_reported_even_when_local_scanning_was_DECLINED():
     assert "would run" in row.detail
     assert len(row.clients) == 3          # still approved in all three
 
-    alive = skipped_row("a-live-server", {"command": "/bin/sh"})
+    alive = skipped_row("a-live-server", {"command": sys.executable})
     assert alive.state == "SKIPPED"       # a real program is still just "not launched"
     assert "not launched" in alive.detail

@@ -28,6 +28,7 @@ import pytest
 
 from mcpgawk import oauth_login
 from mcpgawk.probe import probe_url
+from test_owner_only_is_a_posix_promise import assert_owner_only
 
 FIXTURE = Path(__file__).parent / "fixtures" / "oauth_mcp_server.py"
 
@@ -131,7 +132,7 @@ def test_the_token_is_stored_for_next_time_and_kept_private(oauth_base, store, c
 
     files = list(store.glob("*.json"))
     assert len(files) == 1, f"expected one per-server token file, got {files}"
-    assert oct(files[0].stat().st_mode & 0o777) == "0o600", "a token file must not be world-readable"
+    assert_owner_only(files[0], msg="a token file must not be world-readable")
     saved = _stored(files[0])
     assert saved["tokens"]["access_token"], "no access token was persisted"
 

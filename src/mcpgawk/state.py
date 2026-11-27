@@ -62,7 +62,20 @@ def secure_dir(path: str | os.PathLike) -> Path:
     except OSError:
         return p                            # caller's own write will surface the real problem
     _tighten(p, 0o700)                      # existing dirs created before this shipped
+    _let_the_owner_in(p)
     return p
+
+
+def _let_the_owner_in(p: Path) -> None:
+    """Windows: this account's own inheritable entry on a state folder (win_trust.let_the_owner_in,
+    the one rule the call log and the hook use too). Nothing happens elsewhere."""
+    if sys.platform != "win32":
+        return
+    try:
+        from . import win_trust
+        win_trust.let_the_owner_in(p)
+    except Exception:                       # noqa: BLE001 - best-effort, like _tighten
+        return
 
 
 def secure_file(path: str | os.PathLike) -> bool:
@@ -88,6 +101,18 @@ def harden(path: str | os.PathLike, *, sidecars: bool = False) -> bool:
             if side.exists():
                 ok &= secure_file(side)
     return ok
+
+
+#: FOUNDER 2026-11-25: on Windows, owner-only protection of personal files is a stated limit for
+#: 0.1.95 (ACLs later). Mode bits do not exist there, so no text may say "0600" on Windows.
+WINDOWS_LIMIT_WORDS = "on Windows, mcpgawk does not yet restrict this file to your account"
+
+
+def owner_only_words(posix_words: str = "0600", *, platform: str | None = None) -> str:
+    """What may honestly be said about a personal file's protection on this platform: the mode
+    where mode bits exist, the stated limit on Windows. One wording, used wherever a path is shown
+    with its protection."""
+    return WINDOWS_LIMIT_WORDS if (platform or sys.platform) == "win32" else posix_words
 
 
 def warn_if_exposed(path: str | os.PathLike, label: str) -> None:

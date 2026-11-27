@@ -26,6 +26,8 @@ import pytest
 
 from mcpgawk import approval_lock as al
 from mcpgawk import history
+from test_owner_only_is_a_posix_promise import posix_modes_only
+from test_the_suite_env_is_portable import play_root
 
 PASS = "correct horse battery staple"
 SIGHTING = {"pin": "p1", "tools": {"read": "aaaaaaaaaaaa"}, "items": {"tool.read": "aaaaaaaaaaaa"},
@@ -52,7 +54,7 @@ def anchor_dir(tmp_path, monkeypatch):
     os.chmod(d, 0o755)
     os.chmod(d.parent, 0o755)
     monkeypatch.setattr(al, "ANCHOR_DIRS", {al._platform(): d})
-    monkeypatch.setattr(al, "_root_owned", lambda st: st.st_uid == os.getuid())
+    play_root(monkeypatch)
     return d
 
 
@@ -175,6 +177,7 @@ def test_a_signed_approval_verifies_and_covers_what_enforcement_reads(store, anc
         assert history.signature_state(tampered, "mcp:srv") == "invalid", field
 
 
+@posix_modes_only
 def test_the_key_file_is_private(store, anchor_dir):
     _lock(store, anchor_dir)
     mode = stat.S_IMODE(al.key_path(store).stat().st_mode)

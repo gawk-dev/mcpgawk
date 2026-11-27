@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from test_owner_only_is_a_posix_promise import assert_owner_only, posix_modes_only
+
 FIXTURE = Path(__file__).parent / "fixtures" / "toy_mcp_server.py"
 
 
@@ -42,6 +44,12 @@ def archive(tmp_path_factory) -> Path:
     home = tmp_path_factory.mktemp("home")
     (home / ".claude.json").write_text(json.dumps({"mcpServers": {
         "toy": {"command": sys.executable, "args": [str(FIXTURE)]}}}), encoding="utf-8")
+    # Set for the verify run only, and PUT BACK: this module fixture used to leave HOME,
+    # USERPROFILE, GAWK_BEHAVIOUR_PROFILE and MCPGAWK_HISTORY pointing here for every later test
+    # in its worker, which then ran on this home and this store (the real_home tests in
+    # test_behaviour_default failed on it in the 2026-11-27 gate at 7dda9b1a).
+    keys = ("HOME", "USERPROFILE", "GAWK_BEHAVIOUR_PROFILE", "MCPGAWK_HISTORY")
+    prior = {k: os.environ.get(k) for k in keys}
     for key, value in (("HOME", str(home)), ("USERPROFILE", str(home)),
                        ("GAWK_BEHAVIOUR_PROFILE", str(home / ".gawk" / "behaviour.json")),
                        ("MCPGAWK_HISTORY", str(home / "history.json"))):
@@ -53,18 +61,25 @@ def archive(tmp_path_factory) -> Path:
         panel.run_verify_fleet("toy")
     finally:
         os.chdir(cwd)
+        for key, value in prior.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
     root = home / ".gawk" / "verify-runs"
     assert root.is_dir(), "no run archive was created — every assertion below would be vacuous"
     assert list(root.glob("*/*")), "the archive is empty — nothing is being asserted"
     return root
 
 
+@posix_modes_only
 def test_the_archive_root_is_owner_only(archive: Path):
     """`Path.mkdir(mode=…, parents=True)` applies the mode to the final component only, so securing
     the run directory left this at 0755. Found by re-measuring a fix instead of assuming it."""
     assert _mode(archive) == 0o700
 
 
+@posix_modes_only
 def test_every_run_directory_and_file_is_owner_only(archive: Path):
     for run_dir in archive.glob("*"):
         assert _mode(run_dir) == 0o700, f"{run_dir.name} is not owner-only"
@@ -86,4 +101,4 @@ def test_the_runtime_decision_log_is_owner_only(tmp_path: Path):
     target = tmp_path / "calls.jsonl"
     assert spool.append({"ts": "t", "server": "s", "tool": "t", "decision": "allow"},
                         path=str(target)) is True
-    assert _mode(target) == 0o600
+    assert_owner_only(target)

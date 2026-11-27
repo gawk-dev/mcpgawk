@@ -64,6 +64,26 @@ def _walk_entries(node: Any, server: str, trail: tuple[str, ...] = ()) -> list[t
     return found
 
 
+def keep_backups(path: Path) -> Path:
+    """THE backup rule for every config mcpgawk edits. The FIRST backup ever taken
+    (`<name>.mcpgawk-backup`) is the person's original and is never overwritten; each edit also keeps
+    a dated copy of what it replaced, which is returned. Review N18 (2026-11-12) fixed this here;
+    guard.py kept its own copy of the old one-name rule and overwrote the original on every hook
+    install and uninstall (Windows laptop, 2026-11-22, W36). Raises OSError."""
+    real = path.resolve()
+    first = real.with_name(real.name + ".mcpgawk-backup")
+    if not first.exists():
+        shutil.copy2(real, first)
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    backup = real.with_name(f"{real.name}.mcpgawk-backup-{stamp}")
+    n = 1
+    while backup.exists():
+        n += 1
+        backup = real.with_name(f"{real.name}.mcpgawk-backup-{stamp}-{n}")
+    shutil.copy2(real, backup)
+    return backup
+
+
 def _write_config(path: Path, new_text: str) -> Path:
     """Write `new_text` over the config at `path`, changing nothing else about the FILE.
     Returns the backup written for this edit. Raises OSError.
@@ -78,16 +98,7 @@ def _write_config(path: Path, new_text: str) -> Path:
     real = path.resolve()
     raw = real.read_bytes()
     crlf = b"\r\n" in raw
-    first = real.with_name(real.name + ".mcpgawk-backup")
-    if not first.exists():
-        shutil.copy2(real, first)
-    stamp = time.strftime("%Y%m%dT%H%M%S")
-    backup = real.with_name(f"{real.name}.mcpgawk-backup-{stamp}")
-    n = 1
-    while backup.exists():
-        n += 1
-        backup = real.with_name(f"{real.name}.mcpgawk-backup-{stamp}-{n}")
-    shutil.copy2(real, backup)
+    backup = keep_backups(real)
     fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=".mcpgawk-", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8", newline="\r\n" if crlf else "\n") as fh:
         fh.write(new_text)

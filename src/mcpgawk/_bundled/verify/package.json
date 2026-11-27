@@ -24,10 +24,13 @@
   "dependencies": {
     "@gawk/oracle": "file:packages/oracle",
     "@gawk/sandbox": "file:packages/sandbox",
-    "@modelcontextprotocol/sdk": "1.30.0"
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "cross-spawn": "7.0.6"
   },
   "private": true,
-  "devDependencies": {},
+  "devDependencies": {
+    "@types/cross-spawn": "6.0.6"
+  },
   "optionalDependencies": {},
   "pnpm": {}
 }

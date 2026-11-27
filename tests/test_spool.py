@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 from mcpgawk import spool
+from test_the_suite_env_is_portable import home_env
 
 HOOK = Path(__file__).resolve().parents[1] / "src" / "mcpgawk" / "guard_hook.py"
 
@@ -106,7 +107,7 @@ def test_a_cursor_event_is_recorded_as_cursor_not_claude_code(tmp_path):
         "tool_input": json.dumps({"query": "CURSOR-SECRET-VALUE"}),
     })
     r = _run_hook(path, event, "--format", "cursor")
-    assert r.returncode == 0
+    assert r.returncode == 2   # held: vault-rag is not approved here (class G), exit-coded agent
     written = path.read_text(encoding="utf-8")
     assert "CURSOR-SECRET-VALUE" not in written, "arguments leaked into the spool"
     row = json.loads(written.splitlines()[0])
@@ -120,7 +121,7 @@ def test_a_codex_event_is_recorded_as_codex(tmp_path):
     """Same mislabelling class as Cursor: each agent's decisions must carry its own name."""
     path = tmp_path / "calls.jsonl"
     r = _run_hook(path, _event(), "--format", "codex")
-    assert r.returncode == 0
+    assert r.returncode == 2   # held: vault-rag is not approved here (class G), exit-coded agent
     row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
     assert row["adapter"] == "codex"
     assert row["tool"] == "vault_search"
@@ -297,7 +298,8 @@ def test_spool_without_a_package_is_told_the_store_and_never_guesses(monkeypatch
     for env in (str(tmp_path / "elsewhere" / "history.json"), None):
         if env is None:
             monkeypatch.delenv("MCPGAWK_HISTORY", raising=False)
-            monkeypatch.setenv("HOME", str(tmp_path))
+            for k, v in home_env(tmp_path).items():      # HOME, and USERPROFILE on Windows
+                monkeypatch.setenv(k, v)
         else:
             monkeypatch.setenv("MCPGAWK_HISTORY", env)
         expect = os.path.join(os.path.dirname(os.path.abspath(history.default_path())), "calls.jsonl")

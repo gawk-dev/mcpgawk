@@ -50,7 +50,7 @@ PAID_MODULE_NAMES = ("trustindex", "finix", "receipt.py")
 #: exist; tests/test_public_artifact_gate.py derives both sets from the paid tree and fails the
 #: moment they differ, so a new paid module cannot be forgotten. Shared names (cli.py, adapters,
 #: _bundled) cannot be told apart by name; the package-root check covers those.
-PAID_DIRS = ("detectors", "enforce", "finix", "monitor", "trustindex")
+PAID_DIRS = ("detectors", "enforce", "finix", "monitor", "plane", "trustindex")
 PAID_FILES = ("licensing.py", "receipt.py", "schema.py", "secrets.py", "source_audit.py")
 
 

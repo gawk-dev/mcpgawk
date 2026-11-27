@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 
 from mcpgawk import protect
+from test_owner_only_is_a_posix_promise import posix_modes_only
 
 
 # --- what the user is told before being asked ------------------------------------------------- #
@@ -95,6 +96,7 @@ def test_a_corrupt_or_unknown_consent_file_reads_as_never_asked(tmp_path, monkey
         assert protect.load_consent() is None, f"{content!r} was accepted as a decision"
 
 
+@posix_modes_only
 def test_the_consent_file_is_owner_only(tmp_path, monkeypatch):
     path = tmp_path / "consent.json"
     monkeypatch.setattr(protect, "CONSENT_PATH", path)

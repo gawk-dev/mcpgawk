@@ -30,7 +30,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 try:
@@ -48,6 +47,16 @@ MARKER = "mcpgawk-guard"
 #: the right default for an availability-critical path — but 10s is already ~1000x the measured
 #: 10ms cost, so hitting it means something is genuinely wrong.
 HOOK_TIMEOUT_S = 10
+#: Agents whose hook `timeout` field is in MILLISECONDS. Gemini CLI: docs/hooks/reference.md
+#: "Execution timeout in milliseconds (default: 60000)"; hookRunner.ts kills a hook at the
+#: deadline and the tool RUNS. Writing 10 there gave the hook 10 ms, so every Gemini MCP call went
+#: through unchecked (found 2026-11-23). Every other agent here reads seconds.
+_TIMEOUT_IN_MS = {"gemini"}
+
+
+def hook_timeout_value(adapter) -> int:
+    """The `timeout` this agent must be given for HOOK_TIMEOUT_S seconds, in ITS unit."""
+    return HOOK_TIMEOUT_S * 1000 if getattr(adapter, "fmt", "") in _TIMEOUT_IN_MS else HOOK_TIMEOUT_S
 
 #: Only MCP tools. A guard that matched `*` would run on every Bash and Edit call for nothing.
 MCP_MATCHER = "mcp__.*"
@@ -64,8 +73,234 @@ def hook_script_path() -> Path:
 def hook_command(python: str | None = None) -> str:
     """The command string written into settings. Absolute interpreter AND absolute script: the
     hook runs with whatever cwd and PATH the agent happens to have, so neither can be assumed."""
-    interpreter = python or sys.executable
-    return f'"{interpreter}" "{hook_script_path()}"  # {MARKER}'
+    # The SAME string the per-agent path writes for Claude Code (W37, Windows laptop 2026-11-22):
+    # `guard install` and bare `mcpgawk` wrote two different commands for one hook.
+    return build_command("claude", python or sys.executable, str(hook_script_path()), install_mode())
+
+
+# ------------------------------------------------------------------- the installed command (W1 C) #
+# The hook command is the one thing the agent runs, and four things went wrong with it (audit
+# 2026-11-22 rows 9, 10, 11, 15 and the review of 2026-11-22):
+#
+#   * STEERED. The interpreter ran without `-E`, so a PYTHONPATH in the agent's environment loaded
+#     code into the hook, and MCPGAWK_HISTORY / MCPGAWK_SPOOL / GAWK_BEHAVIOUR / HOME pointed it at
+#     a store the agent wrote. Now the interpreter always runs `-E -s` (every PYTHON* variable
+#     ignored; no user site found through the agent's HOME, so no agent-written usercustomize or
+#     .pth runs at start-up), and under `sys.flags.ignore_environment` the hook drops every
+#     MCPGAWK_*/GAWK_* variable, takes HOME from the OS account and adds THAT account's user site
+#     itself (guard_hook._not_steered), which a `pip install --user` mcpgawk needs (cryptography).
+#     An account home that cannot be read holds every call. The cwd entry `-c` puts first on
+#     sys.path is the launcher's first deletion (`-P` would do it, but only from 3.11; we support
+#     3.10), and the script is exec'd, not run by path, so its own folder is never on sys.path.
+#   * SCRIPT MISSING (row 9). `python missing.py` exits 2, which every agent reads as DENY, so a
+#     half-removed install blocked every MCP call on a personal laptop. The interpreter now runs a
+#     short launcher (`-c _BOOT`) that opens the script itself; when it is gone it prints the fix
+#     and exits with the code the install-time mode chose: 1 on a personal laptop (a hook failure:
+#     the call goes through, the agent shows the message), 2 on a locked or organisation machine
+#     (a deny everywhere). The launcher holds no quote, `$`, backtick, backslash or `!`, so it is
+#     the same text under sh, PowerShell, JSON and Kimi's single-quoted TOML.
+#   * INTERPRETER MISSING (row 10) and any other failure to start: only the agent decides, so its
+#     fail-closed knob follows the mode (FOUNDER 2026-11-22, Q-E):
+#       - Cursor `failClosed` (docs at cursor.com/docs/agent/hooks: "When true, hook failures
+#         (crash, timeout, non-zero exit code, no output) block the action"; default false):
+#         false on personal, true on locked, organisation and undecidable machines.
+#       - Claude Code `onFailure` (docs at code.claude.com/docs/en/hooks: "continue" or "block",
+#         "Requires Claude Code v2.1.295 or later"): "continue" on personal, written explicitly
+#         because on Windows without Git Bash an unset onFailure BLOCKS a failed PreToolUse hook;
+#         "block" everywhere else.
+#       - Codex (docs at learn.chatgpt.com/docs/hooks, read 2026-11-23): there is no failure
+#         field, so nothing is written; Gemini CLI, Windsurf and Kimi likewise have none here.
+#   * WINDOWS WITHOUT GIT BASH (row 15, W49). Claude Code runs a shell-form command in PowerShell
+#     there, and a command that starts with a quoted path is printed, not run. On Windows the
+#     Claude Code hook is written in exec form (`command` = the interpreter, `args` = the rest; no
+#     shell) ONLY when the installed Claude Code is 2.1.139 or later: the changelog
+#     (code.claude.com/docs/en/changelog, 2.1.139, May 11 2026) is where "Added hook `args:
+#     string[]` field (exec form)" first appears. An older client would ignore `args` and run the
+#     bare interpreter with the event on stdin, a silent allow, so an older or undetectable Claude
+#     Code keeps the shell form. Shell form everywhere else.
+#
+# The mode is read when the hook is written, so it goes stale when the machine is locked or
+# unlocked later: `hook_health_for` reports a hook whose launcher or knob disagrees with the mode
+# now as broken, and `mcpgawk guard install` rewrites it.
+
+#: The launcher. argv after `-c`: script, --format, FMT, EXIT_IF_MISSING, MESSAGE_IF_MISSING, and
+#: under cmd.exe (where `#` is no comment) also `#` and the marker: so every field is read by its
+#: POSITION from the front, and an exit code that is not a digit is 2 (a deny), never a traceback.
+#: `del sys.path[0]` first: without -P, `-c` puts the cwd (the agent's project) at the front of
+#: sys.path. `io` and `os` are already imported by interpreter start-up, so nothing is looked up
+#: on that entry before it goes.
+_BOOT = ("import sys;del sys.path[0];import io,os;a=sys.argv;s=a[1];sys.argv=a[1:4];"
+         "o=os.path.isfile(s);e=a[4:5]+[a[0]];"
+         "o or print(a[5:6] and a[5],file=sys.stderr);"
+         "o or sys.exit(int(e[0]) if e[0].isdigit() else 2);__file__=s;"
+         "exec(io.open_code(s).read())")
+
+#: What the launcher says when the hook file is gone. Starts with MARKER so an exec-form entry
+#: (whose `command` is the bare interpreter) is still recognised as ours.
+_MISSING_PASS = (f"{MARKER} cannot run: its hook file is missing, so this MCP call goes through "
+                 "UNCHECKED. Fix: run mcpgawk guard install")
+_MISSING_BLOCK = (f"{MARKER} cannot run: its hook file is missing, so this MCP call is BLOCKED on "
+                  "this locked or managed machine. Fix: run mcpgawk guard install")
+
+
+def install_mode() -> str:
+    """This machine's mode exactly as the hook decides it: personal, locked, organisation or
+    undecidable (guard_hook._machine_mode, W1 class D). Never a second inference."""
+    try:
+        from . import guard_hook
+        return guard_hook._machine_mode()
+    except Exception:                              # noqa: BLE001 - cannot tell is undecidable
+        return "undecidable"
+
+
+def _fails_closed(mode: str) -> bool:
+    """Only a personal laptop lets a call through when our hook cannot run (FOUNDER 2026-11-22)."""
+    return mode != "personal"
+
+
+def build_argv(fmt: str, interpreter: str, script: str, mode: str) -> list[str]:
+    """The hook's argument vector. Pure: no filesystem, no platform, so a Windows path is testable
+    on any machine."""
+    closed = _fails_closed(mode)
+    return [interpreter, "-E", "-s", "-c", _BOOT, script, "--format", fmt,
+            "2" if closed else "1", _MISSING_BLOCK if closed else _MISSING_PASS]
+
+
+def _on_windows() -> bool:
+    """One place to ask (patched by tests that play Windows on another platform)."""
+    return os.name == "nt"
+
+
+def _join(argv: list[str], windows: bool | None = None) -> str:
+    """argv as ONE shell-form command: every free-text element in double quotes. None of them holds
+    a double quote, `$` or backtick, so sh, PowerShell and cmd read it alike.
+
+    INTERPRETER MISSING on a locked, organisation or undecidable machine: `|| exit 2` turns the
+    shell's 127 (and a crash's 1) into the deny every agent reads, and leaves 0 and 2 as they are.
+    For EVERY agent, Claude Code and Cursor included: their own knob (onFailure / failClosed) stays,
+    but a Claude Code older than 2.1.295 ignores onFailure, so the exit code is the floor. POSIX
+    shells only: Windows PowerShell 5.1 has no `||`, so it is not written there."""
+    interpreter, e_flag, s_flag, c_flag, boot, script, fmt_flag, fmt, code, msg = argv
+    win = _on_windows() if windows is None else windows
+    closed_by_exit = code == "2" and not win
+    return (f'"{interpreter}" {e_flag} {s_flag} {c_flag} "{boot}" "{script}" {fmt_flag} {fmt} {code} '
+            f'"{msg}"{" || exit 2" if closed_by_exit else ""}  # {MARKER}')
+
+
+def build_command(fmt: str, interpreter: str, script: str, mode: str,
+                  windows: bool | None = None) -> str:
+    """The shell-form command string, and the canonical text of an exec-form entry."""
+    return _join(build_argv(fmt, interpreter, script, mode), windows)
+
+
+def knobs_for(fmt: str, mode: str) -> dict[str, Any]:
+    """The agent's own fail-closed field for this mode; {} for an agent that has none."""
+    closed = _fails_closed(mode)
+    if fmt == "cursor":
+        return {"failClosed": closed}
+    if fmt == "claude":
+        return {"onFailure": "block" if closed else "continue"}
+    return {}
+
+
+#: The first Claude Code with exec-form hooks (`args`): changelog 2.1.139, May 11 2026.
+CLAUDE_ARGS_MIN = (2, 1, 139)
+
+
+def _version_tuple(text: str | None) -> tuple[int, ...] | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+_CLAUDE_VERSION: list = []                         # one lookup per process; [] = not looked up
+
+
+def _claude_code_version() -> str | None:
+    """`claude --version` of the Claude Code on PATH, or None when there is none or it fails.
+    Asked only on Windows, only to choose the hook's form; cached for the process."""
+    if not _CLAUDE_VERSION:
+        out = None
+        try:
+            import shutil
+            import subprocess
+            exe = shutil.which("claude")
+            if exe:
+                out = subprocess.run([exe, "--version"], capture_output=True, text=True,
+                                     timeout=10).stdout
+        except Exception:                          # noqa: BLE001 - unknown keeps the shell form
+            out = None
+        _CLAUDE_VERSION.append(out)
+    return _CLAUDE_VERSION[0]
+
+
+def _exec_form(fmt: str, windows: bool | None = None, claude_version: str | None = None) -> bool:
+    """Claude Code on Windows, and only a Claude Code known to read `args` (row 15; see the block
+    comment above). Anything older or undetectable keeps the shell form it had before."""
+    if fmt != "claude" or not (_on_windows() if windows is None else windows):
+        return False
+    v = _version_tuple(claude_version if claude_version is not None else _claude_code_version())
+    return v is not None and v >= CLAUDE_ARGS_MIN
+
+
+def build_entry(fmt: str, interpreter: str, script: str, mode: str, *, timeout: int,
+                nested: bool, windows: bool | None = None) -> dict[str, Any]:
+    """ONE hook entry, for every writer (W37): `nested` adds the `type` the Claude-style schemas
+    carry; the knobs follow the mode."""
+    argv = build_argv(fmt, interpreter, script, mode)
+    entry: dict[str, Any] = {"type": "command"} if nested else {}
+    if _exec_form(fmt, windows):
+        entry.update({"command": argv[0], "args": argv[1:]})
+    else:
+        entry["command"] = _join(argv, windows)
+    entry["timeout"] = timeout
+    entry.update(knobs_for(fmt, mode))
+    return entry
+
+
+def _our_entries(node: Any) -> list[dict]:
+    """Every one of OUR hook entries anywhere in a loaded config, whatever the nesting."""
+    found: list[dict] = []
+    if isinstance(node, dict):
+        if _entry_command(node) is not None:
+            found.append(node)
+        for value in node.values():
+            found.extend(_our_entries(value))
+    elif isinstance(node, list):
+        for value in node:
+            found.extend(_our_entries(value))
+    return found
+
+
+def stale_reason(settings: Any, fmt: str, mode: str | None = None,
+                 windows: bool | None = None) -> str | None:
+    """Why OUR entries in this loaded config are not what `guard install` writes for this machine
+    NOW (launcher form, `-E`, the mode's exit code and knob), or None. Same interpreter and script
+    as configured: where they point is `_still_runs`'s question, not this one."""
+    mode = install_mode() if mode is None else mode
+    for entry in _our_entries(settings):
+        cmd = _entry_command(entry) or ""
+        m = _HOOK_CMD.match(cmd)
+        if m is None:
+            return "has a command mcpgawk does not write"
+        if cmd != build_command(fmt, m.group(1), m.group(2), mode, windows):
+            return (f"is not the command mcpgawk writes for a {mode} machine (an older form, or "
+                    f"written before this machine's mode changed)")
+        # The form is judged as WRITTEN (review 2026-11-23): exec form is right for Claude Code on
+        # Windows, shell form is right everywhere. Which form to write needs the Claude Code
+        # version, and that is asked only at install and repair: never here, because status,
+        # hook_health_for and the 15-minute watch all come through this, and the watch job's PATH
+        # may hold no `claude` (or another one), which flapped an exec-form hook to BROKEN.
+        if "args" in entry and not (fmt == "claude" and (_on_windows() if windows is None
+                                                         else windows)):
+            return "is in exec form, which only Claude Code on Windows is written in"
+        for key, want in knobs_for(fmt, mode).items():
+            if entry.get(key) != want:
+                return f"has {key} {entry.get(key)!r}, and on a {mode} machine it must be {want!r}"
+    return None
+
+
+def _stale(settings: Any, fmt: str) -> bool:
+    return stale_reason(settings, fmt) is not None
 
 
 def _load_settings(path: Path) -> dict[str, Any]:
@@ -104,15 +339,32 @@ def _atomic_write(path: Path, data: dict[str, Any]) -> None:
 
 
 def _backup(path: Path) -> Path | None:
+    """configedit.keep_backups: the original is kept forever, each edit gets a dated copy (W36)."""
     if not path.is_file():
         return None
-    backup = path.with_suffix(path.suffix + ".mcpgawk-backup")
-    shutil.copy2(path, backup)
-    return backup
+    from .configedit import keep_backups
+    return keep_backups(path)
 
 
 def _is_ours(entry: dict) -> bool:
-    return MARKER in str(entry.get("command", ""))
+    if MARKER in str(entry.get("command", "")):
+        return True
+    args = entry.get("args")                       # exec form: the marker rides in the message
+    return isinstance(args, list) and any(MARKER in str(a) for a in args)
+
+
+def _entry_command(entry: dict) -> str | None:
+    """OUR entry as one command string: as written for shell form, joined for exec form (the same
+    text `build_command` gives, so a recorded command compares across both forms)."""
+    cmd = entry.get("command")
+    args = entry.get("args")
+    if isinstance(cmd, str) and isinstance(args, list):
+        if not any(isinstance(a, str) and MARKER in a for a in args):
+            return None
+        if len(args) == 9 and all(isinstance(a, str) for a in args):
+            return _join([cmd, *args])
+        return " ".join(f'"{x}"' for x in [cmd, *map(str, args)]) + f"  # {MARKER}"
+    return cmd if isinstance(cmd, str) and MARKER in cmd else None
 
 
 def _our_commands(node: Any) -> list[str]:
@@ -120,8 +372,8 @@ def _our_commands(node: Any) -> list[str]:
     agent's nesting shape — one walker instead of five schema-specific readers."""
     found: list[str] = []
     if isinstance(node, dict):
-        cmd = node.get("command")
-        if isinstance(cmd, str) and MARKER in cmd:
+        cmd = _entry_command(node)
+        if cmd is not None:
             found.append(cmd)
         for value in node.values():
             found.extend(_our_commands(value))
@@ -131,7 +383,9 @@ def _our_commands(node: Any) -> list[str]:
     return found
 
 
-_HOOK_CMD = re.compile(r'^"([^"]+)" "([^"]+)"')
+#: Interpreter and script of OUR command: the launcher form (`"py" -E -c "..." "script"`) and the
+#: form written before 2026-11-23 (`"py" "script"`), which still runs and is reported stale.
+_HOOK_CMD = re.compile(r'^"([^"]+)" (?:-[EI] (?:-s )?-c "[^"]*" )?"([^"]+)"')
 
 
 def _still_runs(command: str) -> bool:
@@ -163,6 +417,7 @@ def install(path: Path | None = None, *, python: str | None = None) -> str:
     target = path or CLAUDE_USER_SETTINGS
     settings = _load_settings(target)
     already = is_installed(settings)
+    script: str | None = None
     # A WORKING hook is never re-pointed by whoever happened to run this. The scan arms
     # protection on every run, so a run from a throwaway venv (pipx run, CI, a scratch env)
     # used to aim the hook at an interpreter that dies with that venv — protection that looks
@@ -170,9 +425,17 @@ def install(path: Path | None = None, *, python: str | None = None) -> str:
     if already and python is None:
         cmds = _our_commands(settings)
         if cmds and all(_still_runs(c) for c in cmds):
-            return (f"mcpgawk guard already installed in {target} — left where it is."
-                    f"\n  (`mcpgawk guard uninstall` first if you want it moved to this "
-                    f"environment)")
+            if not _stale(settings, "claude"):
+                return (f"mcpgawk guard already installed in {target} — left where it is."
+                        f"\n  (`mcpgawk guard uninstall` first if you want it moved to this "
+                        f"environment)")
+            # Runs, but its launcher or knob is not this mode's: rewrite it IN PLACE, each entry
+            # keeping its own interpreter and script.
+            _rewrite_in_place(settings, "claude", HOOK_TIMEOUT_S)
+            backup = _backup(target)
+            _atomic_write(target, settings)
+            return (f"mcpgawk guard updated in place in {target}"
+                    + (f"\n  previous settings backed up to {backup}" if backup else ""))
 
     hooks = settings.setdefault("hooks", {})
     if not isinstance(hooks, dict):
@@ -196,8 +459,9 @@ def install(path: Path | None = None, *, python: str | None = None) -> str:
 
     cleaned.append({
         "matcher": MCP_MATCHER,
-        "hooks": [{"type": "command", "command": hook_command(python),
-                   "timeout": HOOK_TIMEOUT_S}],
+        "hooks": [build_entry("claude", python or sys.executable,
+                              script or str(hook_script_path()), install_mode(),
+                              timeout=HOOK_TIMEOUT_S, nested=True)],
     })
     hooks["PreToolUse"] = cleaned
 
@@ -288,6 +552,10 @@ def status(path: Path | None = None) -> str:
         lines.append("  command: none readable in this file — the hook cannot be verified")
     if not healthy:
         lines.append("  fix: `mcpgawk guard install` re-points it at this interpreter")
+    elif (why := stale_reason(settings, "claude")):
+        lines[0] = f"mcpgawk guard: INSTALLED but BROKEN in {target}"
+        lines.append(f"  the hook {why}")
+        lines.append("  fix: `mcpgawk guard install` rewrites it in place")
     lines.append("  decision: local — reads your approved baseline and the behavioural profile "
                  "verify recorded; nothing leaves this machine.")
     return "\n".join(lines)
@@ -300,6 +568,93 @@ def _strict_now() -> bool:
     return history.guard_strict(history.load())
 
 
+def _record_claude_protected() -> None:
+    """`guard install` on the real Claude Code settings is a person protecting that agent."""
+    try:
+        from . import agents as _agents
+        from . import hook_watch
+        adapter = _agents.ADAPTERS.get("claude-code")
+        if adapter is not None and adapter.config == CLAUDE_USER_SETTINGS:
+            hook_watch.record_protected(adapter)
+    except Exception:                              # noqa: BLE001 - the install itself succeeded
+        pass
+
+
+def _rewrite_hooked_agents() -> list[str]:
+    """`mcpgawk guard install` is the fix the hook's own message names, so it must also rewrite
+    every OTHER agent that already carries our hook (a stale knob after a mode change, a hook from
+    before `-E`, a dead interpreter). An agent without our hook is not touched: adding one is the
+    person's choice, made on bare `mcpgawk` or the panel."""
+    out: list[str] = []
+    try:
+        from . import agents as _agents
+    except Exception:                              # noqa: BLE001 - the Claude Code install stands
+        return out
+    for adapter in _agents.ADAPTERS.values():
+        if adapter.fmt == "claude" and adapter.config == CLAUDE_USER_SETTINGS:
+            continue                                # written just above by install()
+        if not is_installed_for(adapter):
+            continue
+        try:
+            out.append(install_for(adapter))
+        except (GuardError, OSError) as exc:
+            out.append(f"  {adapter.label}: could not rewrite its hook: {exc}")
+            continue
+        try:
+            # A person protected it: the record follows the rewritten command, so a later put-back
+            # restores this form and not the one from before.
+            from . import hook_watch
+            rec = hook_watch._load()["agents"].get(adapter.key)
+            if isinstance(rec, dict) and rec.get("state") == "protected":
+                hook_watch.record_protected(adapter)
+        except Exception:                          # noqa: BLE001 - the rewrite itself succeeded
+            pass
+    return out
+
+
+def _watch(args: list[str]) -> int:
+    """`mcpgawk guard watch`: one pass that puts back a hook a person installed and something else
+    removed. `--install` / `--remove` manage the 15-minute job that runs this pass."""
+    from . import hook_job, hook_watch
+    if "--install" in args and "--remove" in args:
+        print("mcpgawk guard: choose --install or --remove, not both", file=sys.stderr)
+        return 2
+    try:
+        if "--install" in args:
+            print("\n".join(hook_job.install()))
+            return 0
+        if "--remove" in args:
+            # Removing the check is weakening the guard: a person, not an agent (as uninstall).
+            from . import history
+            blocked = history.approval_blocked_reason("Removing the background check")
+            if blocked:
+                print(f"mcpgawk guard: refusing to remove the background check — {blocked}",
+                      file=sys.stderr)
+                return 4
+            print("\n".join(hook_job.remove()))
+            return 0
+    except hook_job.Unsupported as exc:
+        print(f"mcpgawk guard: {exc}", file=sys.stderr)
+        return 2
+    said = hook_watch.watch_all()
+    for w in said:
+        print(f"  {w['message']}")
+    # A machine that JOINED an organisation reports on the same 15-minute pass (FOUNDER
+    # 2026-11-20 "2. yes"). Unjoined machines send nothing; a failure never stops this pass.
+    try:
+        from . import org_send
+        org_send.send()
+    except Exception:                              # noqa: BLE001
+        pass
+    if not said:
+        print("  guard hooks: nothing to put back.")
+    job = hook_job.status()
+    if job == "broken":
+        print("  ! the background check points at a Python that no longer exists; run "
+              "`mcpgawk guard watch --install` to fix it.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     action = args[0] if args else "status"
@@ -310,6 +665,21 @@ def main(argv: list[str] | None = None) -> int:
             print("mcpgawk guard: --settings needs a path", file=sys.stderr)
             return 2
         override = Path(args[i + 1])
+    only_agent = None
+    if "--agent" in args:
+        i = args.index("--agent")
+        if i + 1 >= len(args):
+            print("mcpgawk guard: --agent needs an agent name", file=sys.stderr)
+            return 2
+        only_agent = args[i + 1]
+        from . import agents as _agents
+        if action != "uninstall":
+            print("mcpgawk guard: --agent goes with uninstall", file=sys.stderr)
+            return 2
+        if only_agent not in _agents.ADAPTERS:
+            print(f"mcpgawk guard: no agent named {only_agent!r}; choose from "
+                  f"{', '.join(sorted(_agents.ADAPTERS))}", file=sys.stderr)
+            return 2
     strict_on, strict_off = "--strict" in args, "--no-strict" in args
     if (strict_on or strict_off) and action != "install":
         print("mcpgawk guard: --strict and --no-strict go with install", file=sys.stderr)
@@ -318,11 +688,16 @@ def main(argv: list[str] | None = None) -> int:
         print("mcpgawk guard: choose --strict or --no-strict, not both", file=sys.stderr)
         return 2
 
+    if action == "watch":
+        return _watch(args)
+    if "--install" in args or "--remove" in args:
+        print("mcpgawk guard: --install and --remove go with watch", file=sys.stderr)
+        return 2
     try:
         if action in ("status", "-h", "--help"):
             if action != "status":
-                print("usage: mcpgawk guard [status|install|uninstall] [--settings PATH] "
-                      "[--strict|--no-strict]\n\n"
+                print("usage: mcpgawk guard [status|install|uninstall|watch] [--settings PATH] "
+                      "[--strict|--no-strict] [--agent NAME] [--install|--remove]\n\n"
                       "Installs a Claude Code PreToolUse hook that checks every MCP tool call "
                       "against your approved baseline, locally. With --strict the hook also "
                       "refuses calls to any server that has no baseline on this machine.")
@@ -340,6 +715,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"mcpgawk guard: refusing — {exc}", file=sys.stderr)
                     return 4
             print(install(override))
+            if override is None:
+                _record_claude_protected()
+                for line in _rewrite_hooked_agents():
+                    print(line)
             print(f"  strict: {'on' if _strict_now() else 'off'}"
                   + (" — a call to a server with no baseline on this machine is refused."
                      if _strict_now() else ""))
@@ -348,15 +727,48 @@ def main(argv: list[str] | None = None) -> int:
         if action == "uninstall":
             # A PERSON, NOT AN AGENT (review G12, 2026-11-12). Removing the guard turns every later
             # call into an unchecked one, and this had no gate while approve, unmute and
-            # --no-strict all do: an agent session could run it. Same evidence approve uses. Not
-            # the locked-machine passphrase: this command has no way to take it, and a person must
-            # always be able to remove the guard from their own terminal.
+            # --no-strict all do: an agent session could run it. Same evidence approve uses. On a
+            # locked machine the passphrase is asked for further down (2026-11-20), before
+            # anything is removed; `--settings PATH` keeps the older, unsigned single-file path.
             from . import history
-            blocked = history.approval_blocked_reason()
+            blocked = history.approval_blocked_reason("Removing the guard")
             if blocked:
                 print(f"mcpgawk guard: refusing to uninstall — {blocked}", file=sys.stderr)
                 return 4
-            print(uninstall(override))
+            if override is not None:
+                print(uninstall(override))
+                return 0
+            # EVERY agent, and recorded as the person's own choice (hook_watch, 2026-11-20): this
+            # removed Claude Code's hook only, and a hook removed any other way is put back.
+            from . import agents as _agents
+            from . import approval_lock, hook_watch
+            # LOCKED MACHINE: the "removed on purpose" record must be signed, or the agent that
+            # removes a hook could also write it (FOUNDER 2026-11-20). Asked AFTER the agent-session
+            # refusal above and BEFORE anything is removed; a refusal removes nothing.
+            signer, say, refused = approval_lock.signer_for(None)
+            for line in say:
+                print(f"mcpgawk guard: {line.replace('Nothing was approved.', 'Nothing was removed.')}",
+                      file=sys.stderr)
+            if refused:
+                print("mcpgawk guard: Nothing was removed.", file=sys.stderr)
+                return 4
+            for adapter in _agents.ADAPTERS.values():
+                if only_agent and adapter.key != only_agent:
+                    continue
+                if not adapter.config.parent.is_dir():
+                    continue                        # that agent is not on this machine
+                print(uninstall_for(adapter))
+                hook_watch.record_removed(adapter, signer=signer)
+            print("  mcpgawk will not put these back. Run `mcpgawk` to protect them again.")
+            if not only_agent:
+                # Every hook is gone on purpose, so the 15-minute check has nothing to do; and
+                # the consent screen names this command as the undo for both.
+                try:
+                    from . import hook_job
+                    if hook_job.status() != "absent":
+                        print("\n".join(hook_job.remove()))
+                except Exception:                  # noqa: BLE001 - the hooks are already removed
+                    pass
             return 0
     except GuardError as exc:
         print(f"mcpgawk guard: {exc}", file=sys.stderr)
@@ -377,19 +789,51 @@ def main(argv: list[str] | None = None) -> int:
 # into someone's agent config is how you break their whole toolchain.
 # ------------------------------------------------------------------------------------------- #
 
-def hook_command_for(adapter, python: str | None = None) -> str:
-    """The command written into an agent's config. Carries --format so ONE hook script serves
-    every agent: the decision is shared, only the payload and verdict shapes differ."""
-    interpreter = python or sys.executable
-    return f'"{interpreter}" "{hook_script_path()}" --format {adapter.fmt}  # {MARKER}'
+def hook_command_for(adapter, python: str | None = None, *, mode: str | None = None) -> str:
+    """The command written into an agent's config (for Claude Code on Windows, the canonical text
+    of its exec-form entry). Carries --format so ONE hook script serves every agent: the decision
+    is shared, only the payload and verdict shapes differ."""
+    return build_command(adapter.fmt, python or sys.executable, str(hook_script_path()),
+                         install_mode() if mode is None else mode)
 
 
-def _cursor_install(adapter, python: str | None) -> tuple[dict, int]:
+def _entry_for(adapter, python: str | None, *, nested: bool,
+               script: str | None = None) -> dict[str, Any]:
+    return build_entry(adapter.fmt, python or sys.executable, script or str(hook_script_path()),
+                       install_mode(), timeout=hook_timeout_value(adapter), nested=nested)
+
+
+def _where_it_points(cmds: list[str]) -> tuple[str | None, str | None]:
+    """(interpreter, script) of a working hook, so rewriting its form or knob never re-points it
+    at whoever ran the install (the keep rule). (None, None) when there is no single answer."""
+    found = {(m.group(1), m.group(2)) for m in map(_HOOK_CMD.match, cmds) if m is not None}
+    return next(iter(found)) if len(found) == 1 else (None, None)
+
+
+def _rewrite_in_place(settings: Any, fmt: str, timeout: int) -> None:
+    """Rewrite EACH of our entries (all of which still run) to this mode's launcher, form and knob,
+    each keeping its OWN interpreter and script: never re-pointed at whoever ran the install, and
+    never collapsed onto one target when two entries point at different places."""
+    mode = install_mode()
+    for entry in _our_entries(settings):
+        m = _HOOK_CMD.match(_entry_command(entry) or "")
+        if m is None:
+            continue                               # not a command we wrote: left exactly as it is
+        old_timeout = entry.get("timeout")
+        new = build_entry(fmt, m.group(1), m.group(2), mode, nested="type" in entry,
+                          timeout=max(timeout, old_timeout) if isinstance(old_timeout, int)
+                          and not isinstance(old_timeout, bool) else timeout)
+        for key in ("command", "args", "onFailure", "failClosed", "timeout"):
+            entry.pop(key, None)
+        entry.update(new)
+
+
+def _cursor_install(adapter, python: str | None, script: str | None = None) -> tuple[dict, int]:
     """Cursor: {"version": 1, "hooks": {"beforeMCPExecution": [ {command, timeout, failClosed} ]}}
 
-    failClosed is NOT optional for us. Cursor ALLOWS the call when a hook errors unless it is set,
-    so omitting it would install something that looks like protection and silently isn't — the
-    precise failure mode the rest of this product exists to make impossible.
+    failClosed is written explicitly and FOLLOWS THE MODE (FOUNDER 2026-11-22, Q-E): Cursor allows
+    the call when a hook errors unless it is true. That is the personal-laptop rule (the call goes
+    through, loudly) and the opposite of the locked and organisation rule (block).
     """
     settings = _load_settings(adapter.config)
     settings["version"] = 1
@@ -399,13 +843,13 @@ def _cursor_install(adapter, python: str | None) -> tuple[dict, int]:
     existing = hooks.get("beforeMCPExecution")
     kept = [h for h in existing if not (isinstance(h, dict) and _is_ours(h))] \
         if isinstance(existing, list) else []
-    kept.append({"command": hook_command_for(adapter, python),
-                 "timeout": HOOK_TIMEOUT_S, "failClosed": True})
+    kept.append(_entry_for(adapter, python, nested=False, script=script))
     hooks["beforeMCPExecution"] = kept
     return settings, len(kept) - 1
 
 
-def _nested_install(adapter, python: str | None, event: str = "PreToolUse") -> tuple[dict, int]:
+def _nested_install(adapter, python: str | None, script: str | None = None,
+                    event: str = "PreToolUse") -> tuple[dict, int]:
     """Claude Code and Codex share a schema: hooks -> PreToolUse -> matcher groups -> hooks[].
     Confirmed against both vendors' docs, so one writer serves both. Gemini CLI uses the same
     nesting under its own event name, `BeforeTool` — same writer, different `event`."""
@@ -428,20 +872,18 @@ def _nested_install(adapter, python: str | None, event: str = "PreToolUse") -> t
             preserved += len(entries)
             cleaned.append({**group, "hooks": entries} if removed else group)
     cleaned.append({"matcher": MCP_MATCHER,
-                    "hooks": [{"type": "command",
-                               "command": hook_command_for(adapter, python),
-                               "timeout": HOOK_TIMEOUT_S}]})
+                    "hooks": [_entry_for(adapter, python, nested=True, script=script)]})
     hooks[event] = cleaned
     return settings, preserved
 
 
-def _gemini_install(adapter, python: str | None) -> tuple[dict, int]:
+def _gemini_install(adapter, python: str | None, script: str | None = None) -> tuple[dict, int]:
     """Gemini CLI: the Claude-style nesting under its own event name, `BeforeTool` — inside the
     same settings.json that holds the user's mcpServers, which must survive untouched."""
-    return _nested_install(adapter, python, event="BeforeTool")
+    return _nested_install(adapter, python, script, event="BeforeTool")
 
 
-def _windsurf_install(adapter, python: str | None) -> tuple[dict, int]:
+def _windsurf_install(adapter, python: str | None, script: str | None = None) -> tuple[dict, int]:
     """Windsurf (user level): flat entries under hooks.pre_mcp_tool_use — the Cursor shape without
     failClosed (Windsurf's deny channel is the hook's exit code, not a permission field)."""
     settings = _load_settings(adapter.config)
@@ -451,7 +893,7 @@ def _windsurf_install(adapter, python: str | None) -> tuple[dict, int]:
     existing = hooks.get("pre_mcp_tool_use")
     kept = [h for h in existing if not (isinstance(h, dict) and _is_ours(h))] \
         if isinstance(existing, list) else []
-    kept.append({"command": hook_command_for(adapter, python), "timeout": HOOK_TIMEOUT_S})
+    kept.append(_entry_for(adapter, python, nested=False, script=script))
     hooks["pre_mcp_tool_use"] = kept
     return settings, len(kept) - 1
 
@@ -472,8 +914,9 @@ _KIMI_BEGIN = f"# >>> {MARKER} >>>"
 _KIMI_END = f"# <<< {MARKER} <<<"
 
 
-def _kimi_block(adapter, python: str | None) -> str:
-    cmd = hook_command_for(adapter, python)
+def _kimi_block(adapter, python: str | None, script: str | None = None) -> str:
+    cmd = build_command(adapter.fmt, python or sys.executable, script or str(hook_script_path()),
+                        install_mode())
     assert "'" not in cmd, "TOML literal string cannot carry a single quote"
     return (f"{_KIMI_BEGIN}\n"
             f"# Installed by mcpgawk guard; edits inside these markers are overwritten.\n"
@@ -523,13 +966,13 @@ def _kimi_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _kimi_install(adapter, python: str | None) -> str:
+def _kimi_install(adapter, python: str | None, script: str | None = None) -> str:
     already = is_installed_for(adapter)
     text = _kimi_read(adapter.config)
     kept = _kimi_strip(text)
     joint = "" if (not kept or kept.endswith("\n")) else "\n"
     _backup(adapter.config)
-    _kimi_write_text(adapter.config, kept + joint + _kimi_block(adapter, python))
+    _kimi_write_text(adapter.config, kept + joint + _kimi_block(adapter, python, script))
     return f"  {adapter.label}: {'updated' if already else 'installed'} → {adapter.config}"
 
 
@@ -590,7 +1033,73 @@ def hook_health_for(adapter) -> str:
     cmds = configured_commands(adapter)
     if not cmds:
         return "absent"
-    return "ok" if all(_still_runs(c) for c in cmds) else "broken"
+    if not all(_still_runs(c) for c in cmds):
+        return "broken"
+    # Runs, but not as this machine's mode needs (W1 class C): a personal-mode knob on a machine
+    # locked since, or a hook written before `-E`. Broken until `mcpgawk guard install` rewrites it.
+    if stale_problem_for(adapter):
+        return "broken"
+    # Configured and runnable is still not running if the organisation's managed settings tell the
+    # agent to ignore it (2026-11-21). Reported as "broken": installed, checks nothing.
+    return "broken" if hook_problem_for(adapter) else "ok"
+
+
+def _short_timeouts(adapter) -> list:
+    """OUR hook entries' `timeout` values that are shorter than HOOK_TIMEOUT_S in the agent's unit."""
+    want = hook_timeout_value(adapter)
+    try:
+        data = _load_settings(adapter.config)
+    except Exception:                              # noqa: BLE001 - never invent a problem
+        return []
+    found: list = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            cmd = node.get("command")
+            if isinstance(cmd, str) and MARKER in cmd:
+                t = node.get("timeout")
+                if isinstance(t, (int, float)) and t < want:
+                    found.append(t)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(data)
+    return found
+
+
+def stale_problem_for(adapter) -> str | None:
+    """Why this agent's hook, which still runs, is not what this machine's mode needs; or None."""
+    try:
+        if adapter.fmt == "kimi":
+            if not adapter.config.is_file():
+                return None
+            cfg: Any = [{"command": c} for c in configured_commands(adapter)]
+        else:
+            cfg = _load_settings(adapter.config)
+        why = stale_reason(cfg, adapter.fmt)
+    except Exception:                              # noqa: BLE001 - never invent a problem
+        return None
+    return (f"{adapter.label}'s guard hook {why}. `mcpgawk guard install` rewrites it."
+            if why else None)
+
+
+def hook_problem_for(adapter) -> str | None:
+    """Why this agent's configured hook does not run although it could, or None: Claude Code's
+    managed settings (managed_policy), or a timeout in the wrong unit (Gemini, 2026-11-23)."""
+    if getattr(adapter, "fmt", "") in _TIMEOUT_IN_MS and _short_timeouts(adapter):
+        return (f"{adapter.label} reads the hook timeout in milliseconds, and this hook's is "
+                f"{_short_timeouts(adapter)[0]}: the agent stops it before it can check anything, "
+                "so every MCP call goes through unchecked. `mcpgawk guard install` repairs it.")
+    if getattr(adapter, "fmt", "") != "claude":
+        return None
+    try:
+        from . import managed_policy
+        return (managed_policy.user_hook_blocked()
+                or managed_policy._non_managed_disable(Path(adapter.config)))
+    except Exception:                              # noqa: BLE001 - never invent a problem
+        return None
 
 
 def install_for(adapter, *, python: str | None = None) -> str:
@@ -600,19 +1109,30 @@ def install_for(adapter, *, python: str | None = None) -> str:
     # Same keep rule as `install`: a working hook is never re-pointed by the incidental
     # environment of whoever ran the scan; only a deliberate `python=` moves it, and a hook
     # whose interpreter or script has vanished is still healed.
+    script: str | None = None
     if is_installed_for(adapter) and python is None:
         if adapter.fmt == "kimi":
             cmds = [c for c in re.findall(r"command\s*=\s*'([^']*)'",
                                           _kimi_read(adapter.config)) if MARKER in c]
         else:
             cmds = _our_commands(_load_settings(adapter.config))
-        if cmds and all(_still_runs(c) for c in cmds):
-            return (f"  {adapter.label}: already protected — hook left where it is "
-                    f"({adapter.config})")
+        if cmds and all(_still_runs(c) for c in cmds) and not _short_timeouts(adapter):
+            if not stale_problem_for(adapter):
+                return (f"  {adapter.label}: already protected — hook left where it is "
+                        f"({adapter.config})")
+            # Runs, but its launcher or knob is not this mode's: rewrite it IN PLACE, each entry
+            # keeping its own interpreter and script (Kimi's fenced block holds exactly one).
+            if adapter.fmt != "kimi":
+                settings = _load_settings(adapter.config)
+                _rewrite_in_place(settings, adapter.fmt, hook_timeout_value(adapter))
+                _backup(adapter.config)
+                _atomic_write(adapter.config, settings)
+                return f"  {adapter.label}: updated in place → {adapter.config}"
+            python, script = _where_it_points(cmds[:1])
     if adapter.fmt == "kimi":
-        return _kimi_install(adapter, python)
+        return _kimi_install(adapter, python, script)
     already = is_installed_for(adapter)
-    settings, preserved = _WRITERS[adapter.fmt](adapter, python)
+    settings, preserved = _WRITERS[adapter.fmt](adapter, python, script)
     backup = _backup(adapter.config)
     adapter.config.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(adapter.config, settings)
@@ -650,9 +1170,17 @@ def uninstall_for(adapter) -> str:
                     out.append({**item, "hooks": inner})
                 continue
             out.append(item)
-        hooks[event] = out
+        # An event list WE emptied goes, and a `hooks` table left empty goes with it: install added
+        # them, so a clean uninstall takes them away (W35: the laptop kept "PreToolUse": []). A list
+        # that held nothing of ours is left exactly as the person had it.
+        if out or len(out) == len(groups):
+            hooks[event] = out
+        else:
+            hooks.pop(event)
     if not removed:
         return f"  {adapter.label}: nothing installed"
+    if not hooks:
+        settings.pop("hooks", None)
     _backup(adapter.config)
     _atomic_write(adapter.config, settings)
     return f"  {adapter.label}: removed → {adapter.config}"

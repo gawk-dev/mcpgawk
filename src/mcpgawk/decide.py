@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote_plus, urlparse
 
-from . import baseline, drift, history
+from . import baseline, drift, history, state_home
 
 #: Loopback only. A security tool that opens a port on a routable interface has failed at its own
 #: premise, and "it's only local" is how that happens.
@@ -128,7 +128,7 @@ def uncovered(store: dict[str, Any], monitor_db: Path | str | None = None) -> di
         db = Path(monitor_db)
     else:
         override = os.environ.get("GAWK_BEHAVIOUR_PROFILE")
-        db = (Path(override).parent if override else Path.home() / ".gawk") / "monitor.db"
+        db = (Path(override).parent if override else state_home.gawk_dir()) / "monitor.db"
     if not Path(db).is_file():
         return out                                  # monitor never ran here — not "zero alerts"
     try:

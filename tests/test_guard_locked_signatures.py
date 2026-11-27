@@ -17,6 +17,7 @@ import pytest
 
 from mcpgawk import approval_lock as al
 from mcpgawk import guard_hook, history
+from test_the_suite_env_is_portable import play_root
 
 PASS = "correct horse battery staple"
 SIGHTING = {"pin": "p1", "tools": {"read": "aaaaaaaaaaaa"}, "items": {"tool.read": "aaaaaaaaaaaa"},
@@ -41,7 +42,7 @@ def anchor_dir(tmp_path, monkeypatch):
     os.chmod(d, 0o755)
     os.chmod(d.parent, 0o755)
     monkeypatch.setattr(al, "ANCHOR_DIRS", {al._platform(): d})
-    monkeypatch.setattr(al, "_root_owned", lambda st: st.st_uid == os.getuid())
+    play_root(monkeypatch)
     return d
 
 
@@ -101,7 +102,9 @@ def test_the_fallback_anchor_path_is_the_lock_modules_own(real_anchor_paths):
     dirs, fallback = real_anchor_paths                # the shipped values, not the suite's stand-in
     assert set(dirs) == set(fallback) == {"darwin", "linux"}
     for plat, d in dirs.items():
-        assert fallback[plat] == str(d / al.ANCHOR_FILE)
+        # Both are POSIX machines' paths: compared in POSIX form, or a Windows runner's
+        # backslashes make equal paths differ.
+        assert fallback[plat] == (d / al.ANCHOR_FILE).as_posix()
 
 
 def test_no_test_reads_the_real_anchor():
@@ -181,16 +184,22 @@ def test_locked_but_the_lock_code_cannot_load_refuses(store, anchor_dir, person,
 
 # ── not locked: exactly today's behaviour ─────────────────────────────────────────────────────────
 
-def test_unlocked_a_never_approved_server_defers(store, anchor_dir, person):
+def test_unlocked_a_never_approved_server_is_held(store, anchor_dir, person):
+    """INVERTED by W1 class G: unlocked (personal) holds a never-approved server too."""
     assert guard_hook._lock_state() is None
-    assert not _denied(_decide(store))
+    assert _denied(_decide(store))
 
 
-def test_an_anchor_anyone_could_write_leaves_the_machine_unlocked(store, anchor_dir, person):
+def test_an_anchor_anyone_could_write_makes_the_machine_undecidable_and_holds(store, anchor_dir,
+                                                                           person):
+    """INVERTED 2026-11-22 (W1 class D, matrix M4; FOUNDER §5 Q-D). This used to pin the defect: an
+    anchor anyone could write read as "not locked", so the hook deferred like a personal machine.
+    An anchor that is there but cannot be trusted means the mode cannot be decided, and that HOLDS."""
     _lock(store)
     os.chmod(al.anchor_path(), 0o666)
-    assert guard_hook._lock_state() is None
-    assert not _denied(_decide(store))           # old behaviour: never approved → defer
+    assert guard_hook._lock_state() is None       # the lock reader itself still says "not trusted"
+    assert guard_hook._machine_mode() == "undecidable"
+    assert _denied(_decide(store))
 
 
 # ── the hook as it really runs: by file path, no package ─────────────────────────────────────────
@@ -326,11 +335,19 @@ def test_cli_refuses_name_only_for_a_server_it_has_seen(store, anchor_dir, perso
     assert "name_only" not in history.load(store)
 
 
-def test_cli_name_only_on_an_unlocked_machine_changes_nothing(store, anchor_dir, person,
-                                                             monkeypatch, capsys):
-    assert _cli(store, monkeypatch, "chrome", "--name-only") == 2
-    assert "not locked" in capsys.readouterr().err
-    assert "name_only" not in history.load(store)
+def test_cli_name_only_on_an_unlocked_machine_allows_it_unsigned(store, anchor_dir, person,
+                                                                monkeypatch, capsys):
+    """INVERTED by W1 class G: a personal machine now HOLDS a server mcpgawk never saw, so allowing
+    one by name (a claude.ai connector, a built-in) has to work there too. No approval key exists,
+    so the row is unsigned; the hook then lets it through, unchecked, and says so."""
+    assert _decide(store) is not None
+    assert _cli(store, monkeypatch, "chrome", "--name-only") == 0
+    out = capsys.readouterr().out
+    assert "by name only" in out and "passphrase" not in out
+    row = history.load(store)["name_only"]["chrome"]
+    assert "sig" not in row
+    got, note = guard_hook.decide({"tool_name": "mcp__chrome__tabs", "tool_input": {}}, Path(store))
+    assert got is None and "by name only" in (note or "")
 
 
 def test_an_unknown_name_on_a_locked_machine_points_at_name_only(store, anchor_dir, person,

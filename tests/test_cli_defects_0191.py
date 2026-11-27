@@ -24,6 +24,7 @@ import pytest  # noqa: E402
 
 from mcpgawk import cli, drift, fingerprint, history  # noqa: E402
 from mcpgawk.probe import ServerSnapshot  # noqa: E402
+from test_the_suite_env_is_portable import home_env  # noqa: E402
 
 
 @pytest.fixture
@@ -107,12 +108,13 @@ def test_status_says_held_only_once_a_guard_hook_is_installed(tmp_path, monkeypa
     store = str(tmp_path / "history.json")
     _pending_store(store)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GAWK_")}
-    env.update(HOME=str(home), MCPGAWK_HISTORY=store, MCPGAWK_SPOOL=str(tmp_path / "c.jsonl"),
+    env.update(home_env(home))      # USERPROFILE too on Windows: HOME alone is not the home
+    env.update(MCPGAWK_HISTORY=store, MCPGAWK_SPOOL=str(tmp_path / "c.jsonl"),
                MCPGAWK_RUNS=str(tmp_path / "runs.db"), MCPGAWK_NO_UPDATE_CHECK="1")
 
     def run(*a):
         return subprocess.run([sys.executable, "-m", "mcpgawk", *a], env=env, cwd=tmp_path,
-                              capture_output=True, text=True, timeout=120,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120,
                               stdin=subprocess.DEVNULL)
 
     before = " ".join(run("status").stdout.split())

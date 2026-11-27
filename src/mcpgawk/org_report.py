@@ -1,0 +1,231 @@
+"""The machine report an organisation's page is built from (organisation view, slice B).
+
+What ONE machine knows, reduced to what an admin needs and nothing a developer would mind: which
+agents are here and whether their guard hook is on, which MCP servers and whether each still matches
+its baseline, and which changes are waiting for a person. FOUNDER 2026-11-20: the free CLI may send
+this once a machine has joined an organisation. THIS MODULE SENDS NOTHING: it builds the report and
+`mcpgawk org report --print` shows it. Joining and sending are later slices.
+
+Never in the report: tool description text, the was/now text of a change, arguments, environment
+values, credentials, file paths, the home folder or the user's name. A machine is a random id; the
+hostname and tool names are included only when asked for. Servers are matched across machines by a
+hash of their key and of their tool surface, not by sending the surface.
+"""
+from __future__ import annotations
+
+import json
+
+import hashlib
+import os
+import platform
+import secrets
+import time
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "gawk.org-report/1"
+ID_ENV = "MCPGAWK_INSTALL_ID_FILE"
+
+#: Windows opens a file in TEXT mode unless asked: os.write then turns every "\n" byte into "\r\n".
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _id_path() -> Path:
+    override = os.environ.get(ID_ENV)
+    if override:
+        return Path(override)
+    from . import history                          # the ONE module that knows where the store is
+    return Path(os.path.dirname(os.path.abspath(history.default_path()))) / "install-id"
+
+
+def install_id() -> str:
+    """A random id for THIS install, made once and kept beside the store. Not derived from the
+    hostname, the user or the hardware: it identifies a row on the organisation's page and
+    nothing about the machine."""
+    path = _id_path()
+    try:
+        got = path.read_text(encoding="utf-8").strip()
+        if len(got) >= 32:
+            return got
+    except OSError:
+        pass
+    new = secrets.token_hex(16)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _BINARY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(new + "\n")
+    return new
+
+
+def server_id(key: str) -> str:
+    """The same server gets the same id on every machine, without the id spelling its name.
+
+    The store keys a server with a login as `mcp:<name>#<fingerprint of that login>`; the id is
+    made from the part BEFORE the `#`, so two developers with their own tokens report one server.
+    The fingerprint itself is never sent."""
+    server = key.split("#", 1)[0]
+    return hashlib.sha256(("gawk.org-report/server:" + server).encode("utf-8")).hexdigest()[:20]
+
+
+def _name_without_login(name: str) -> str:
+    """The name a person calls the server, with any `#<login fingerprint>` removed. The store's
+    display name can quote the whole key when two accounts share a name; the fingerprint is a
+    digest of a credential and never leaves the machine (caught by a test, 2026-11-21)."""
+    import re
+    return re.sub(r"#[0-9A-Fa-f]{6,}", "", str(name))
+
+
+def _agents() -> list[dict[str, Any]]:
+    from . import agents, hook_watch
+    out: list[dict[str, Any]] = []
+    words = {"ok": "on", "missing": "removed", "removed-on-purpose": "removed-on-purpose",
+             "never": "never", "blocked-by-policy": "blocked-by-policy"}
+    for adapter in agents.ADAPTERS.values():
+        if not adapter.config.parent.is_dir():
+            continue                               # that agent is not on this machine
+        try:
+            state = hook_watch.state_for(adapter)
+        except Exception:                          # noqa: BLE001 - one agent must not stop the rest
+            state = "never"
+        out.append({"agent": adapter.key, "hook": words.get(state, "never")})
+    return out
+
+
+def _machine(hostname: bool, member: str = "") -> dict[str, Any]:
+    from . import __version__
+    m: dict[str, Any] = {"install_id": install_id(), "version": str(__version__),
+                         "os": platform.system().lower(),
+                         "reported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    try:
+        from . import approval_lock
+        m["locked"] = bool(approval_lock.locked())
+    except Exception:                              # noqa: BLE001
+        m["locked"] = False
+    try:
+        from . import hook_job
+        m["background_check"] = hook_job.status()
+    except Exception:                              # noqa: BLE001
+        m["background_check"] = "absent"
+    if hostname:
+        import socket
+        m["hostname"] = socket.gethostname()
+    if member:
+        m["member"] = member                       # the label the person gave at join, nothing derived
+    try:
+        from .org_catalogue import stored_catalogue_version
+        m["catalogue_version"] = stored_catalogue_version()
+    except Exception:                              # noqa: BLE001 - a missing number, never a crash
+        m["catalogue_version"] = None
+    return m
+
+
+def build(*, tool_names: bool = False, hostname: bool = False, member: str = "") -> dict[str, Any]:
+    """The report for this machine, as it stands now. Reads the local store; writes only the
+    install id, once."""
+    from . import decide, history
+    store, _err = history.load_checked(history.default_path())
+    pending = {p["key"]: p for p in decide.pending_decisions(store)}
+    servers: list[dict[str, Any]] = []
+    changes: list[dict[str, Any]] = []
+    for key, entry in sorted((store.get("servers") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        approved = history.approved(store, key) or {}
+        latest = history.last(store, key) or {}
+        origin = history.baseline_origin(store, key)
+        sid = server_id(key)
+        servers.append({
+            "id": sid,
+            "name": _name_without_login(history.display_name(store, key)),
+            "transport": str(latest.get("transport") or approved.get("transport") or ""),
+            "tool_count": int(latest.get("tool_count") or len(latest.get("tools") or {})),
+            "baseline": {"approve": "approved", "first-sighting": "first-seen",
+                         "unsigned": "unsigned"}.get(str(origin), "unknown"),
+            "approved_at": str(entry.get("approved_at") or approved.get("measured_at") or ""),
+            "approved_surface": str(approved.get("pin") or ""),
+            "current_surface": str(latest.get("pin") or ""),
+            "state": "changed" if key in pending else "unchanged",
+            # This row is one ACCOUNT on the server (two accounts are two rows of one id).
+            "has_login": "#" in key,
+        })
+        if key in pending:
+            rep = pending[key]["report"]
+            kinds = {"changed": len(set(rep.changed)), "added": len(set(rep.added)),
+                     "removed": len(set(rep.removed)),
+                     "schema": len(set(getattr(rep, "schema_changed", None) or [])),
+                     "annotation": len(set(getattr(rep, "annotation_changed", None) or [])),
+                     "hostile": len(set(getattr(rep, "hostile", None) or []))}
+            change: dict[str, Any] = {"server_id": sid, "kinds": kinds,
+                                      "seen_at": str(pending[key].get("seen_at") or ""),
+                                      "outcome": "waiting"}
+            if tool_names:
+                names: set[str] = set()
+                for attr in ("changed", "added", "removed", "schema_changed", "annotation_changed"):
+                    names.update(getattr(rep, attr, None) or [])
+                change["tools"] = sorted(names)
+            changes.append(change)
+    org = _org_view(store, tool_names)
+    if org is not None:
+        # A MANAGED laptop (trusted organisation anchor): what is held is decided by the organisation's
+        # signed list, not by this machine's own baselines, so what is asked for is derived from that list
+        # (W2: "a real request is made"). A server the list does not approve, or approves with other
+        # tools, is a change waiting for the organisation's approver. Kinds and counts only (#10).
+        by_sid, changes = org
+        for sv in servers:
+            if sv["id"] in by_sid:
+                sv["state"] = "changed"
+                sv["approved_surface"] = by_sid[sv["id"]]
+            else:
+                sv["state"] = "unchanged"
+    return {"schema": SCHEMA, "machine": _machine(hostname, member), "agents": _agents(),
+            "servers": servers, "changes": changes}
+
+
+def _org_view(store: dict[str, Any], tool_names: bool):
+    """`({server_id: approved surface or ""}, changes)` on a machine with a trusted organisation
+    anchor; None otherwise. Compares each server's latest sighting with the stored signed list the
+    hook uses (accepted as the hook accepts it), by per-tool fingerprint."""
+    try:
+        from datetime import datetime, timezone
+        from . import history, org_guard, org_mode, org_sign
+        from .org_trust import read_org_anchor
+        anchor = read_org_anchor()
+        if anchor.status != "trusted":
+            return None
+        cat = None
+        try:
+            held = json.loads(org_mode.catalogue_path(Path(history.default_path())).read_text(
+                encoding="utf-8"))
+            v = org_sign.accept_catalogue(held, anchor, seen=None, now=datetime.now(timezone.utc),
+                                          stored=True)
+            cat = v.catalogue if v.ok else None
+        except (OSError, ValueError):
+            cat = None
+    except Exception:                              # noqa: BLE001 - no organisation view, said nowhere
+        return None
+    by_sid: dict[str, str] = {}
+    changes: list[dict[str, Any]] = []
+    for key, entry in sorted((store.get("servers") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        latest = history.last(store, key) or {}
+        sid = server_id(key)
+        fp = org_guard.tool_fingerprints(latest) or {}
+        approved = org_guard._entry_for(cat, anchor.group, sid) if cat else None
+        have = approved.get("tools") if isinstance(approved, dict) else None
+        have = have if isinstance(have, dict) else {}
+        if approved is not None and have == fp and fp:
+            continue
+        added = [t for t in fp if t not in have]
+        removed = [t for t in have if t not in fp]
+        changed = [t for t in fp if t in have and have[t] != fp[t]]
+        kinds = {"changed": len(changed), "added": len(added), "removed": len(removed),
+                 "schema": 0, "annotation": 0, "hostile": 0}
+        change: dict[str, Any] = {"server_id": sid, "kinds": kinds,
+                                  "seen_at": str(latest.get("measured_at") or ""),
+                                  "outcome": "waiting"}
+        if tool_names:
+            change["tools"] = sorted({t.split(".", 1)[-1] for t in added + removed + changed})
+        changes.append(change)
+        by_sid[sid] = str(approved.get("surface") or "") if isinstance(approved, dict) else ""
+    return by_sid, changes

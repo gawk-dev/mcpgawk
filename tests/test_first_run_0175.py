@@ -61,7 +61,7 @@ def _drive_protect(monkeypatch, *, choice, blocked=None, on_dispatch=lambda: Non
     from mcpgawk import discover, history, protect
     captured: dict = {}
     monkeypatch.setattr(protect, "load_consent", lambda: choice)
-    monkeypatch.setattr(history, "approval_blocked_reason", lambda: blocked)
+    monkeypatch.setattr(history, "approval_blocked_reason", lambda *_a, **_k: blocked)
     monkeypatch.setattr(discover, "discover_servers",
                         lambda *a, **k: {"acme-fs": {"command": "npx -y @acme/fs"}})
     monkeypatch.setattr(cli, "_dispatch",

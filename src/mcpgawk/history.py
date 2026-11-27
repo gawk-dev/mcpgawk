@@ -15,7 +15,7 @@ import time
 from contextlib import contextmanager
 from typing import Any
 
-from . import state
+from . import state, state_home
 from .probe import ServerSnapshot
 
 
@@ -34,7 +34,7 @@ def default_path() -> str:
         # beside the store (`os.makedirs(dirname)`, the lock file) crashed on the empty string:
         # `MCPGAWK_HISTORY=history.json mcpgawk scan` ended in a traceback (found 2026-11-14).
         return os.path.abspath(override)
-    return os.path.expanduser(f"~/.mcpgawk/{STORE_FILENAME}")
+    return str(state_home.mcpgawk_dir() / STORE_FILENAME)
 
 
 class InvalidServerKey(ValueError):
@@ -129,7 +129,13 @@ class ApprovalBlocked(RuntimeError):
         self.reason = reason
 
 
-def approval_blocked_reason() -> str | None:
+#: What the refusal says the person is deciding. Approvals use the default; a caller that is not
+#: an approval names its own action (round 12: `guard watch --remove` was refused for "moving the
+#: trusted baseline", which it does not do).
+MOVING_THE_BASELINE = "Moving the trusted baseline"
+
+
+def approval_blocked_reason(action: str = MOVING_THE_BASELINE) -> str | None:
     """Why this process must not be allowed to move the trusted baseline, or None if it may.
 
     THE HOLE THIS CLOSES (found 2026-07-27 by running the product as an agent would): the guard
@@ -152,8 +158,8 @@ def approval_blocked_reason() -> str | None:
     # read first, so `MCPGAWK_APPROVE_NONINTERACTIVE=1 mcpgawk approve` from inside an agent
     # session moved the baseline — one env var, settable by the very agent this gate exists to stop.
     if agent:
-        return (f"this looks like an agent session ({', '.join(agent)} set). Moving the trusted "
-                f"baseline is a decision for the person at the keyboard, not for the assistant — "
+        return (f"this looks like an agent session ({', '.join(agent)} set). {action} "
+                f"is a decision for the person at the keyboard, not for the assistant — "
                 f"a blocked tool call is exactly when an agent would be asked to approve its way "
                 f"past one. Run this yourself in your own terminal.")
     # AN AGENT ABOVE US, markers stripped. MEASURED 2026-11-05 (docs/design-approve-presence-
@@ -163,11 +169,14 @@ def approval_blocked_reason() -> str | None:
     # message names the agent and never how it was found.
     proc = agent_process()
     if proc:
-        return (f"{proc} is running this. Moving the trusted baseline is a decision for the person "
+        return (f"{proc} is running this. {action} is a decision for the person "
                 f"at the keyboard, not for the assistant. Run this yourself in your own terminal.")
     if os.environ.get(APPROVE_OVERRIDE_ENV) == "1":
         return None
     if not _stdin_is_tty():
+        if action != MOVING_THE_BASELINE:
+            return (f"no interactive terminal. {action} needs a person present; refusing rather "
+                    f"than assuming consent.")
         return ("no interactive terminal. Approving a changed server is a trust decision and needs "
                 "a human present; refusing rather than assuming consent.")
     return None
@@ -177,6 +186,21 @@ def approval_blocked_reason() -> str | None:
 #: terminal, never a flag or a file: an agent reading this learns nothing it can set.
 LOCKED_NEEDS_PASSPHRASE = ("this machine requires the approval passphrase to approve. Run this "
                            "yourself in your own terminal and type it when asked.")
+
+
+ORG_MANAGED = ("this laptop is managed by your organisation, so its approver decides which MCP servers "
+               "it may use. Nothing was approved here.")
+
+
+def org_managed() -> bool:
+    """Whether a root-owned organisation anchor is present (trusted, or present but untrusted: either
+    way a local approval would decide nothing). Unloadable code is "not managed": the hook, not this
+    gate, holds an undecidable machine."""
+    try:
+        from . import org_trust
+        return org_trust.read_org_anchor().status in ("trusted", "untrusted")
+    except Exception:                               # noqa: BLE001 - loaded by path in the hook
+        return False
 
 
 def require_human_approval(signer: Any = None) -> None:
@@ -190,6 +214,10 @@ def require_human_approval(signer: Any = None) -> None:
     reason = approval_blocked_reason()
     if reason is not None:
         raise ApprovalBlocked(reason)
+    # NON-NEGOTIABLE #7 (W5a, D5): on a laptop managed by an organisation, no local approval moves
+    # anything. The organisation's signed list decides; a held server is asked for in the report.
+    if org_managed():
+        raise ApprovalBlocked(ORG_MANAGED)
     from . import approval_lock
     anchor = approval_lock.read_anchor()
     if anchor.status == "trusted":
@@ -281,15 +309,92 @@ AGENT_PROCESS_NAMES = frozenset({"claude", "codex", "gemini", "kimi", "opencode"
                                  "cursor-agent"})
 
 
+#: Said when a Windows user cannot read their own store. Measured 2026-11-26 on the laptop: one
+#: `mcpgawk scan` from an elevated window left history.json owned by the Administrators group, and
+#: the same person's ordinary window then got "Permission denied" from every command, with advice
+#: to restore a backup that did not exist. From 0.1.95 an elevated run adds the user's own entry
+#: to the files (state._let_the_owner_in; they stay owned by Administrators), so the fix is one
+#: more run from that elevated window. Worded to sit inside the caller's brackets: no full stop.
+WINDOWS_ELEVATED_HINT = ("; on Windows this happens after mcpgawk was run from an elevated (Run as "
+                         "administrator) window, which leaves the file belonging to "
+                         "Administrators, so your ordinary window cannot open it. Fix: run "
+                         "`mcpgawk scan` once from an elevated window, which lets your own "
+                         "account open it again")
+
+
+def _elevated_run_hint(exc: BaseException) -> str:
+    return WINDOWS_ELEVATED_HINT if sys.platform == "win32" and isinstance(exc, PermissionError) else ""
+
+
 def _stdin_is_tty() -> bool:
+    # terminal.py: on Windows isatty() is also true for NUL, so `approve < NUL` read as a person.
+    from . import terminal
+    return terminal.stdin_is_terminal()
+
+
+def _ancestors(parent: dict[int, int], name: dict[int, str], start: int, floor: int) -> list[str]:
+    """Walk `parent` from `start`, nearest first, stopping at a pid <= floor, an unknown pid or a
+    loop (Windows reuses process ids, so a recorded parent can point back down the chain)."""
+    chain: list[str] = []
+    pid, seen = start, set()
+    while pid > floor and pid in name and pid not in seen:
+        seen.add(pid)
+        chain.append(name[pid])
+        pid = parent.get(pid, 0)
+    return chain
+
+
+def _windows_process_table() -> tuple[dict[int, int], dict[int, str]]:
+    """(parent by pid, name by pid) from a Toolhelp snapshot. Names lose their `.exe`, so
+    `claude.exe` matches AGENT_PROCESS_NAMES the way `claude` does. Raises on any failure."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)      # type: ignore[attr-defined]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)        # TH32CS_SNAPPROCESS
+    if snap in (None, 0, ctypes.c_void_p(-1).value):
+        raise OSError("no process snapshot")
+    parent: dict[int, int] = {}
+    name: dict[int, str] = {}
     try:
-        return sys.stdin is not None and sys.stdin.isatty()
-    except (ValueError, OSError):
-        return False
+        entry = Entry()
+        entry.dwSize = ctypes.sizeof(Entry)
+        more = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while more:
+            exe = entry.szExeFile
+            parent[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            name[int(entry.th32ProcessID)] = exe[:-4] if exe.lower().endswith(".exe") else exe
+            more = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return parent, name
 
 
 def _process_ancestry() -> list[str]:
-    """Names of this process's ancestors, nearest first; [] where they cannot be read."""
+    """Names of this process's ancestors, nearest first; [] where they cannot be read.
+
+    Windows reads a process snapshot (until 2026-11-25 it returned [] there, so an agent above us
+    was never seen on Windows). A parent id there can belong to a process that has since exited
+    and whose id was reused: the chain can then name a stranger. That errs towards "an agent is
+    above us", which withholds "a person approved this"; it never grants it."""
+    if sys.platform == "win32":
+        try:
+            parent, name = _windows_process_table()
+        except Exception:                           # noqa: BLE001 - cannot read is "cannot tell"
+            return []
+        return _ancestors(parent, name, os.getppid(), 4)      # 0 = Idle, 4 = System
     if os.name != "posix":
         return []
     import subprocess
@@ -305,13 +410,7 @@ def _process_ancestry() -> list[str]:
         if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
             parent[int(parts[0])] = int(parts[1])
             name[int(parts[0])] = os.path.basename(parts[2].strip())
-    chain: list[str] = []
-    pid, seen = os.getppid(), set()
-    while pid > 1 and pid in name and pid not in seen:
-        seen.add(pid)
-        chain.append(name[pid])
-        pid = parent.get(pid, 0)
-    return chain
+    return _ancestors(parent, name, os.getppid(), 1)
 
 
 def agent_process() -> str | None:
@@ -422,6 +521,7 @@ def load_checked(path: str | None = None) -> tuple[dict[str, Any], str | None]:
     except OSError as exc:
         return {"servers": {}}, (
             f"the approved-baseline store at {path} could not be read ({exc.strerror}) — {tail}"
+            f"{_elevated_run_hint(exc)}"
         )
     # VALID JSON IS NOT YET A STORE. A bare `[]`/`7`/`null` came back AS the store with error None,
     # and every reader then raised on `.get` — or, worse, read it as "nothing approved". A
@@ -620,6 +720,7 @@ def save(store: dict[str, Any], path: str | None = None) -> None:
             json.dump(store, f, indent=2, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())   # the rename is atomic; without fsync its CONTENT need not be
+        written = _stamp_past(tmp, path)
         os.replace(tmp, path)      # atomic
         state.secure_file(path)
     finally:
@@ -632,7 +733,38 @@ def save(store: dict[str, Any], path: str | None = None) -> None:
     # artefact the canonical writer produced instead of re-deriving the approved surface itself —
     # drift between the two readers stops being possible instead of being test-detected
     # (docs/architecture-runtime-monitoring-2026-07-27.md §4).
-    _write_projection(store, path)
+    _write_projection(store, path, written)
+
+
+def _stamp_past(tmp: str, path: str) -> os.stat_result | None:
+    """The stat of the file about to become the store, with a modification time LATER than the
+    store it replaces. Returns None when it cannot be read (the projection then stats the store).
+
+    The hook calls its projection fresh when the store's modification time and size are the ones
+    the projection was stamped with. Two things made that stamp say less than it claims:
+      - two saves inside one tick of the clock, at one size, carry the same time and size (the
+        Windows clock ticks every few milliseconds), so a projection left over from the first
+        save read fresh against the second store;
+      - the stamp was read from the store AFTER the rename, so another process's save landing in
+        between stamped this projection with that other store.
+    Stamping the temporary file before the rename fixes the second: a rename keeps time and size.
+    Pushing its time past the old store's fixes the first, at no cost to the hook. Not covered:
+    two processes saving at once whose files end up with one time and one size."""
+    try:
+        st = os.stat(tmp)
+        try:
+            before = os.stat(path).st_mtime_ns
+        except OSError:
+            return st
+        # Filesystems keep time in steps from 1 ns to 2 s (FAT); take the first step that moves it.
+        for step in (1, 100, 1_000, 1_000_000, 1_000_000_000, 2_000_000_000):
+            if st.st_mtime_ns > before:
+                break
+            os.utime(tmp, ns=(st.st_atime_ns, before + step))
+            st = os.stat(tmp)
+        return st
+    except OSError:
+        return None
 
 
 #: The flat, stdlib-parsable file the agent hook reads instead of this store. Always a sibling of
@@ -669,7 +801,20 @@ def projection_path(path: str | None = None) -> str:
     return os.path.join(os.path.dirname(path or default_path()), PROJECTION_NAME)
 
 
-def _write_projection(store: dict[str, Any], path: str) -> None:
+def _org_seen(store: dict[str, Any]) -> dict[str, dict[str, str]]:
+    from . import org_guard
+    out: dict[str, dict[str, str]] = {}
+    for key, entry in (store.get("servers") or {}).items():
+        sightings = entry.get("history") if isinstance(entry, dict) else None
+        last = sightings[-1] if isinstance(sightings, list) and sightings else None
+        fps = org_guard.tool_fingerprints(last)
+        if fps is not None:
+            out[str(key)] = fps
+    return out
+
+
+def _write_projection(store: dict[str, Any], path: str,
+                      written: os.stat_result | None = None) -> None:
     """Project the APPROVED surface (tools + aliases per server, nothing else) into a small flat
     file, stamped with the stat of the history file it was derived from. The hook compares that
     stamp before trusting the projection: a mismatch means someone wrote the store without coming
@@ -681,7 +826,7 @@ def _write_projection(store: dict[str, Any], path: str) -> None:
     from . import drift     # local: keeps the module graph acyclic, as drift does for signals
 
     try:
-        st = os.stat(path)
+        st = written if written is not None else os.stat(path)
         servers: dict[str, Any] = {}
         for key, entry in (store.get("servers") or {}).items():
             if not isinstance(entry, dict):
@@ -804,7 +949,13 @@ def _write_projection(store: dict[str, Any], path: str) -> None:
                       # else. The hook consults these only on a LOCKED machine and only when no
                       # signed server row answers to the name.
                       "name_only": {n: {"approved_at": r.get("approved_at"), "sig": r.get("sig")}
-                                    for n, r in name_only_approvals(store).items()}}
+                                    for n, r in name_only_approvals(store).items()},
+                      # ORGANISATION MODE (enterprise plane S3b): per-tool fingerprints of EVERY
+                      # record's last sighting, approved locally or not, by the one comparator
+                      # the approver's side uses (org_guard.tool_fingerprints). Top level, never in
+                      # `servers`: older readers treat a row there as approved. A record whose last
+                      # sighting lacks an axis is absent, and the hook then holds its tools.
+                      "org_seen": _org_seen(store)}
         proj = projection_path(path)
         tmp = f"{proj}.{os.getpid()}.tmp"
         try:
@@ -1167,7 +1318,12 @@ def approve_name_only(name: str, signer: Any, path: str | None = None) -> dict[s
     (FOUNDER 2026-11-06: build name-only approve). This restores "allowed, unchecked" — but only by
     the person, with the passphrase. No tool list is recorded, so nothing about it is drift-checked,
     and every surface that shows it says so. The caller refuses a name `resolve` finds: a tracked
-    server is approved the normal way, never by name."""
+    server is approved the normal way, never by name.
+
+    PERSONAL machines too, since W1 class G (FOUNDER 2026-11-22): a never-approved server is held
+    there now, and a claude.ai connector, which no scan can measure, is held until the person
+    allows it by name. A personal machine has no approval key, so the row is unsigned (`signer`
+    None); the human gate above is the same."""
     require_human_approval(signer=signer)
     from . import approval_lock
     path = path or default_path()
@@ -1175,8 +1331,9 @@ def approve_name_only(name: str, signer: Any, path: str | None = None) -> dict[s
     with locked(path):
         store = load(path)
         row = {"approved_at": approved_at, "approved_via": "approve",
-               "evidence": approval_evidence("cli"),
-               "sig": signer.sign(approval_lock.name_only_payload(name, approved_at))}
+               "evidence": approval_evidence("cli")}
+        if signer is not None:
+            row["sig"] = signer.sign(approval_lock.name_only_payload(name, approved_at))
         store.setdefault("name_only", {})[name] = row
         save(store, path)
     return row
@@ -2471,6 +2628,20 @@ def held(store: dict[str, Any]) -> list[str]:
                   if isinstance(e, dict) and e.get(AWAITING_APPROVAL) and "approved" not in e)
 
 
+def unapproved(store: dict[str, Any]) -> list[str]:
+    """Keys the guard HOLDS on a personal machine for want of a person's approval (W1 class G): a
+    sighting kept and never approved (`held`), or a baseline no person stands behind — its first
+    sighting, an unknown origin, or approved without a person present (FOUNDER 2026-10-09, "an
+    unknown origin is not an approval"). What the first run's approve-all question counts, and what
+    `approve --fleet` clears."""
+    servers = store.get("servers") or {}
+    return sorted(k for k, e in servers.items()
+                  if isinstance(e, dict)
+                  and ((e.get(AWAITING_APPROVAL) and "approved" not in e)
+                       or (isinstance(e.get("approved"), dict)
+                           and baseline_origin(store, k) not in VOUCHED_ORIGINS)))
+
+
 def held_display_name(store: dict[str, Any], key: str, discovered: dict[str, Any]) -> str:
     """The name a held store key is shown under — the panel's `classified_servers` rule exactly:
     the discovered config name that is one of its aliases, else its first alias, else the key."""
@@ -2550,6 +2721,32 @@ def admit_to_fleet(store: dict[str, Any], key: str,
     return written
 
 
+def config_names(discovered: dict[str, Any]) -> set[str]:
+    """Every server name an agent config on this machine uses (`fleet_targets`' naming)."""
+    out: set[str] = set()
+    for disp, e in (discovered or {}).items():
+        names = e.get("_names") if isinstance(e, dict) else None
+        if isinstance(names, dict) and names:
+            out.update(str(n) for n in names.values())
+        else:
+            out.add(str(disp))
+    return out
+
+
+def in_config(store: dict[str, Any], key: str, configured: set[str]) -> bool:
+    """Whether a store record answers to a name an agent config uses (one of its aliases)."""
+    entry = (store.get("servers") or {}).get(key) or {}
+    return any(str(a) in configured for a in (entry.get("aliases") or []))
+
+
+def outside_config(store: dict[str, Any], discovered: dict[str, Any]) -> list[str]:
+    """Unapproved keys (`unapproved`) that no agent config names: seen by a scan (an ad-hoc one, which
+    an agent can run) but not configured. `approve --fleet` and the first run's approve-all leave
+    them alone; the person approves each by name."""
+    configured = config_names(discovered)
+    return [k for k in unapproved(store) if not in_config(store, k, configured)]
+
+
 def approve_fleet(discovered: dict[str, Any],
                   path: str | None = None, *, signer: Any = None) -> tuple[int, list[str]]:
     """Record `discovered` as the approved fleet, and adopt every held sighting. Returns (number of
@@ -2565,7 +2762,12 @@ def approve_fleet(discovered: dict[str, Any],
         now = _now_iso()
         store[FLEET_KEY] = {"approved_at": now, "approved_by": _operator(), "entries": entries,
                             "evidence": evidence}
+        # ONLY WHAT AN AGENT CONFIG NAMES (review 2026-11-23): a sighting from an ad-hoc scan — which
+        # an agent can run — is approved by name, never swept in by one keypress (`outside_config`).
+        configured = config_names(discovered)
         for key in held(store):
+            if not in_config(store, key, configured):
+                continue
             latest = last(store, key)
             if latest is None:
                 continue
@@ -2582,6 +2784,25 @@ def approve_fleet(discovered: dict[str, Any],
                 entry["approved_sig"] = signer.sign(approval_payload(key, latest, now))
             else:
                 entry.pop("approved_sig", None)
+            adopted.append(key)
+        # A BASELINE NO PERSON STOOD BEHIND becomes the person's (coordinator 2026-11-23, by the
+        # FOUNDER rule of 2026-10-09: an unknown origin is not an approval). First sighting, unknown
+        # origin, approved without a person present: this run, gated above, is the person's word for
+        # each, so it is stamped as theirs — the same fields `approve` writes, on the baseline as it
+        # stands. On a personal machine the guard holds these until this happens (class G). Not on
+        # a LOCKED machine (`signer` set): there an unsigned baseline is signed one by one, after the
+        # person is shown it (`approve` with no arguments), never in bulk by a fleet run.
+        for key, entry in sorted((store.get("servers") or {}).items()):
+            if signer is not None or key in adopted or not isinstance(entry, dict) \
+                    or not in_config(store, key, configured) \
+                    or not isinstance(entry.get("approved"), dict) \
+                    or baseline_origin(store, key) in VOUCHED_ORIGINS:
+                continue
+            entry["approved_at"] = now
+            entry["approved_by"] = _operator()
+            entry["approved_via"] = "approve"
+            entry["approved_evidence"] = evidence
+            entry.pop("approved_sig", None)
             adopted.append(key)
         save(store, path)
     return len(entries), adopted

@@ -18,11 +18,14 @@ import os
 import re
 import shlex
 import sys
+import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, NamedTuple, NoReturn
 
-from . import configcheck, drift, fleet, history, runlog
+from . import terminal
+
+from . import cmdline, configcheck, drift, fleet, history, runlog
 from .fleet import FleetRow
 from .consent import gate_stdio_consent
 from .discover import detect_unscannable, discover_report
@@ -207,7 +210,7 @@ async def _run(args) -> tuple[list[ServerSnapshot], dict[str, dict], list[tuple[
     same options, for the "try again" answer when it could not be scanned. A server with no entry
     there (a browser sign-in, a held session, a registry refusal) is never offered a retry."""
     args._rescan = {}
-    if args.stdio and (routed := _configured_as_command(shlex.split(args.stdio), args)):
+    if args.stdio and (routed := _configured_as_command(cmdline.split(args.stdio), args)):
         # The stdio twin of the URL routing below: a configured command scanned ad hoc used to
         # mint a nameless orphan record beside the real one (the config entry carries env —
         # credentials — so the two even key differently). Same entry, same path, same record.
@@ -222,7 +225,7 @@ async def _run(args) -> tuple[list[ServerSnapshot], dict[str, dict], list[tuple[
         # silently stopped measuring (review, 2026-09-03).
         args.yes = True
     if args.stdio:
-        parts = shlex.split(args.stdio)
+        parts = cmdline.split(args.stdio)
         # An mcp.json entry is heterogeneous by definition — a command string beside an args list,
         # or a url beside a headers mapping. Declared once here so the http branch below is the same
         # variable and the same shape, rather than mypy inferring `Sequence[str]` from whichever
@@ -467,7 +470,7 @@ def _measure_through_signin(approved: list[tuple[str, dict]]) -> dict[str, Serve
     # it: the panel sets MCPGAWK_SIGNIN_WAIT=stdin, shows the link, and writes one newline when the
     # human clicks "I have signed in". Bare non-TTY still refuses — nobody to wait for.
     piped_person = os.environ.get("MCPGAWK_SIGNIN_WAIT") == "stdin"
-    if not sys.stdin.isatty() and not piped_person:
+    if not terminal.stdin_is_terminal() and not piped_person:
         print("mcpgawk scan --sign-in: needs a terminal to wait on. Without one it would measure "
               "a session nobody signed into and record it as signed-in.", file=sys.stderr)
         return {}
@@ -783,10 +786,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="Lock approving on this machine behind an approval passphrase. Once locked, "
                     "every approval is signed with a key only your passphrase unlocks, and the "
                     "public key that checks those signatures is placed where only an admin can "
-                    "change it (one sudo step). An agent running as you cannot type a passphrase "
-                    "it was never told. `status` says whether this machine is locked.")
-    al_p.add_argument("action", choices=["lock", "status"],
-                      help="lock: set the passphrase and place the public key; status: show it")
+                    "change it (one administrator step: sudo on macOS and Linux). Not available on "
+                    "Windows yet. An agent running as you cannot type a passphrase it was never "
+                    "told. `status` says whether this machine is locked; `unlock` removes the "
+                    "lock, with the passphrase and the same admin step.")
+    al_p.add_argument("action", choices=["lock", "status", "unlock"],
+                      help="lock: set the passphrase and place the public key; status: show it; "
+                           "unlock: remove the lock (needs the passphrase and the admin step)")
 
     w = sub.add_parser(
         "wrong",
@@ -813,14 +819,23 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     g.add_argument("action", nargs="?", default="status",
-                   choices=["status", "install", "uninstall"],
-                   help="default: status")
+                   choices=["status", "install", "uninstall", "watch"],
+                   help="default: status. watch: put back a hook you installed that something "
+                        "else removed")
     g.add_argument("--settings", metavar="PATH",
                    help="settings file to edit (default: ~/.claude/settings.json)")
     g.add_argument("--strict", action="store_true",
                    help="with install: refuse calls to any server with no baseline on this machine")
     g.add_argument("--no-strict", action="store_true",
                    help="with install: switch strict mode off (run it in your own terminal)")
+    g.add_argument("--install", dest="watch_install", action="store_true",
+                   help="with watch: add a job in your own account that checks every 15 minutes "
+                        "(no admin password)")
+    g.add_argument("--remove", dest="watch_remove", action="store_true",
+                   help="with watch: remove that job (run it in your own terminal)")
+    g.add_argument("--agent", metavar="NAME",
+                   help="with uninstall: remove the hook from this one agent only (default: every "
+                        "agent on this machine); mcpgawk will not put it back")
 
     k = sub.add_parser(
         "skills",
@@ -846,8 +861,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "server and its state, what the runtime guard has actually seen, and anything "
                     "waiting on you. A control surface, not a viewer: re-scan, verify, sign-in, "
                     "approve and protect all live here — but only on the tokened URL this command "
-                    "prints. A bare 127.0.0.1:7718 (bookmark, restored tab) renders read-only "
-                    "with no buttons, by design. Approve, mute, pin and protect also ask for an "
+                    "prints. Every page needs the code in that link (from 2026-11-22): a bare "
+                    "127.0.0.1:7718 (bookmark, restored tab) shows nothing until you open the "
+                    "printed link, which the browser then remembers for that session. Approve, mute, pin and protect also ask for an "
                     "approval code that this command prints in this terminal only — it is on no "
                     "page and in no file — and a correct code unlocks them for 15 minutes. Drift "
                     "decisions also live in `mcpgawk decide`.")
@@ -949,6 +965,55 @@ def build_parser() -> argparse.ArgumentParser:
                          "(credentials, server responses and env values are always removed)")
     rp.add_argument("--note", metavar="TEXT",
                     help="what you were doing when it went wrong — travels in the bundle")
+
+    og = sub.add_parser(
+        "org",
+        help="what this machine would report to your organisation",
+        description=(
+            "For teams. `mcpgawk org report --print` shows the exact report this machine would "
+            "send to your organisation's page: its agents and whether the guard hook is on, its "
+            "MCP servers and whether each still matches its baseline, and changes waiting for a "
+            "person. It never contains tool descriptions, arguments, environment values, "
+            "credentials or file paths. A managed laptop sends it to the organisation plane its "
+            "administrator set up. Approvers use `org key create`, `org sign` and `org machines` "
+            "on their own machine."
+        ),
+    )
+    og.add_argument("action", choices=["report", "join", "leave", "status", "send", "key", "sign",
+                                       "machines"],
+                    help="report: build this machine's report. join: start reporting to your "
+                         "organisation (asks first). leave: stop. status: is this machine "
+                         "joined. send: send one report now. key create: make your approver key. "
+                         "sign: approve what the organisation's machines ask for. machines: what "
+                         "each machine last reported")
+    # ONLY "create": a free-text positional here would take `org join <key>` and put the organisation
+    # key on the command line, where any process can read it (test_the_key_cannot_be_given_...).
+    og.add_argument("org_sub", nargs="?", default=None, choices=["create"],
+                    help="with key: create")
+    og.add_argument("--id", dest="org_key_id", metavar="KEY_ID",
+                    help="with key create: the id your administrator lists your key under")
+    og.add_argument("--plane", dest="org_plane", metavar="URL",
+                    help="with sign or machines: your organisation's plane")
+    og.add_argument("--json", dest="org_json", action="store_true",
+                    help="with machines: print JSON")
+    og.add_argument("--renew", dest="org_renew", action="store_true",
+                    help="with sign: re-sign the current list as the next version even when nothing "
+                         "new is approved (lists expire)")
+    og.add_argument("--anchor", dest="org_anchor", metavar="FILE",
+                    help="with sign: the organisation's anchor document, to check a list another "
+                         "approver signed")
+    og.add_argument("--stdin", dest="org_stdin", action="store_true",
+                    help="with join: read the organisation key from standard input "
+                         "(otherwise it is asked for, hidden)")
+    og.add_argument("--member", metavar="LABEL", default="",
+                    help="with join: a label for you (an email or a name), for organisations "
+                         "that count people; off by default")
+    og.add_argument("--print", dest="org_print", action="store_true",
+                    help="show the report and send nothing")
+    og.add_argument("--tool-names", action="store_true",
+                    help="include the names of changed tools (off by default)")
+    og.add_argument("--hostname", action="store_true",
+                    help="include this machine's hostname (off by default)")
 
     r = sub.add_parser(
         "runs",
@@ -1381,6 +1446,25 @@ def _warn_if_store_unreadable(err: "str | None") -> None:
               f"         {history.default_path()}", file=sys.stderr)
 
 
+def _approve_on_a_managed_laptop(args) -> int:
+    """NON-NEGOTIABLE #7: a developer cannot approve for the organisation. Nothing local moves (the
+    writers refuse too, history.ORG_MANAGED); what is held is already asked for in the report, so this
+    sends one now and says what is true about who has been told."""
+    print(f"mcpgawk approve: {history.ORG_MANAGED}")
+    from . import org, org_send
+    joined = org.joined()
+    if not joined or not joined.get("machine_token"):
+        print("  This laptop is not reporting to its organisation, so no one has been told. "
+              "Ask your IT team.")
+        return 1
+    out = org_send.send(force=True)
+    if out["result"] == "sent":
+        print("  What this laptop holds is listed for your administrator; a report was sent now.")
+    else:
+        print("  What this laptop holds is listed for your administrator in its next report.")
+    return 1
+
+
 def _approve(args) -> int:
     """`mcpgawk approve` — move the trusted baseline forward, deliberately."""
     # THE HUMAN GATE. Approval is the moment trust moves, and a blocked call is precisely when an
@@ -1389,8 +1473,10 @@ def _approve(args) -> int:
     blocked = approval_blocked_reason()
     if blocked and (getattr(args, "fleet", False)
                     or not (args.list or (not args.server and not args.all))):
-        print(f"mcpgawk approve: refusing — {blocked}", file=sys.stderr)
+        print(f"mcpgawk: refusing to approve — {blocked}", file=sys.stderr)
         return 4
+    if history.org_managed() and not args.list:
+        return _approve_on_a_managed_laptop(args)
     if getattr(args, "fleet", False):
         return _approve_fleet()
     if getattr(args, "name_only", False):
@@ -1406,7 +1492,7 @@ def _approve(args) -> int:
 
     if args.list or (not args.server and not args.all):
         by_name = history.name_only_approvals(store)
-        if by_name and approval_lock_trusted():
+        if by_name:
             print(f"{len(by_name)} server(s) allowed by name only — mcpgawk has never seen their "
                   f"tools, so none of their calls are checked:\n")
             for name in sorted(by_name):
@@ -1467,11 +1553,13 @@ def _approve(args) -> int:
             return 2
         print(f"No tracked server matches {args.server!r}. "
               f"Try `mcpgawk approve --list`.", file=sys.stderr)
-        if approval_lock_trusted():
+        # Personal machines too, since W1 class G (history.approve_name_only). Never to an agent
+        # (review 2026-11-23): no agent-readable text names an approval command.
+        if approval_blocked_reason() is None:
             print(f"If your agent calls {args.server!r} but mcpgawk has never seen it (a server "
-                  f"built into the agent), you can allow it by name only — its tools will not be "
-                  f"checked: mcpgawk approve {shlex.quote(args.server)} --name-only",
-                  file=sys.stderr)
+                  f"built into the agent, or a claude.ai connector), you can allow it by name only "
+                  f"— its tools will not be checked: mcpgawk approve {shlex.quote(args.server)} "
+                  f"--name-only", file=sys.stderr)
         return 2
 
     signer, refused = _approval_signer(path)
@@ -1514,10 +1602,14 @@ def _hold_words() -> str:
 
 
 def _approvals(args) -> int:
-    """`mcpgawk approvals lock|status` — the approval passphrase and the root-owned anchor."""
+    """`mcpgawk approvals lock|status|unlock` — the approval passphrase and the root-owned anchor."""
     from . import approval_lock as al
     anchor = al.read_anchor()
     path = history.default_path()
+
+    if args.action == "unlock":
+        from .approval_unlock import unlock_command
+        return unlock_command(path)
 
     if args.action == "status":
         if anchor.status == "trusted":
@@ -1650,10 +1742,6 @@ def _approve_name_only(name: str | None) -> int:
         print("mcpgawk approve --name-only: name the server, as your agent calls it.",
               file=sys.stderr)
         return 2
-    if not approval_lock_trusted():
-        print("mcpgawk approve --name-only: this machine is not locked, so a server mcpgawk has "
-              "never seen is already let through (unchecked). Nothing changed.", file=sys.stderr)
-        return 2
     path = history.default_path()
     store, _err = _store_or_say_why(path)
     if history.resolve(store, name) or history.resolve_all(store, name):
@@ -1667,10 +1755,11 @@ def _approve_name_only(name: str | None) -> int:
     try:
         history.approve_name_only(name, signer, path)
     except history.ApprovalBlocked as exc:
-        print(f"mcpgawk approve: refusing — {exc}", file=sys.stderr)
+        print(f"mcpgawk: refusing to approve — {exc}", file=sys.stderr)
         return 4
     print(f"✓ allowed {name} by name only — mcpgawk has never seen its tools, so none of its calls "
-          f"are checked for drift. Your passphrase signed it.")
+          f"are checked for drift."
+          + (" Your passphrase signed it." if signer is not None else ""))
     return 0
 
 
@@ -1688,16 +1777,22 @@ def _approve_fleet() -> int:
     try:
         n, adopted = history.approve_fleet(found, signer=signer)
     except history.ApprovalBlocked as exc:
-        print(f"mcpgawk approve: refusing — {exc}", file=sys.stderr)
+        print(f"mcpgawk: refusing to approve — {exc}", file=sys.stderr)
         return 4
     clients = {k.split("/", 1)[0] for k in history.fleet_targets(found)}
     print(f"✓ fleet approved — {n} entr{'y' if n == 1 else 'ies'} across {len(clients)} agent "
           f"config{'s' if len(clients) != 1 else ''}. A server that appears after this is named "
           f"the next time you run `mcpgawk`, and gets no baseline until you approve it.")
+    store = history.load()
     if adopted:
-        store = history.load()
-        print(f"  Also approved what had appeared: "
+        print(f"  Also approved, now as yours (they had appeared after the fleet, or had a "
+              f"baseline no person stood behind): "
               f"{', '.join(history.display_name(store, k) for k in adopted)}.")
+    outside = history.outside_config(store, found)
+    if outside:
+        print(f"  Not approved — seen by a scan but not in any agent config; approve each by name "
+              f"if you mean it (`mcpgawk approve <name>`): "
+              f"{', '.join(sorted(history.display_name(store, k) for k in outside))}.")
     return 0
 
 
@@ -1870,6 +1965,7 @@ def _run_platform_command(command: str, rest: list[str]) -> int:
 PLATFORM_CAPABILITIES = {
     "enforce": "the gateway in front of a live server: arguments, responses, a hash-chained log",
     "monitor": "watch a server for drift after you approved it",
+    "plane": "the organisation plane your managed laptops report to",
 }
 
 #: Not offered at present (FOUNDER 2026-11-14: "remove it but try to fix it"). `build` is out of
@@ -1993,7 +2089,7 @@ def _protect() -> int:
     from . import consent as _consent
     try:
         with (_consent.front_door_consent() if _consented else contextlib.nullcontext()):
-            rc = _dispatch(scan_args)
+            rc = _tracked_scan(scan_args)        # recorded, like `mcpgawk scan` (W25)
     finally:
         _IN_PROTECT_RUN = False
 
@@ -2004,16 +2100,25 @@ def _protect() -> int:
     lines: list[str] = []
     try:
         from . import agents as agent_mod
-        from .guard import install_for
+        from .hook_watch import install_and_record
         for adapter in agent_mod.ADAPTERS.values():
             if not adapter.config.parent.is_dir():
                 continue                            # that agent is not on this machine
             try:
-                lines.append(install_for(adapter))
+                # Recorded as protected by a person, so a hook removed later is put back
+                # (hook_watch, 2026-11-20).
+                lines.append(install_and_record(adapter))
             except Exception as exc:                # noqa: BLE001 - one agent must not stop the rest
                 lines.append(f"  {adapter.label}: NOT enabled ({type(exc).__name__}: {exc})")
     except Exception as exc:                        # noqa: BLE001 - never lose the scan result
         lines.append(f"  Runtime checking NOT enabled ({type(exc).__name__}: {exc})")
+    if lines:
+        # The 15-minute check that puts a removed hook back, added with the hooks and said on
+        # the consent screen (FOUNDER 2026-11-20). Quiet when it is already there.
+        from . import hook_job
+        job_line = hook_job.ensure()
+        if job_line:
+            lines.append(job_line)
     guard_line = "\n".join(lines) if lines else "  No agent with a hook point found."
 
     # ONLY where someone can watch it and stop it. This is a multi-minute fleet verify — every
@@ -2048,13 +2153,15 @@ def _protect() -> int:
         _unchecked.append((_n, "set aside by you — not measured" if _n in _aside
                            else "needs your sign-in — not measured this run"))
     print(protect.protection_report(store, guard_line, unchecked=_unchecked))
+    _offer_approve_all()
+    _say_lock_hint()
     _offer_verify(choice)
     # ONBOARDING STAGE 5 ([FOUNDER] 2026-08-15: onboarding ends at protect + PANEL, and the
     # first run offers the bridge): until now the flow finished and the control surface was
     # never mentioned — a user completed the scan and had no idea a panel existed. TTY only,
     # a real question (the answer IS the consent), default yes; off a TTY, one honest hint
     # line and no prompt — a pipe must never hang on input().
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    if terminal.stdin_is_terminal() and sys.stdout.isatty():
         try:
             ans = input("\n  See all of this live — servers, decisions, evidence — in the "
                         "control panel? [Y/n] ")
@@ -2066,6 +2173,175 @@ def _protect() -> int:
     else:
         print("\n  The control panel shows all of this live: mcpgawk panel")
     return rc
+
+
+def _say_lock_hint() -> None:
+    """W1 class H, H1 (FOUNDER 2026-11-24): on a personal macOS or Linux machine, recommend
+    `mcpgawk approvals lock` (src/mcpgawk/lock_hint.py). Its own step, after the approve step:
+    `_offer_approve_all` returns early when nothing is unapproved."""
+    from .lock_hint import lock_hint
+    hint = lock_hint()
+    if hint:
+        print(f"\n  {hint}")
+
+
+def _org_approver(args) -> int:
+    """`mcpgawk org key create|sign|machines` — the approver's own machine (W5a; D2). A person's: the
+    caller already refused when it can see an agent."""
+    import json as _json
+    from datetime import datetime, timezone
+    from . import approval_lock as al
+    from . import org_approver as oa
+    from . import org_plane
+    path = history.default_path()
+    try:
+        if args.action == "key":
+            if args.org_sub != "create" or not args.org_key_id:
+                print("mcpgawk org key: use `mcpgawk org key create --id <id>`.", file=sys.stderr)
+                return 2
+            print("Choose the passphrase that unlocks your approver key (at least "
+                  f"{al.MIN_PASSPHRASE} characters). Never type it into an agent's chat.")
+            first = al.read_passphrase("Approver passphrase: ")
+            if al.read_passphrase("Again: ") != first:
+                print("mcpgawk org key: the two passphrases differ. Nothing changed.", file=sys.stderr)
+                return 1
+            entry = oa.create(path, args.org_key_id, first, now=datetime.now(timezone.utc))
+            print(f"Approver key written to {oa.approver_dir(path)} (encrypted with your passphrase).\n"
+                  "Give your administrator this entry for the organisation anchor's \"keys\":")
+            print(_json.dumps(entry))
+            return 0
+        if not args.org_plane:
+            print(f"mcpgawk org {args.action}: name your organisation's plane with --plane URL.",
+                  file=sys.stderr)
+            return 2
+        signer, key_id = oa.unlock(path, al.read_passphrase("Approver passphrase: "))
+        if args.action == "machines":
+            ms = oa.machines(args.org_plane, signer, key_id)
+            if args.org_json:
+                print(_json.dumps({"machines": ms}))
+                return 0
+            for m in ms:
+                held = len(m.get("changes") or [])
+                print(f"  {m.get('member') or m.get('hostname') or m.get('install_id', '')[:12]}  "
+                      f"{m.get('os', '')} {m.get('version', '')}  list v{m.get('catalogue_version') or '-'}"
+                      f"  {held} held")
+            if not ms:
+                print("  no machine has reported yet.")
+            return 0
+        anchor_doc = None
+        if args.org_anchor:
+            from pathlib import Path as _P
+            anchor_doc = _json.loads(_P(args.org_anchor).read_text(encoding="utf-8"))
+        out = oa.sign(args.org_plane, path, signer, key_id, ask=al.ask, say=print,
+                      renew=args.org_renew, anchor_doc=anchor_doc)
+        if out["signed"] or (args.org_renew and out.get("expires_at") and out["version"]):
+            print(f"\n✓ signed list version {out['version']}: {len(out['signed'])} server(s) approved, "
+                  f"valid until {out.get('expires_at')}. Machines take it with their next report.")
+        else:
+            until = f" It is valid until {out['expires_at']}; `--renew` re-signs it." \
+                if out.get("expires_at") else ""
+            print(f"\nNothing was signed; the list is unchanged.{until}")
+        return 0
+    except al.NoTerminal:
+        print(f"mcpgawk org {args.action}: there is no terminal to type the passphrase in. Run it "
+              f"yourself, in your own terminal.", file=sys.stderr)
+        return 4
+    except (oa.ApproverError, ValueError) as exc:
+        print(f"mcpgawk org {args.action}: {exc}", file=sys.stderr)
+        return 1
+    except org_plane.PlaneError as exc:
+        print(f"mcpgawk org {args.action}: the plane refused ({exc.code}{': ' + exc.detail if exc.detail else ''}).",
+              file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"mcpgawk org {args.action}: could not reach the plane ({exc}).", file=sys.stderr)
+        return 1
+
+
+def _offer_approve_all() -> None:
+    """Ask, after the scan result, whether to approve every server it found (W1 class G, §5 Q-A,
+    FOUNDER 2026-11-22).
+
+    With class G a server nobody approved is HELD on a personal machine, and a scan's first sighting
+    is not an approval, so without this a developer who runs `mcpgawk` and opens their agent finds
+    every MCP tool held. The scan result printed just above is what makes "yes" an informed
+    approval rather than trust on first use. Yes runs `approve --fleet` (the same gated writer);
+    default Yes. Asked on every bare run that leaves servers held, not only the first: a "no" is
+    asked again next time, never turned into an approval.
+
+    Run by an agent it is never asked and nothing is approved (`approval_blocked_reason`, the gate
+    `approve` already uses); the agent reads what is printed, so it names no approval command and
+    sends the person to their own terminal. Approving is not verifying: `_offer_verify` follows."""
+    # PERSONAL machines only: class G holds there. A locked machine approves with the passphrase and
+    # signs (`approve --list` names each); an organisation's approvals are its administrator's.
+    from .guard_hook import _machine_mode
+    if _machine_mode() != "personal":
+        return
+    store, err = _store_or_say_why()
+    if err:
+        return                                      # said already by the report's own warning
+    try:
+        found, _sources = discover_report()
+    except Exception:                               # noqa: BLE001 - nothing configured is known
+        found = {}
+    # ONLY WHAT AN AGENT CONFIG NAMES (review 2026-11-23): `approve --fleet` covers those alone, so
+    # one keypress never approves a sighting from an ad-hoc scan (which an agent can run).
+    outside = set(history.outside_config(store, found))
+    keys = [k for k in history.unapproved(store) if k not in outside]
+    others = ", ".join(sorted(history.display_name(store, k) for k in outside))
+    if not keys and not outside:
+        return
+    n = len(keys)
+    names = ", ".join(history.display_name(store, k) for k in keys)
+    servers = f"{n} server{'s' if n != 1 else ''}"
+    blocked = history.approval_blocked_reason()
+    # Read by an agent when one runs this: names no approval command (decision.py's rule).
+    aside = (f"\n  Seen by a scan but not in any agent config — approve each by name if you mean "
+             f"it: {others}." if outside else "")
+    if blocked or not (terminal.stdin_is_terminal() and sys.stdout.isatty()):
+        if keys and blocked:
+            print(f"\n  {servers} found ({names}). mcpgawk holds their calls until the person at "
+                  f"this machine approves them, and approving is refused here: {blocked}\n"
+                  f"  Run `mcpgawk` in your own terminal to approve them.")
+        elif keys:
+            print(f"\n  {servers} found ({names}); their calls are held until you approve them. "
+                  f"Run `mcpgawk` in your own terminal to approve them.")
+        if aside:
+            print(aside)
+        return
+    if outside:
+        print(f"\n  Seen by a scan but not in any agent config — approve each by name if you mean "
+              f"it (`mcpgawk approve <name>`): {others}.")
+    if not keys:
+        return
+    print(f"\n  Held until you approve them: {names}.\n"
+          f"  claude.ai connectors are not included: allow each one by one with "
+          f"`mcpgawk approve <name> --name-only`.")
+    try:
+        ans = input(f"  {servers} found. Approve all {n} now? [Y/n] ")
+    except (EOFError, KeyboardInterrupt):
+        ans = "n"
+    if ans.strip().lower() not in ("", "y", "yes"):
+        print(f"  Not approved. Calls to these {servers} are held until you approve them: run "
+              f"`mcpgawk approve --fleet` in your own terminal, or `mcpgawk approve <name>` for "
+              f"one.")
+        return
+    _approve_fleet()
+    # SAY WHAT WAS APPROVED, not what was asked about. A configured server no scan has recorded
+    # (not launched, or waiting on a sign-in) gets a fleet entry and no baseline: it stays held.
+    after, _err = _store_or_say_why()
+    left = [k for k in history.unapproved(after) if k not in outside]
+    tracked_names = {str(a) for e in (after.get("servers") or {}).values() if isinstance(e, dict)
+                     for a in (e.get("aliases") or [])}
+    unmeasured = sorted(n for n in (found or {}) if n not in tracked_names)
+    if unmeasured:
+        print(f"  Still held, not measured by a scan yet: {', '.join(unmeasured)}. There is "
+              f"nothing to approve until a scan records it; run `mcpgawk` again once it can be "
+              f"scanned.")
+    if left:
+        print(f"  Still held: {', '.join(sorted(history.display_name(after, k) for k in left))} "
+              f"— a scan named it but recorded no tools to approve; run `mcpgawk` again once it "
+              f"can be scanned.")
 
 
 def _offer_verify(choice: str) -> None:
@@ -2080,7 +2356,7 @@ def _offer_verify(choice: str) -> None:
     """
     if os.environ.get("MCPGAWK_NO_VERIFY") == "1":
         return
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not (terminal.stdin_is_terminal() and sys.stdout.isatty()):
         print("  Behavioural verification SKIPPED — it launches every server and takes minutes, "
               "so it needs a terminal you can watch and interrupt.\n"
               "  Run `mcpgawk verify` to do it deliberately. This is not a clean result; it is "
@@ -2129,6 +2405,7 @@ def _front_door_verify(choice: str) -> None:
     if reason is not None:
         print(f"\n  Behavioural verification skipped: {reason}")
         return
+    run_id = None
     try:
         import json as _json
         import tempfile
@@ -2228,6 +2505,14 @@ def _front_door_verify(choice: str) -> None:
             print("  Behavioural verification did NOT complete — checks stay name-only."
                   "\n  That posture is reported honestly in `mcpgawk status`.")
     except Exception as exc:  # noqa: BLE001 — verification must never break protection
+        # CLOSE THE RUN. An exception here left it "running…" in `mcpgawk runs` and status for ever
+        # (W45, Windows laptop 2026-11-22). The error is recorded with its type and message.
+        try:
+            if run_id is not None:
+                runlog.finish_run(run_id, runlog.ERROR,
+                                  {"error": f"{type(exc).__name__}: {exc}"[:400], "front_door": True})
+        except Exception:                          # noqa: BLE001 - never mask the original failure
+            pass
         print(f"\n  Behavioural verification errored ({type(exc).__name__}) — checks stay"
               "\n  name-only; protection is unaffected.")
 
@@ -2416,6 +2701,104 @@ _SCAN_TAKES_VALUE = {"--header", "--only", "--oauth-client-id", "--oauth-client-
 _SCAN_MEASURED_NOTHING: list[bool] = []
 
 
+def _org(args) -> int:
+    """`mcpgawk org join | leave | status | send`, and the approver's key, sign and machines."""
+    from . import history, org
+    if args.action == "status":
+        doc = org.joined()
+        if doc is None:
+            print("  organisation: not joined. This machine reports to nobody.")
+            return 0
+        from . import org_send
+        st = org_send.state()
+        last = (time.strftime("%Y-%m-%d %H:%M", time.localtime(float(st["last_sent"])))
+                if st.get("last_sent") else "never")
+        print(f"  organisation: joined {doc.get('joined_at', '')} with key {doc.get('key_id')}\n"
+              f"    names of changed tools: {'yes' if doc.get('tool_names') else 'no'} · "
+              f"hostname: {'yes' if doc.get('hostname') else 'no'} · "
+              f"label: {doc.get('member') or 'no'}\n"
+              f"    last report sent: {last}")
+        said = org_send.notice(always=True)
+        if said:
+            print(f"    {said}")
+        return 0
+    if args.action == "send":
+        from . import org_send
+        out = org_send.send(force=True)
+        words = {"sent": "  report sent to your organisation.",
+                 "not-joined": "  not joined: nothing was sent. `mcpgawk org join` starts it.",
+                 "off": "  sending is switched off (MCPGAWK_NO_ORG_SEND): nothing was sent.",
+                 "too-soon": "  a report was sent less than a minute ago; nothing more was sent.",
+                 "refused": "  the report was not accepted.", "failed": "  the report could not be sent.",
+                 "no-plane": f"  {org_send.NO_PLANE} Nothing was sent."}
+        print(words.get(out["result"], "  the report could not be sent."))
+        said = org_send.notice(always=True)
+        if said and out["result"] != "sent":
+            print(f"  {said}")
+        return 0 if out["result"] in ("sent", "too-soon") else 1
+    # Joining decides what leaves this machine; leaving removes oversight. Both are a person's.
+    blocked = history.approval_blocked_reason({
+        "join": "Joining an organisation", "leave": "Leaving your organisation",
+        "key": "Making an approver key", "sign": "Signing your organisation's list",
+        "machines": "Managing your organisation's machines",
+    }.get(args.action, history.MOVING_THE_BASELINE))
+    if blocked:
+        print(f"mcpgawk org: refusing to {args.action} — {blocked}", file=sys.stderr)
+        return 4
+    if args.action in ("key", "sign", "machines"):
+        return _org_approver(args)
+    if args.action == "leave":
+        from . import org_send as _os_
+        if _os_.managed_enrolment_key():
+            # D3: device management enrolled this laptop; leaving here would be undone by the next
+            # report, so it is refused and the person told who decides.
+            print("mcpgawk org leave: this laptop was enrolled by your organisation's device "
+                  "management, so it reports while it stays enrolled. Your IT team removes it.",
+                  file=sys.stderr)
+            return 1
+        print("  left the organisation: this machine reports to nobody now." if org.leave()
+              else "  organisation: not joined, nothing to leave.")
+        return 0
+    if args.org_stdin:
+        key = sys.stdin.readline().strip()
+    else:
+        from . import approval_lock
+        try:
+            key = approval_lock.read_passphrase("Organisation key (hidden): ").strip()
+        except approval_lock.NoTerminal:
+            print("mcpgawk org: there is no terminal to type the key into. Pipe it with "
+                  "`--stdin` from your own terminal.", file=sys.stderr)
+            return 4
+    if org.key_id(key) is None:
+        print("mcpgawk org: that is not an organisation key (it should start with gawkorg.). "
+              "Nothing was stored.", file=sys.stderr)
+        return 2
+    from . import org_send as _os
+    if _os.endpoint() is None:
+        print(f"mcpgawk org: {_os.NO_PLANE} Nothing was stored and nothing was sent.",
+              file=sys.stderr)
+        return 3
+    print(org.what_is_sent(tool_names=args.tool_names, hostname=args.hostname, member=args.member))
+    if not org._confirm("  Join and report to this organisation? [y/N] "):
+        print("  not joined. Nothing was stored and nothing was sent.")
+        return 1
+    doc = org.join(key, tool_names=args.tool_names, hostname=args.hostname, member=args.member)
+    from . import org_send
+    first = org_send.send(force=True)
+    if first["result"] == "sent":
+        print(f"  joined with key {doc['key_id']}: connected. This machine now reports every 15 "
+              "minutes while the background check runs.")
+    elif first["result"] == "off":
+        print(f"  joined with key {doc['key_id']}. Sending is switched off on this machine "
+              "(MCPGAWK_NO_ORG_SEND), so nothing was sent.")
+    else:
+        print(f"  joined with key {doc['key_id']}, but the first report did not go through.")
+        said = org_send.notice(always=True)
+        if said:
+            print(f"  {said}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point. Wraps the real dispatch in a run-log record so `mcpgawk runs` can answer "what
     did I scan, when, and how did it go" — see runlog.py for why that record has to exist here in
@@ -2425,6 +2808,8 @@ def main(argv: list[str] | None = None) -> int:
     exit points plus exceptions, and threading a close call through all of them is exactly how a
     history ends up with runs that silently never closed.
     """
+    from . import console as _console
+    _console.utf8_streams()   # W3: UTF-8 and plain \n on every system (mcpgawk/console.py)
     # Line-buffer stdout even when it is a pipe. Python block-buffers off a TTY, so a run that is
     # killed — by a timeout, by Ctrl-C, by CI — discards everything it had already produced. That
     # is how a bare `mcpgawk` came to look like it hung in total silence while it had in fact
@@ -2483,7 +2868,11 @@ def main(argv: list[str] | None = None) -> int:
             # Flush INSIDE the guard: the broken pipe usually surfaces at the final flush, which
             # otherwise happens at interpreter exit where nothing can catch it. This also runs
             # for argparse's SystemExit (`--version`, `--help`), the two commands most piped.
-            sys.stdout.flush()
+            # Under pythonw (the Windows 15-minute task) there is NO stdout: sys.stdout is None,
+            # and this flush made every run exit 1 after its work was done (laptop round 11,
+            # 2026-11-27: Task Scheduler "Last Result 1" on every tick).
+            if sys.stdout is not None:
+                sys.stdout.flush()
     except BrokenPipeError:
         # `mcpgawk --version | head -1` closed the pipe after one line; the second line raised
         # here and the interpreter's exit flush raised AGAIN as "Exception ignored … Broken pipe".
@@ -2512,6 +2901,16 @@ def _main_body(argv: list[str] | None) -> int:
         _staleness_advisory()
         return code
 
+    code = _tracked_scan(raw, argv)
+    _staleness_advisory()
+    return code
+
+
+def _tracked_scan(raw: list[str], argv: list[str] | None = None) -> int:
+    """Run `scan` with `raw` and RECORD it in the run log. Used by `mcpgawk scan` and by the scan
+    bare `mcpgawk` performs: that one bypassed main() and was never recorded, so `status` showed an
+    older run as the last one (W25, Windows laptop 2026-11-22)."""
+    argv = raw if argv is None else argv
     # Cheap, and it keeps the timeline honest: a scan killed by Ctrl-C last week should not still
     # read as "in progress" today.
     runlog.reconcile_stale()
@@ -2550,7 +2949,6 @@ def _main_body(argv: list[str] | None) -> int:
     else:
         runlog.finish_run(run_id, runlog.FINDINGS if code else runlog.OK,
                           {"exit_code": code, **_who})
-    _staleness_advisory()
     return code
 
 
@@ -2596,7 +2994,7 @@ def _a_person_to_ask(args) -> bool:
             or getattr(args, "yes", False):
         return False
     try:
-        if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        if not (terminal.stdin_is_terminal() and sys.stderr.isatty()):
             return False
     except (AttributeError, ValueError, OSError):
         return False
@@ -2854,6 +3252,27 @@ def _dispatch(argv: list[str] | None = None) -> int:
     if args.cmd == "runs":
         return _runs(args)
 
+    if args.cmd == "org" and args.action != "report":
+        return _org(args)
+
+    if args.cmd == "org":
+        if not args.org_print:
+            print("mcpgawk org report: add --print to see the report this machine sends. "
+                  "`mcpgawk org send` sends one now.", file=sys.stderr)
+            return 2
+        import json as _json
+
+        from . import org, org_report
+        # A joined machine prints what IT would send: the options chosen at join, plus any flag
+        # given now. The key is never part of the report.
+        chosen = org.joined() or {}
+        print("This is what this machine would report. Nothing was sent.\n")
+        print(_json.dumps(org_report.build(
+            tool_names=args.tool_names or bool(chosen.get("tool_names")),
+            hostname=args.hostname or bool(chosen.get("hostname")),
+            member=args.member or str(chosen.get("member") or "")), indent=2, sort_keys=True))
+        return 0
+
     if args.cmd == "install-node":
         from .node_runtime import install_node
 
@@ -2874,6 +3293,12 @@ def _dispatch(argv: list[str] | None = None) -> int:
             rest.append("--strict")
         if args.no_strict:
             rest.append("--no-strict")
+        if args.agent:
+            rest += ["--agent", args.agent]
+        if args.watch_install:
+            rest.append("--install")
+        if args.watch_remove:
+            rest.append("--remove")
         return guard_main(rest)
 
     # No args at all is VALID: it means "discover and scan everything on this machine". _run handles
@@ -2954,8 +3379,9 @@ def _dispatch(argv: list[str] | None = None) -> int:
             store_unreadable = _store_err
             print(f"mcpgawk: the baseline store could not be read ({_store_err}). Nothing was "
                   f"recorded: recording over it would make every server's current tools its new "
-                  f"baseline, and a change since your approval would never be reported. Restore "
-                  f"{_store_path} from its backup or .corrupt-* copy, then scan again.",
+                  f"baseline, and a change since your approval would never be reported."
+                  + ("" if history.WINDOWS_ELEVATED_HINT in _store_err else
+                     f" Restore {_store_path} from its backup or .corrupt-* copy, then scan again."),
                   file=sys.stderr)
         for sn, m in (() if _store_err else zip(snaps, measurements)):
             seen_now = _record_sighting(sn, m, now=now, collided=collided,
@@ -3564,10 +3990,10 @@ def _offer_batched_auth(rows: list, args, entries: dict, *,
     # solely on isatty — so `scan --yes` (what `checkup` runs, with stdout/stderr captured and
     # stdin inherited from the tester's terminal) reached input() and DEADLOCKED behind captured
     # output until the 900s timeout, which the walk then recorded as a false "slow scan".
-    if getattr(args, "yes", False) or not sys.stdin.isatty():
+    if getattr(args, "yes", False) or not terminal.stdin_is_terminal():
         # Name the step the reader can actually take: "re-run without --yes" to someone who
         # never typed it (the bare command, 2026-10-09) is a dead end.
-        step = ("Re-run without --yes to sign in" if getattr(args, "yes", False) and sys.stdin.isatty()
+        step = ("Re-run without --yes to sign in" if getattr(args, "yes", False) and terminal.stdin_is_terminal()
                 else "Run this in a terminal to sign in")
         print(f"  {len(pending)} server(s) need credentials. {step}, "
               f"or: mcpgawk scan --http <url> --login\n", file=sys.stderr)

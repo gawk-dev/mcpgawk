@@ -89,7 +89,7 @@ def test_panel_js_and_events_are_served():
         body = r.read().decode()
         assert r.headers.get("Content-Type", "").startswith("application/javascript")
         assert "EventSource" in body and "location.replace" in body  # completion settles via done=1
-    with _get(f"{base}/events") as r:
+    with _get(f"{base}/events?t={token}") as r:     # reading needs the code (W32, 2026-11-22)
         first = r.readline().decode()
         assert first.startswith("data: "), first
         payload = json.loads(first[len("data: "):])
@@ -107,7 +107,8 @@ def test_the_stream_is_token_gated_like_the_page():
     """The first SSE version wiped the tokened page's configure form mid-flow (it rendered a
     tokenless fragment) — and fixing THAT by always streaming the tokened fragment would leak the
     token to any local reader. The stream renders with the token only for a caller that proved it
-    holds it: the same gate as the page."""
+    holds it: the same gate as the page. Since the 2026-11-22 founder decision (W32) a tokenless
+    stream request is refused outright (401), and a read cookie alone still streams no token."""
     import mcpgawk.panel as panel
 
     url, token, port = _serve_in_thread(panel.serve)
@@ -118,24 +119,42 @@ def test_the_stream_is_token_gated_like_the_page():
         base = f"http://127.0.0.1:{port}"
         with _get(f"{base}/events?t={token}") as r:
             tokened_first = r.readline().decode()
-        with _get(f"{base}/events") as r:
-            bare_first = r.readline().decode()
+        try:
+            _get(f"{base}/events")
+            raise AssertionError("a tokenless stream request was served")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401, e.code
+            bare = e.read().decode()
         assert "login-configure" in tokened_first, "the tokened stream lost the action form"
-        assert "login-configure" not in bare_first, "the bare stream leaked the tokened form"
-        assert token not in bare_first, "the bare stream leaked the token itself"
+        assert "login-configure" not in bare, "the bare stream leaked the tokened form"
+        assert token not in bare, "the bare stream leaked the token itself"
+        with _get(f"{base}/?t={token}") as r:
+            cookie = (r.headers.get("Set-Cookie") or "").split(";", 1)[0]
+        assert cookie.startswith(f"mcpgawk_read_{port}="), cookie
+        req = urllib.request.Request(f"{base}/events", headers={"Cookie": cookie})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            cookie_first = r.readline().decode()
+        assert cookie_first.startswith("data: "), cookie_first
+        assert token not in cookie_first, "a cookie-only stream carried the token itself"
     finally:
         panel._ACTION.update(setup_text="", setup_key="")
 
 
 def test_unknown_paths_are_404_not_the_page():
     """Every wrong URL used to serve the full page with a 200, so a typo looked exactly like the
-    panel. Driven live 2026-08-14. A panel answers for the routes it has."""
+    panel. Driven live 2026-08-14. A panel answers for the routes it has. The read gate comes
+    first (W32, 2026-11-22), so a tokenless unknown path is 401 and only a reader gets the 404."""
     url, token, port = _serve_in_thread(__import__("mcpgawk.panel", fromlist=["serve"]).serve)
     try:
-        _get(f"http://127.0.0.1:{port}/nonexistent")
+        _get(f"http://127.0.0.1:{port}/nonexistent?t={token}")
         raise AssertionError("unknown path served a 200")
     except urllib.error.HTTPError as e:
         assert e.code == 404, e.code
+    try:
+        _get(f"http://127.0.0.1:{port}/nonexistent")
+        raise AssertionError("a tokenless unknown path was served")
+    except urllib.error.HTTPError as e:
+        assert e.code == 401, e.code
 
 
 def test_a_dead_panel_is_said_on_the_page_not_discovered_by_clicking():

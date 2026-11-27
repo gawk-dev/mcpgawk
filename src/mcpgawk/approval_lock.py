@@ -26,7 +26,6 @@ import json
 import os
 import stat
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,16 +86,10 @@ class Anchor:
     path: Path | None = None
 
 
-def read_anchor() -> Anchor:
-    p = anchor_path()
-    if p is None:
-        return Anchor("unsupported", why=f"approval locking is not available on {sys.platform} yet")
-    try:
-        st = os.lstat(p)
-    except FileNotFoundError:
-        return Anchor("absent", path=p)
-    except OSError as exc:
-        return Anchor("untrusted", why=f"cannot read it ({exc.strerror or exc})", path=p)
+def ownership_problems(p: Path, st: os.stat_result) -> list[str]:
+    """Why a trust file at `p` (already lstat-ed as `st`) cannot be trusted; [] when it can. ONE rule
+    for every root-owned trust file: the personal approval anchor and the organisation anchor
+    (org_trust) both use it, so they cannot drift apart."""
     problems: list[str] = []
     if not stat.S_ISREG(st.st_mode):
         problems.append("it is not a regular file")
@@ -112,6 +105,20 @@ def read_anchor() -> Anchor:
             problems.append("its folder is writable by group or others")
     except OSError as exc:
         problems.append(f"its folder cannot be read ({exc.strerror or exc})")
+    return problems
+
+
+def read_anchor() -> Anchor:
+    p = anchor_path()
+    if p is None:
+        return Anchor("unsupported", why=f"approval locking is not available on {sys.platform} yet")
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return Anchor("absent", path=p)
+    except OSError as exc:
+        return Anchor("untrusted", why=f"cannot read it ({exc.strerror or exc})", path=p)
+    problems = ownership_problems(p, st)
     if problems:
         return Anchor("untrusted", why="; ".join(problems), path=p)
     try:
@@ -154,6 +161,7 @@ def install_anchor(public_key: bytes) -> Anchor:
     dest = anchor_path()
     if dest is None:
         return read_anchor()
+    import tempfile                                # lazy: the hook never writes an anchor (W11)
     fd, tmp = tempfile.mkstemp(prefix="mcpgawk-anchor-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -232,6 +240,7 @@ def create_key(passphrase: str) -> tuple[dict[str, Any], bytes]:
 def write_key(doc: dict[str, Any], path: Path) -> None:
     """Atomically, 0600 from the first byte (never written wider and narrowed after)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    import tempfile                                # lazy: the hook never writes a key (W11)
     fd, tmp = tempfile.mkstemp(prefix=".approval-key.", dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)

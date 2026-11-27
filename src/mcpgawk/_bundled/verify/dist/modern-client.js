@@ -1,20 +1,6 @@
-/**
- * A minimal MCP 2026-07-28 ("modern") client — because the official TypeScript SDK does not have
- * one yet (`@modelcontextprotocol/sdk` dist-tags end at 1.30.0, checked 2026-08-13), and "the
- * verifier cannot check post-upgrade servers" is not an acceptable answer during the ecosystem's
- * upgrade wave.
- *
- * The modern revision is deliberately simple, which is what makes this feasible and safe:
- * stateless request/response, no session, no initialize — `server/discover` states what the
- * server supports, then plain `tools/list` / `tools/call` with the cacheable result envelope
- * (`resultType`/`cacheScope`/`ttlMs`). Wire shapes were driven against a real modern-only server
- * (tests/fixtures/mcp2_only_server.py) before this was written, not read out of the spec.
- *
- * Implements exactly the surface runner.ts uses of the SDK client: listTools / callTool / close.
- * When the SDK ships v2 this file is deleted and the callers keep working — that is the exit
- * criterion, recorded here so it happens.
- */
-import { spawn } from "node:child_process";
+// cross-spawn: Node's own spawn cannot start `npx` on Windows (it is npx.cmd), so a server that
+// speaks only 2026-07-28 and is launched with npx could not start there at all.
+import spawn from "cross-spawn";
 import { createInterface } from "node:readline";
 export const MODERN_REVISION = "2026-07-28";
 const HEADER = "MCP-Protocol-Version";
@@ -29,7 +15,10 @@ class StdioRpc {
     nextId = 1;
     stderrTail = [];
     constructor(command, args, env) {
-        this.child = spawn(command, args, { env: { ...process.env, ...env }, stdio: "pipe" });
+        this.child = spawn(command, args, {
+            env: { ...process.env, ...env },
+            stdio: "pipe",
+        });
         createInterface({ input: this.child.stdout }).on("line", (line) => {
             let msg;
             try {

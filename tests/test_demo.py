@@ -39,7 +39,7 @@ def test_demo_baseline_holds_across_the_rug_pull(tmp_path, capsys):
     rc = _run(tmp_path)
     assert rc == 0, capsys.readouterr().out
     box = _Sandbox(tmp_path / "box")
-    rec = json.loads(box.history.read_text())["servers"][f"mcp:{SERVER}"]
+    rec = json.loads(box.history.read_text(encoding="utf-8"))["servers"][f"mcp:{SERVER}"]
     assert sorted(rec["approved"]["tools"]) == ["read_notes"], "baseline is not the clean tool set"
     # The hostile scan added a sighting but must not have moved the approved baseline.
     assert rec["history"][-1]["texts"]["tool.read_notes"] != rec["approved"]["texts"]["tool.read_notes"]
@@ -99,7 +99,7 @@ def test_demo_run_by_an_agent_shows_the_refusal_and_still_completes(tmp_path, ca
     assert "Your agent tries to approve it" in out and "claude is running this" in out
     assert "You approve it" not in out and "refuse your agent's approval" in out
     box = _Sandbox(tmp_path / "box")
-    rec = json.loads(box.history.read_text())["servers"][f"mcp:{SERVER}"]
+    rec = json.loads(box.history.read_text(encoding="utf-8"))["servers"][f"mcp:{SERVER}"]
     assert sorted(rec["approved"]["tools"]) == ["read_notes"]
     assert rec.get("approved_via") != "approve" and "approved_evidence" not in rec, \
         "a refused approval must leave the first scan's baseline exactly as it was"
@@ -136,7 +136,7 @@ def test_demo_runs_from_the_shipped_entry_point(tmp_path):
     box = tmp_path / "cli-box"
     r = subprocess.run(
         [sys.executable, "-m", "mcpgawk.cli", "demo", "--sandbox", str(box), "--clean"],
-        capture_output=True, text=True, timeout=180)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     assert r.returncode == 0, f"{r.stdout}\n{r.stderr}"
     assert "BLOCKED" in r.stdout and "has CHANGED since" in r.stdout
 
@@ -165,7 +165,7 @@ def test_the_demo_sandbox_can_actually_be_verified(tmp_path):
         ]
         p = _sp.run([_sys.executable, str(box.fixture)],
                     input="".join(_json.dumps(m) + "\n" for m in msgs),
-                    capture_output=True, text=True, timeout=30)
+                    capture_output=True, text=True, encoding="utf-8", timeout=30)
         lines = [ln for ln in p.stdout.splitlines() if ln.strip()]
         return _json.loads(lines[-1])
 
@@ -200,3 +200,24 @@ def test_demo_closing_line_never_claims_nothing_is_uploaded(tmp_path, capsys, mo
     assert "refuse your agent's approval" in out
     assert "all on this machine, in a throwaway sandbox." in out
     assert "nothing uploaded" not in out
+
+
+def test_demo_runs_where_the_locale_is_not_utf8(tmp_path):
+    """Class 21 (Windows CI 2026-11-24): the demo wrote its fixture server and read its children in
+    the locale's encoding. On Windows that is cp1252, so the fixture's dashes broke the file and the
+    children's arrows broke the read: `mcpgawk demo` stopped at step 1. Reproduced on any OS by
+    taking UTF-8 away from the locale (ASCII on POSIX, the code page on Windows)."""
+    import os
+
+    env = {**os.environ, "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "C", "LANG": "C"}
+    env.pop("PYTHONIOENCODING", None)
+    box = tmp_path / "locale-box"
+    r = subprocess.run(
+        [sys.executable, "-m", "mcpgawk.cli", "demo", "--sandbox", str(box), "--clean"],
+        capture_output=True, env=env, timeout=180)
+    out = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+    assert r.returncode == 0, out
+    assert "UnicodeEncodeError" not in out and "UnicodeDecodeError" not in out, out
+    # 0.1.95 row 46 (a), "text with symbols prints correctly" at the surface (re-judge
+    # 2026-11-27): the symbols reach the output as themselves, not as "?" or a broken byte.
+    assert "✓" in out and "—" in out and "\ufffd" not in out, out

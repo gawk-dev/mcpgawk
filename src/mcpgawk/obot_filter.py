@@ -162,8 +162,20 @@ def _evaluate(hook_input: dict[str, Any], server: str | None,
     # RAW NAMES (review I10, 2026-11-12): MCPGAWK_SERVER is the gateway's own name for the server,
     # never an agent's rewrite, so the rewritten-name candidates must not join the lookup. They made
     # `a_b`'s own approved tool a deny because a different server, `a.b`, lacks it.
-    output, note, basis, checked, _reason, _context = guard_hook._decide(
-        event, Path(store_path) if store_path is not None else None, "claude", raw_names=True)
+    try:
+        output, note, basis, checked, _reason, _context = guard_hook._decide(
+            event, Path(store_path) if store_path is not None else None, "claude", raw_names=True,
+            # W1 class G holds an unapproved server on a personal LAPTOP; this gateway keeps its own
+            # fail-closed setting (`fail_closed`) for an unproven call.
+            hold_unapproved=False)
+    except guard_hook._HookFault as fault:
+        # The hook's decided outcome for a fault (W1): wrong-type state, an undecidable machine
+        # mode and the like are a DENY here exactly as in the client hook; our own install broken
+        # on a personal machine is a decline, which the deferred path below reports. Left to the
+        # catch-all in `evaluate`, these became "passed unjudged".
+        v = guard_hook._fail("claude", fault, server, tool)
+        output, note, checked = v.output, str(fault), v.output is not None
+        basis = (v.row or {}).get("basis") or "internal-error"
 
     if output is not None:
         reason = _for_gateway(_deny_reason(output) or f"mcpgawk denied {server}/{tool}")

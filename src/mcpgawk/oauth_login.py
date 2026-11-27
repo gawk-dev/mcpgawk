@@ -43,6 +43,9 @@ from mcp.client.auth.utils import (
 # The ORIGINAL check, from the module we never patch. Taking it from `oauth2`'s attribute made the
 # shim capture itself when this module was re-imported, and recurse (full suite, 2026-09-24).
 from mcp.client.auth.utils import validate_metadata_issuer as _sdk_validate_metadata_issuer
+
+from . import filelock, state_home
+from .loopback import LoopbackHTTPServer
 from mcp.shared.auth import (
     AuthorizationCodeResult,
     OAuthClientInformationFull,
@@ -56,12 +59,17 @@ from mcp.shared.auth import (
 #: test point at an isolated store instead of ~/.gawk. Redirecting HOME is NOT an alternative:
 #: the licence cache is deliberately machine-bound to hostname + home directory, so moving HOME
 #: invalidates it (which is the anti-copy protection doing its job).
+
+#: Windows opens a file in TEXT mode unless asked: os.write then turns every "\n" byte into "\r\n".
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
 def _store_dir() -> Path:
     """Read the redirect AT USE, not at import. As a module constant it was fixed the moment
     this module was first imported — before the test session's redirect was set for any test
     file importing it at the top — so such a test wrote a token document into the founder's
     REAL `~/.gawk/oauth` (2026-09-03, caught by the real-home tripwire)."""
-    return Path(os.environ.get("GAWK_OAUTH_STORE") or (Path.home() / ".gawk" / "oauth"))
+    return Path(os.environ.get("GAWK_OAUTH_STORE") or (state_home.gawk_dir() / "oauth"))
 
 
 class _SdkFlowLog(logging.Handler):
@@ -133,11 +141,10 @@ def lock_refreshes(provider: OAuthClientProvider, server_url: str) -> OAuthClien
     invalidates the old one on use, so two simultaneous refreshes leave the loser holding a spent
     token — signed out. A per-server file lock is held from building the refresh request until its
     response is stored; whoever waited re-reads the store first and refreshes with the NEWEST
-    token. No locking primitive (non-POSIX) or a lock not freed in 30 s: proceed unlocked —
-    observing must never block traffic."""
-    try:
-        import fcntl
-    except ImportError:                                   # pragma: no cover - Windows
+    token. No locking primitive at all, or a lock not freed in 30 s: proceed unlocked —
+    observing must never block traffic. The lock is filelock's: flock on POSIX, a byte lock on
+    Windows (until 2026-11-25 Windows had none, and refreshed unlocked)."""
+    if not filelock.available():                          # pragma: no cover - neither primitive
         return provider
     lock_path = FileTokenStorage(server_url)._path.with_suffix(".lock")
     held: dict[str, Any] = {"fd": None}
@@ -147,7 +154,7 @@ def lock_refreshes(provider: OAuthClientProvider, server_url: str) -> OAuthClien
         fd, held["fd"] = held["fd"], None
         if fd is not None:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                filelock.unlock(fd)
             finally:
                 os.close(fd)
 
@@ -157,15 +164,13 @@ def lock_refreshes(provider: OAuthClientProvider, server_url: str) -> OAuthClien
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + 30
         while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if filelock.try_lock(fd):
                 held["fd"] = fd
                 break
-            except OSError:
-                if time.monotonic() > deadline:
-                    os.close(fd)
-                    break
-                await asyncio.sleep(0.05)
+            if time.monotonic() > deadline:
+                os.close(fd)
+                break
+            await asyncio.sleep(0.05)
         latest = await provider.context.storage.get_tokens()
         if latest is not None and latest.refresh_token:
             provider.context.current_tokens = latest       # never spend a token someone else spent
@@ -421,7 +426,7 @@ def _file_key() -> bytes:
         pass
     _store_dir().mkdir(parents=True, exist_ok=True)
     key = os.urandom(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _BINARY, 0o600)
     try:
         os.write(fd, key)
     finally:
@@ -553,10 +558,10 @@ class FileTokenStorage:
         # writers never share a temporary file, and a leftover is never written through.
         tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o600)
         except FileExistsError:
             os.unlink(tmp)                        # our own leftover from a write that died
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o600)
         try:
             try:
                 os.write(fd, payload)
@@ -848,7 +853,7 @@ def build_login_provider(server_url: str, scope: str = "") -> tuple[OAuthClientP
     if _pre is not None and _pre.redirect_uris:
         _pre_uri = urlparse(str(_pre.redirect_uris[0]))
         try:
-            server = HTTPServer(("127.0.0.1", _pre_uri.port or PINNED_CALLBACK_PORT), _Handler)
+            server = LoopbackHTTPServer(("127.0.0.1", _pre_uri.port or PINNED_CALLBACK_PORT), _Handler)
         except OSError as exc:
             raise RuntimeError(
                 f"the pre-registered redirect port {_pre_uri.port} is in use ({exc}) — a "
@@ -865,7 +870,7 @@ def build_login_provider(server_url: str, scope: str = "") -> tuple[OAuthClientP
                           if urlparse(u).hostname == "127.0.0.1" and urlparse(u).port), None)
         if _dyn_port:
             try:
-                server = HTTPServer(("127.0.0.1", _dyn_port), _Handler)
+                server = LoopbackHTTPServer(("127.0.0.1", _dyn_port), _Handler)
             except OSError:
                 _pre_doc.pop("client_info", None)
                 _pre_store._write(_pre_doc)
@@ -873,14 +878,14 @@ def build_login_provider(server_url: str, scope: str = "") -> tuple[OAuthClientP
         # and a DCR registration made on it stays valid for the next sign-in.
         for _port in CALLBACK_PORTS if server is None else ():
             try:
-                server = HTTPServer(("127.0.0.1", _port), _Handler)
+                server = LoopbackHTTPServer(("127.0.0.1", _port), _Handler)
                 break
             except OSError:
                 continue
         if server is None:
             # All fixed ports busy (three sign-ins at once). An ephemeral port still works for DCR;
             # a CIMD server will refuse it, which the flow reports rather than hides.
-            server = HTTPServer(("127.0.0.1", 0), _Handler)
+            server = LoopbackHTTPServer(("127.0.0.1", 0), _Handler)
         redirect_uri = f"http://127.0.0.1:{server.server_port}/callback"
     assert server is not None   # both branches above bind a server or raise
     threading.Thread(target=server.serve_forever, daemon=True).start()

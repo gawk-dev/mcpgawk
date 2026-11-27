@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 
 #: Beside the other local state. Overridable for tests and for users who relocate their state.
@@ -77,6 +78,70 @@ def spool_path(store_path: str | None = None) -> str:
             ) from exc
         store_path = history.default_path()
     return os.path.join(os.path.dirname(os.path.abspath(store_path)), "calls.jsonl")
+
+
+#: Never block on the call log. The hook reads and appends it on every call, and the path is the
+#: agent's to write: a named pipe in its place made `open` wait for a writer or reader, the hook ran
+#: into the agent's timeout, and the agent then let the call through (audit 2026-11-22 rows 3 and 4).
+#: O_NONBLOCK makes that open return at once (or fail); the fstat then refuses anything that is not
+#: a regular file. On a regular file O_NONBLOCK changes nothing.
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+#: Windows opens in TEXT mode unless asked: a written "\n" becomes "\r\n" and a read stops at 0x1A.
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _make_folder(directory: str) -> None:
+    """The log's folder, owner-only. On Windows also this account's own entry on it, so a log an
+    elevated agent session starts stays open to the same person's ordinary sessions
+    (win_trust.let_the_owner_in; this module is loaded by file path by the hook, so the sibling is
+    found the way the hook finds it)."""
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        return
+    try:
+        import sys
+        wt = sys.modules.get("mcpgawk.win_trust") or sys.modules.get("_mcpgawk_win_trust")
+        if wt is None:
+            import importlib.util
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "win_trust.py")
+            spec = importlib.util.spec_from_file_location("_mcpgawk_win_trust", path)
+            wt = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = wt
+            try:
+                spec.loader.exec_module(wt)
+            except BaseException:
+                sys.modules.pop(spec.name, None)
+                raise
+        wt.let_the_owner_in(directory)
+    except Exception:                                     # noqa: BLE001 - logging must not fail on it
+        return
+
+
+def _open_regular(path: str, flags: int, mode: int = 0o600) -> int:
+    """A descriptor on `path` that is a regular file, or OSError. Never blocks."""
+    fd = os.open(path, flags | _NONBLOCK | _BINARY, mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_lines(path: str) -> list[str]:
+    """Every line of a regular file at `path`, or OSError (missing, unreadable, not a regular file)."""
+    fd = _open_regular(path, os.O_RDONLY)
+    chunks = []
+    try:
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="replace").splitlines(keepends=True)
 
 
 def _rotate_if_large(path: str) -> None:
@@ -167,13 +232,13 @@ def append(record: dict, path: str | None = None) -> bool:
     try:
         directory = os.path.dirname(target)
         if directory:
-            os.makedirs(directory, mode=0o700, exist_ok=True)
+            _make_folder(directory)
         _rotate_if_large(target)
         line = json.dumps(_redacted(record), separators=(",", ":"), default=str) + "\n"
         # O_APPEND makes the write atomic for a record this size, so two agent sessions writing
         # concurrently interleave whole lines rather than corrupting each other. Opened per call
         # on purpose: the hook is a fresh process, so there is no handle worth keeping.
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = _open_regular(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.write(fd, line.encode("utf-8"))
         finally:
@@ -207,13 +272,13 @@ def note_failure(reason: str, path: str | None = None) -> None:
     try:
         directory = os.path.dirname(target)
         if directory:
-            os.makedirs(directory, mode=0o700, exist_ok=True)
+            _make_folder(directory)
         line = json.dumps({
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z",
             # An exception message can carry a path, a URL or the value that failed to serialise.
             "reason": (_redact_text(str(reason)) or str(reason))[:300],
         }, separators=(",", ":")) + "\n"
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = _open_regular(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             os.write(fd, line.encode("utf-8"))
         finally:
@@ -275,8 +340,7 @@ def read(limit: int = 500, path: str | None = None) -> list[dict]:
     """
     target = path or spool_path()
     try:
-        with open(target, encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+        lines = _read_lines(target)
     except OSError:
         return []
     out: list[dict] = []
@@ -310,8 +374,7 @@ def read_session(session: str, limit: int = 500, scan: int = 8000,
         if len(out) >= limit or budget <= 0:
             break
         try:
-            with open(candidate, encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
+            lines = _read_lines(candidate)
         except OSError:
             continue
         for line in reversed(lines):

@@ -58,6 +58,10 @@ def _parse_claude(event: dict) -> tuple[str | None, dict]:
     return (name if isinstance(name, str) else None), (args if isinstance(args, dict) else {})
 
 
+#: The server a Cursor MCP call is charged to when its event names none (W1 class F). Never approved.
+UNATTRIBUTED_SERVER = "(no server named)"
+
+
 def _parse_cursor(event: dict) -> tuple[str | None, dict]:
     """Cursor beforeMCPExecution: tool_name plus `tool_input` — which Cursor documents as the
     params **as a JSON string**, not an object. Decoded here rather than in the decision core, so
@@ -71,7 +75,25 @@ def _parse_cursor(event: dict) -> tuple[str | None, dict]:
             raw = json.loads(raw)
         except ValueError:
             raw = {}
-    return (name if isinstance(name, str) else None), (raw if isinstance(raw, dict) else {})
+    args = raw if isinstance(raw, dict) else {}
+    if not isinstance(name, str) or not name:
+        return None, args
+    # THE SERVER COMES SEPARATELY (cursor.com/docs/agent/hooks, read 2026-11-24): `tool_name` is
+    # the tool, `mcp_server_name` the server's key in mcp.json, and the docs say to match on it.
+    # Reading `tool_name` alone made every bare-named call "not MCP": a changed server passed
+    # silently on every machine mode (W1 class F, audit row 8). Composed as Windsurf's is.
+    if name.startswith("mcp__"):
+        return name, args
+    server = event.get("mcp_server_name")
+    if isinstance(server, str) and server:
+        return f"mcp__{server}__{name}", args
+    # beforeMCPExecution fires for MCP calls only, so a bare name with no server is an MCP call we
+    # cannot attribute. Cursor's docs: treat a missing `mcp_server_name` as a deny. A server name no
+    # config can hold (Cursor's keys are JSON strings, never this) reaches the decision, which holds
+    # a server nobody approved on every machine mode.
+    if event.get("hook_event_name", "beforeMCPExecution") == "beforeMCPExecution":
+        return f"mcp__{UNATTRIBUTED_SERVER}__{name}", args
+    return name, args
 
 
 def _parse_codex(event: dict) -> tuple[str | None, dict]:
@@ -166,37 +188,47 @@ def _deny_windsurf(reason: str) -> dict:
     return {"decision": "deny", "reason": reason}
 
 
+def _home() -> Path:
+    """Path.home(), or `~` unexpanded when no home can be determined. The guard hook loads this
+    module, and nothing it loads may raise at import (W1 class C, Windows CI 2026-11-23): the hook
+    decides a missing home itself (held), and these paths are the installer's, never a verdict's."""
+    try:
+        return Path.home()
+    except Exception:                              # noqa: BLE001 - see the docstring
+        return Path("~")
+
+
 ADAPTERS: dict[str, AgentAdapter] = {
     "claude-code": AgentAdapter(
         key="claude-code", label="Claude Code",
-        config=Path.home() / ".claude" / "settings.json",
+        config=_home() / ".claude" / "settings.json",
         fmt="claude", parse=_parse_claude, deny=_deny_claude),
     "cursor": AgentAdapter(
         key="cursor", label="Cursor",
-        config=Path.home() / ".cursor" / "hooks.json",
+        config=_home() / ".cursor" / "hooks.json",
         fmt="cursor", parse=_parse_cursor, deny=_deny_cursor),
     "codex": AgentAdapter(
         key="codex", label="Codex",
-        config=Path.home() / ".codex" / "hooks.json",
+        config=_home() / ".codex" / "hooks.json",
         fmt="codex", parse=_parse_codex, deny=_deny_codex),
     "kimi": AgentAdapter(
         key="kimi", label="Kimi CLI",
         # The only TOML hook config so far — [[hooks]] tables in the main config file, not a
         # dedicated hooks.json. guard.py has a dedicated text-preserving writer for it.
-        config=Path.home() / ".kimi" / "config.toml",
+        config=_home() / ".kimi" / "config.toml",
         fmt="kimi", parse=_parse_kimi, deny=_deny_kimi),
     "gemini-cli": AgentAdapter(
         key="gemini-cli", label="Gemini CLI",
         # Hooks live in the same settings.json discover already reads servers from; the event is
         # BeforeTool (not PreToolUse) — see guard._gemini_install.
-        config=Path.home() / ".gemini" / "settings.json",
+        config=_home() / ".gemini" / "settings.json",
         fmt="gemini", parse=_parse_gemini, deny=_deny_gemini),
     "windsurf": AgentAdapter(
         key="windsurf", label="Windsurf",
         # USER-level hooks only. The root-protected system level (/Library/... , /etc/windsurf)
         # is deliberately out of v1 scope — an enterprise concern, sequenced after the solo
         # journey (docs/enterprise-sso-rbac-2026-07-27.md).
-        config=Path.home() / ".codeium" / "windsurf" / "hooks.json",
+        config=_home() / ".codeium" / "windsurf" / "hooks.json",
         fmt="windsurf", parse=_parse_windsurf, deny=_deny_windsurf),
 }
 
@@ -221,8 +253,17 @@ def parse_event(fmt: str, event: dict) -> tuple[str | None, dict]:
     return _parse_claude(event)
 
 
-def deny_payload(fmt: str, reason: str) -> dict:
+def deny_payload(fmt: str, reason: str, person: str | None = None) -> dict:
+    """This agent's deny for `reason`. `person` is text for the PERSON ONLY (W1 class G, FOUNDER
+    2026-11-22): it may name an approval command, so it goes only into a field the agent does not
+    read. Cursor has one (`user_message`, beside `agent_message`); Claude Code's `systemMessage` is
+    added by guard_hook._deny. Every other format has none, and `person` is dropped."""
     for adapter in ADAPTERS.values():
         if adapter.fmt == fmt:
-            return adapter.deny(reason)
-    return _deny_claude(reason)
+            payload = adapter.deny(reason)
+            break
+    else:
+        payload = _deny_claude(reason)
+    if person and fmt == "cursor":
+        payload["user_message"] = person
+    return payload

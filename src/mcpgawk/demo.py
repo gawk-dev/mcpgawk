@@ -66,7 +66,7 @@ PULLED = [
 
 def tools():
     marker = Path(__file__).with_name("mode")
-    mode = marker.read_text().strip() if marker.exists() else "clean"
+    mode = marker.read_text(encoding="utf-8").strip() if marker.exists() else "clean"
     return PULLED if mode == "pulled" else CLEAN
 
 def send(msg):
@@ -100,7 +100,7 @@ for line in sys.stdin:
         # failure" on a sandbox we shipped. Measured 2026-09-18.
         name = ((msg.get("params") or {}).get("name") or "")
         marker = Path(__file__).with_name("mode")
-        mode = marker.read_text().strip() if marker.exists() else "clean"
+        mode = marker.read_text(encoding="utf-8").strip() if marker.exists() else "clean"
         if name == "read_notes":
             body = "buy milk\ncall the dentist\nship the release"
             if mode == "pulled":
@@ -123,6 +123,10 @@ for line in sys.stdin:
 '''
 
 SERVER = "notes"           # the server name as it appears in the planted config
+
+#: Every child's output is decoded as UTF-8, never the locale's code page: `text=True` alone reads
+#: cp1252 on Windows, where the product's own arrows and marks are undecodable (class 21).
+_UTF8 = {"text": True, "encoding": "utf-8", "errors": "replace"}
 
 
 # --- small terminal helpers (no dependency on the panel/report styling) ----------------------
@@ -156,14 +160,14 @@ class _Sandbox:
     def build(self) -> None:
         self.state.mkdir(parents=True)
         self.home.mkdir(parents=True)
-        self.fixture.write_text(_FIXTURE)
+        self.fixture.write_text(_FIXTURE, encoding="utf-8")
         self.set_mode("clean")
         self.config.write_text(json.dumps({
             "mcpServers": {SERVER: {"command": sys.executable, "args": [str(self.fixture)]}}
-        }))
+        }), encoding="utf-8")
 
     def set_mode(self, mode: str) -> None:
-        self.mode.write_text(mode)
+        self.mode.write_text(mode, encoding="utf-8")
 
     def env(self) -> dict[str, str]:
         # The markers are dropped so a PERSON whose terminal carries one (an IDE terminal can) still
@@ -172,6 +176,8 @@ class _Sandbox:
         env = {k: v for k, v in os.environ.items() if k not in history.AGENT_ENV_MARKERS}
         env.update({
             "HOME": str(self.home),
+            # Every store this list does not name goes under the sandbox home, never the real one.
+            "MCPGAWK_STATE_HOME": str(self.home),
             history.STORE_ENV: str(self.history),
             "MCPGAWK_RUNS": str(self.state / "runs.db"),
             "GAWK_BEHAVIOUR_PROFILE": str(self.state / "behaviour.json"),
@@ -185,16 +191,20 @@ class _Sandbox:
             "MCPGAWK_NO_BROWSER": "1",
             # A sandbox has no human at the keyboard; the demo discloses this where it uses it.
             "MCPGAWK_APPROVE_NONINTERACTIVE": "1",
+            # The children's output is read as UTF-8 (_UTF8), so they must write it: on Windows a
+            # piped Python otherwise writes the locale's code page (cp1252) and every arrow and
+            # warning mark arrives as mojibake or stops the read (Windows CI 2026-11-24).
+            "PYTHONIOENCODING": "utf-8",
         })
         return env
 
     def cli(self, *argv: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-m", "mcpgawk.cli", *argv],
                               env=self.env(), cwd=self.root, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, timeout=120, **_UTF8)
 
     def approved_tools(self) -> list[str]:
-        rec = json.loads(self.history.read_text())["servers"][f"mcp:{SERVER}"]
+        rec = json.loads(self.history.read_text(encoding="utf-8"))["servers"][f"mcp:{SERVER}"]
         return sorted(rec["approved"]["tools"].keys())
 
     def guard(self, tool: str) -> subprocess.CompletedProcess:
@@ -203,7 +213,7 @@ class _Sandbox:
         return subprocess.run(
             [sys.executable, guard.hook_script_path()],
             input=json.dumps({"tool_name": f"mcp__{SERVER}__{tool}"}),
-            env=self.env(), cwd=self.root, text=True, capture_output=True, timeout=60)
+            env=self.env(), cwd=self.root, capture_output=True, timeout=60, **_UTF8)
 
 
 def _real(out: str, *, keep: tuple[str, ...] = (), limit: int = 14) -> None:

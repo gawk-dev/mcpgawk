@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import state_home
 from .node_runtime import find_node, install_hint
 
 if TYPE_CHECKING:
@@ -77,7 +78,7 @@ def observed_followup(report: dict, store: dict, *, spool_path: str | None = Non
 
 def _last_verify_path() -> Path:
     base = os.environ.get("GAWK_BEHAVIOUR_PROFILE")
-    parent = Path(base).parent if base else Path.home() / ".gawk"
+    parent = Path(base).parent if base else state_home.gawk_dir()
     return parent / "last-verify.json"
 
 
@@ -242,7 +243,26 @@ def run(argv: list[str], timeout: float | None = None) -> int:
 
     def _kill_the_whole_group() -> None:
         """Take the containers down with the engine. Never raises: we are already on a failure
-        path, and a cleanup that explodes would replace a clear timeout with a confusing crash."""
+        path, and a cleanup that explodes would replace a clear timeout with a confusing crash.
+
+        WINDOWS has no process groups in os (no killpg/getpgid): AttributeError escaped here on the
+        laptop (W44, 2026-11-22), the run stayed "running…" and the engine's children kept printing.
+        There `taskkill /T /F` ends the engine and everything it started; failing that, the engine."""
+        if sys.platform == "win32" or not hasattr(os, "killpg"):
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            return
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):

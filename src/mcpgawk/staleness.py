@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import re
 import time
 # `version` is NOT imported: this module defines its own below, deliberately shadowing the
@@ -112,6 +113,30 @@ def version(_name: str = "mcpgawk") -> str:
     return __version__
 
 
+#: The longest `--version` waits for PyPI. urlopen's timeout is per socket operation and the DNS
+#: lookup has none, so one bad lookup stretched a Windows `--version` to 15 s and once past 90 s
+#: (2026-11-21). Past this, the answer comes from the cache, or says it could not tell.
+VERSION_DEADLINE = 4.0
+
+
+def _fetch_within_deadline(fetch) -> str | None:
+    """_fetch_and_cache in a daemon thread, waited on for VERSION_DEADLINE. A fetch still running
+    is abandoned (None, "could not reach"); being a daemon, it never keeps the process alive."""
+    import threading
+    box: list = [None]
+
+    def run() -> None:
+        try:
+            box[0] = _fetch_and_cache(fetch)
+        except Exception:                          # noqa: BLE001 - an advisory must never fail
+            box[0] = None
+
+    t = threading.Thread(target=run, name="mcpgawk-version-check", daemon=True)
+    t.start()
+    t.join(VERSION_DEADLINE)
+    return None if t.is_alive() else box[0]
+
+
 def currency_line(fetch=supplychain._get_json) -> str:
     """The one line `--version` prints UNDER the version: is this build current, or not, or unknown.
 
@@ -140,7 +165,7 @@ def currency_line(fetch=supplychain._get_json) -> str:
         # Read the cache BEFORE asking: a failed fetch overwrites it with a miss (so the advisory
         # retries tomorrow, not every run), and the fallback needs the answer that was there.
         cached, age = _cached()
-        latest = _fetch_and_cache(fetch)
+        latest = _fetch_within_deadline(fetch)
         if latest is None:
             if cached is not None and age is not None:
                 latest = cached
@@ -157,8 +182,23 @@ def currency_line(fetch=supplychain._get_json) -> str:
         return f"newest on PyPI is {latest} (could not compare version numbers){stale_note}"
     if newest > have:
         return (f"OUT OF DATE — {latest} is newer. Upgrade: "
-                f"uv tool install --force mcpgawk   (or: pip install --upgrade mcpgawk)")
+                f"uv tool install --force mcpgawk   (or: pip install --upgrade mcpgawk)"
+                + _windows_upgrade_note())
+    if "+" in installed:
+        # A local test build (`0.1.94+win1`): "up to date" against the release it was built from
+        # would claim it IS that release (laptop, 2026-11-22).
+        return f"a test build ({installed}), made from {latest} or later; not a published release"
     return "up to date" + stale_note
+
+
+def _windows_upgrade_note() -> str:
+    """W38, Windows laptop 2026-11-22: a running mcpgawk (the panel, `mcpgawk mcp`) locks its own
+    folder on Windows, and `uv tool install --force` then fails half-way and leaves mcpgawk removed,
+    with the hook blocking every MCP call. Say so before the person upgrades."""
+    if sys.platform != "win32":
+        return ""
+    return (" On Windows, close the mcpgawk panel and any other window running mcpgawk first: "
+            "a running copy locks its own files and the upgrade fails half-way.")
 
 
 def advisory(fetch=supplychain._get_json) -> str | None:
@@ -178,6 +218,7 @@ def advisory(fetch=supplychain._get_json) -> str | None:
         if have is None or newest is None or newest <= have:
             return None
         return (f"mcpgawk {latest} is out (you have {installed}) — a stale scanner misses what "
-                f"newer checks catch. Upgrade: uv tool install --force mcpgawk")
+                f"newer checks catch. Upgrade: uv tool install --force mcpgawk"
+                + _windows_upgrade_note())
     except Exception:  # noqa: BLE001 — an update hint must never cost a run anything
         return None

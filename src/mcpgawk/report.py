@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from . import state_home
 from .report_redact import (clean_text, is_strict, redact_jsonl, redact_record,
                             scrub_paths)
 
@@ -322,7 +323,7 @@ def _monitor_alerts() -> tuple[Section, str, str]:
     Opened `mode=ro` deliberately: a normal connection would migrate and WAL-ify the
     operator's database, so a diagnostic command would change the thing it is reporting on.
     """
-    db = os.environ.get("GAWK_MONITOR_DB") or str(Path.home() / ".gawk" / "monitor.db")
+    db = os.environ.get("GAWK_MONITOR_DB") or str(state_home.gawk_dir() / "monitor.db")
     if not Path(db).exists():
         return (Section("monitor-alerts", UNAVAILABLE,
                         "no monitor database — deep monitoring has never run here",
@@ -392,7 +393,7 @@ def _state_inventory() -> tuple[Section, str, str]:
     answer on a fresh machine, and it is the state we can never reproduce here.
     """
     inventory: dict[str, Any] = {}
-    for root in (Path.home() / ".mcpgawk", Path.home() / ".gawk"):
+    for root in (state_home.mcpgawk_dir(), state_home.gawk_dir()):
         label = "~/" + root.name
         if not root.exists():
             inventory[label] = "does not exist"

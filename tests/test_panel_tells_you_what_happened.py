@@ -545,8 +545,8 @@ def test_gateway_setup_writes_configs_but_never_a_secret_and_never_twice(monkeyp
     assert "https://mcp.figma.com/mcp" in cfg
     assert "pencil" in cfg and "NOT included" in cfg, "un-backable servers must fold with names"
     assert "listen: 127.0.0.1:8080" in cfg, "the generated gateway must bind loopback"
-    import stat as _stat
-    assert _stat.S_IMODE((tmp_path / "gateway" / "principals.json").stat().st_mode) == 0o600
+    from test_owner_only_is_a_posix_promise import assert_owner_only
+    assert_owner_only(tmp_path / "gateway" / "principals.json")
     assert "enforce serve" in res["message"], "the one command must be handed over"
 
     again = panel.run_gateway_setup()

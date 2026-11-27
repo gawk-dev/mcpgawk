@@ -11,18 +11,19 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from test_the_suite_env_is_portable import home_env
 
 _SERVER = Path(__file__).parent / "fixtures" / "toy_mcp_server.py"
 
 
 def _scan(tmp_path: Path) -> str:
-    env = {**os.environ, "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / ".config"),
+    env = {**os.environ, **home_env(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / ".config"),
            "GAWK_OAUTH_KEY_BACKEND": "file", "MCPGAWK_NO_UPDATE_CHECK": "1",
            "GITHUB_TOKEN": "dummy-not-a-real-value"}
     env.pop("MCPGAWK_HISTORY", None)
     out = subprocess.run([sys.executable, "-m", "mcpgawk", "scan", "--stdio",
                           f"{sys.executable} {_SERVER}"],
-                         env=env, cwd=tmp_path, capture_output=True, text=True, timeout=120)
+                         env=env, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120)
     return out.stdout + out.stderr
 
 

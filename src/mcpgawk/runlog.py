@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import socket
 import sqlite3
 import uuid
@@ -251,6 +252,8 @@ def _pid_alive(pid: int | None) -> bool:
     error is preserved."""
     if not pid:
         return False
+    if sys.platform == "win32":
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -260,6 +263,37 @@ def _pid_alive(pid: int | None) -> bool:
     except OSError:
         return True                                  # unknown: assume alive, do not over-claim
     return True
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    """NEVER os.kill on Windows: any signal but CTRL_C/CTRL_BREAK is TerminateProcess, so the old
+    os.kill(pid, 0) killed the live run it was checking (W3 class 23). Ask for a query-only handle and
+    the exit code instead. Same honest direction as POSIX: unknown reads alive."""
+    import ctypes
+    from ctypes import wintypes
+    PROCESS_QUERY_LIMITED_INFORMATION, STILL_ACTIVE = 0x1000, 259
+    ERROR_INVALID_PARAMETER = 87
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                return False                         # no such process
+            return True                              # access denied (exists) or unknown: alive
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return True
+            return code.value == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except (OSError, AttributeError, ValueError):
+        return True
 
 
 def reconcile_stale(*, path: str | None = None) -> int:

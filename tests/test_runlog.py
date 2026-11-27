@@ -12,6 +12,7 @@ import sqlite3
 import pytest
 
 from mcpgawk import runlog
+from test_owner_only_is_a_posix_promise import posix_modes_only
 
 
 @pytest.fixture()
@@ -85,6 +86,7 @@ class TestHonesty:
             runlog.finish_run(rid, runlog.FINDINGS, {"findings": 2}, path=db)
         assert runlog.list_runs(path=db)[0].status == runlog.FINDINGS
 
+    @posix_modes_only
     def test_a_registry_failure_does_not_break_the_caller_but_is_loud(self, db, capsys, tmp_path):
         """Recording that you scanned is worth less than scanning — but a silent gap in a history
         that looks complete is worse than no history at all."""
