@@ -367,7 +367,7 @@ def consent_text(name: str, entry: dict[str, Any]) -> str:
         f"{name} can be verified using the sign-in you already completed for {url}. "
         f"Doing that makes REAL authenticated calls as you — the engine invokes the server's "
         f"read-only tools against your live account — and records up to 2000 characters of each "
-        f"response into this run's evidence archive on this machine. Nothing is uploaded. "
+        f"response into this run's evidence archive on this machine. "
         f"Verify it this way only if both of those are acceptable to you."
     )
 

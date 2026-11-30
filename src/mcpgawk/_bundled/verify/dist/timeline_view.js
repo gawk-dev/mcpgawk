@@ -183,7 +183,7 @@ export function renderTimelinePage(timeline) {
     <a class="tback" style="float:right" href="/">← Back to verify</a></header>
   <p class="tsub">
     Everything this machine has run — scans, verifies, guarded sessions and monitor passes.
-    Read from <code>~/.mcpgawk/runs.db</code>; nothing is uploaded anywhere.
+    Read from <code>~/.mcpgawk/runs.db</code>.
   </p>
   ${renderTimelineBody(timeline)}
 </div></body></html>`;

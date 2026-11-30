@@ -427,7 +427,7 @@ font-size:15px}}
 .done p.gap code{{font-family:var(--mono,ui-monospace,monospace);color:var(--muted)}}
 .foot{{color:var(--muted);font-size:13px;margin-top:26px;font-family:var(--mono)}}
 </style></head><body><div class="wrap">{msg}{body}
-<div class="foot">local only · nothing leaves this machine · close the tab when you are done</div>
+<div class="foot">local only · close the tab when you are done</div>
 </div></body></html>"""
 
 

@@ -6235,8 +6235,10 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
         never a percentage: a control that is off says off.</div>
       <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>policy</th><th>enforced by</th><th>on this machine now</th></tr></thead><tbody>{policyrows}</tbody></table></div>
       <h2>where everything lives</h2>
-      <div class="note">Every store this product writes, by full path — all local, nothing leaves
-        this machine. Open them yourself; nothing here is asking to be trusted unread.</div>
+      <div class="note">Every store this product writes, by full path. Your servers, approvals and
+        call log stay on your machine. Nothing about them is sent unless you ask for it
+        (<code>mcpgawk push</code>, <code>--supply-chain</code>). Open them yourself; nothing here
+        is asking to be trusted unread.</div>
       <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>what</th><th>path</th></tr></thead><tbody>{pathrows}</tbody></table></div>
       <h2>this build</h2>
       <table><tbody>

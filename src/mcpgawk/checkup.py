@@ -237,7 +237,7 @@ def run(output: str | None = None, note: str | None = None, assume_yes: bool = F
 
     print("mcpgawk checkup — exercising the whole product on this machine\n")
     print("  It runs each command in turn and records what happened. A step that fails is")
-    print("  kept, not hidden — that is the point. Nothing is uploaded.\n")
+    print("  kept, not hidden — that is the point.\n")
 
     launch = _ask(
         "  scan and verify LAUNCH your local MCP servers, which runs their code.\n"

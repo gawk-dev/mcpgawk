@@ -583,7 +583,9 @@ def test_status_reports_all_three_states(tmp_path):
     guard.install(settings)
     text = guard.status(settings)
     assert "INSTALLED" in text
-    assert "nothing leaves this machine" in text
+    assert ("decision: local — reads your approved baseline and the behavioural profile verify "
+            "recorded." in text)
+    assert "nothing leaves" not in text.lower()
 
 
 def test_the_hook_records_declines_differently_from_checked_passes(tmp_path, monkeypatch):

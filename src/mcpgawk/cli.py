@@ -735,8 +735,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "decline — so a made-up or brand-new name is caught, and one the registry "
                         "does not have is never launched; nothing else is sent")
     s.add_argument("--oauth-scopes", action="store_true",
-                   help="opt-in: locally decode a supplied Bearer JWT's scope claim (no network; "
-                        "reads a credential you already provided)")
+                   help="opt-in: locally decode a supplied Bearer JWT's scope claim "
+                        "(reads a credential you already provided)")
 
     # The other half of a sticky alarm. Drift now re-reports on every scan until acknowledged
     # (ADR-0012 N1), so there MUST be an obvious way to acknowledge it — an alarm a user cannot
@@ -854,7 +854,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Discovers agent skills across every supported host (Claude Code, Codex, Cursor, "
             "Copilot, Windsurf, Antigravity, Kiro, Gemini, opencode, Amp) and scans their content "
-            "locally — nothing is uploaded anywhere. Give paths to scan a specific skill dir, a "
+            "locally. Give paths to scan a specific skill dir, a "
             "skills root, or a project instead of the whole machine."
         ),
     )
@@ -943,8 +943,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Exercises every surface in turn — version, status, scan, verify, the run history "
             "and every panel tab — then writes one file with what each step did. A step that "
             "fails is kept, not hidden: that is the point. Steps that would launch your local "
-            "servers ask once and can be declined without stopping the rest. Nothing is "
-            "uploaded. Stop it at any time with Ctrl-C and the bundle is still written."
+            "servers ask once and can be declined without stopping the rest. "
+            "Stop it at any time with Ctrl-C and the bundle is still written."
         ),
     )
     cu.add_argument("--output", metavar="PATH",
@@ -963,7 +963,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Collects everything about this machine into a single redacted zip: version and "
             "how mcpgawk was installed, per-agent hook state, the entire run history, the "
             "entire call log, every verify run, open drift alerts, and an inventory of both "
-            "state directories. Nothing is uploaded — the command prints a path and stops. "
+            "state directories. The command prints a path and stops. "
             "Server responses are removed by field name, home directories become ~, and every "
             "URL keeps its parameter names and loses their values. A store that could not be "
             "read is listed as 'unavailable', which means nobody looked — never 'nothing there'."

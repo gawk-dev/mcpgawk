@@ -557,7 +557,7 @@ def status(path: Path | None = None) -> str:
         lines.append(f"  the hook {why}")
         lines.append("  fix: `mcpgawk guard install` rewrites it in place")
     lines.append("  decision: local — reads your approved baseline and the behavioural profile "
-                 "verify recorded; nothing leaves this machine.")
+                 "verify recorded.")
     return "\n".join(lines)
 
 
