@@ -503,7 +503,7 @@ def _measure_through_signin(approved: list[tuple[str, dict]]) -> dict[str, Serve
         return {}
     try:
         print(f"\n{name} says:\n{held.notice}\n", file=sys.stderr)
-        print(f"Open this and sign in — it is bound to the session being held for you:\n\n"
+        print(f"Open this and sign in. It is bound to the session kept open for the sign-in:\n\n"
               f"  {held.auth_url}\n", file=sys.stderr)
         # The SAME phrase the OAuth flow prints, so the panel's one link-finder serves both.
         print(f"  If it doesn't open, paste this into a browser:\n    {held.auth_url}\n",
@@ -2245,10 +2245,10 @@ def _org_approver(args) -> int:
                 print(_json.dumps({"machines": ms}))
                 return 0
             for m in ms:
-                held = len(m.get("changes") or [])
+                changed = len(m.get("changes") or [])
                 print(f"  {m.get('member') or m.get('hostname') or m.get('install_id', '')[:12]}  "
                       f"{m.get('os', '')} {m.get('version', '')}  list v{m.get('catalogue_version') or '-'}"
-                      f"  {held} held")
+                      f"  {changed} changed")
             if not ms:
                 print("  no machine has reported yet.")
             return 0
@@ -3873,8 +3873,8 @@ def appeared_lines(appeared: dict, since: str, states: dict, default: str) -> li
             if where:
                 out.append(f"      {name}  ({key.split('/', 1)[0]}) → {where}")
             else:
-                # A held sighting whose config entry has gone: nothing to point at but the record.
-                out.append(f"      {name}  (held as {key}; in no agent config now)")
+                # A recorded sighting whose config entry has gone: nothing to point at but the record.
+                out.append(f"      {name}  (recorded as {key}; in no agent config now)")
         state = states.get(name) or default
         out.append(f"        appeared after your fleet approval on {since}; {state}.")
     out.append("    Your agents' calls to it are checked against nothing you approved. Review it, "

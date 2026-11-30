@@ -915,13 +915,14 @@ def test_a_schema_only_change_is_not_called_blocked_on_next(changed_server, monk
     assert "six " in html, "the fixture must produce a decision card, or this test proves nothing"
     assert "No agent can call it" not in html, "claims a block the guard is not enforcing"
     assert "· HELD" not in html and "Held:" not in html and ">Keep blocked<" not in html
-    assert f"{PASSING}. {STANDING}" in html and "TRUST DECISION · STILL PASSING" in html
+    assert f"{PASSING}. {STANDING}" in html and "TRUST DECISION · CHANGED, STILL PASSING" in html
 
 
 def test_a_description_change_is_still_called_blocked_on_next(changed_server, monkeypatch):
     html = panel.render_next(_machine_d(changed_server, "description"), token="T")
     assert f"{PARTLY}. (send_note: description changed.) {STANDING}" in html, html
-    assert "TRUST DECISION · SOME TOOLS BLOCKED" in html and PASSING not in html
+    assert "TRUST DECISION · CHANGED" in html and "TRUST DECISION · CHANGED," not in html
+    assert PASSING not in html
     assert ">Keep blocked<" not in html, "five of its six tools still pass"
 
 
@@ -939,7 +940,7 @@ def test_with_no_guard_hook_the_card_says_nothing_is_blocked(changed_server, mon
     html = panel.render_next(d, token="T")
     assert "No agent can call it" not in html and "Held" not in html, html
     assert ">Keep blocked<" not in html and STANDING not in html
-    assert "TRUST DECISION · NO GUARD HOOK" in html and NO_HOOK in html
+    assert "TRUST DECISION · CHANGED, NO GUARD HOOK" in html and NO_HOOK in html
 
 
 def test_an_unread_hook_state_claims_only_where_the_hook_is(changed_server, monkeypatch):
@@ -990,7 +991,7 @@ def test_the_policy_row_follows_the_hook(changed_server, monkeypatch):
 def test_the_next_card_with_a_read_empty_hook_map_is_not_held(changed_server, monkeypatch):
     html = panel.render_next(_machine_d(changed_server, "every-description",
                                         hook_health={}), token="T")
-    assert "TRUST DECISION · NO GUARD HOOK" in html and NO_HOOK in html
+    assert "TRUST DECISION · CHANGED, NO GUARD HOOK" in html and NO_HOOK in html
     assert "Run <code>mcpgawk</code> to add the hook." in html
     assert "Not yet leaves it waiting here, as it is now." in html, "the note under the buttons"
     assert "Held" not in html and "refused" not in html

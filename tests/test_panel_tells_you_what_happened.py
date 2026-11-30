@@ -248,8 +248,8 @@ def test_a_server_with_an_inband_login_tool_gets_a_real_link_and_a_done_button(t
     link = "https://mcp.kite.trade/authorize?session_id=abc"
     monkeypatch.setattr(panel, "_run_signin_cli",
                         lambda name: _fake_signin_child(
-                            tmp_path, f"kite says:\nWARNING: markets.\nOpen this and sign in — it "
-                                      f"is bound to the session being held for you:\n\n  {link}\n"
+                            tmp_path, f"kite says:\nWARNING: markets.\nOpen this and sign in. It "
+                                      f"is bound to the session kept open for the sign-in:\n\n  {link}\n"
                                       f"  If it doesn't open, paste this into a browser:\n    {link}\n",
                             exited=False))
     monkeypatch.setattr(panel, "_open_login_in_browser", lambda url: None)
@@ -307,6 +307,26 @@ def test_a_sign_in_the_server_did_not_accept_is_reported_in_its_words(tmp_path, 
                                    url="https://mcp.kite.trade/mcp", started=panel._now())
     res = panel.run_login_done("kite")
     assert res["ok"] is False and "does not consider this session signed in" in res["message"]
+
+
+def test_a_sign_in_session_that_ended_is_reported_in_the_clis_words(tmp_path, monkeypatch):
+    """The CLI prints remote_login's own HeldSessionEnded message (cli.py, scan --sign-in) and the
+    panel finds that line by the phrase the message names the session with. Built from the real
+    exception, so a reword of one side cannot leave the other matching nothing."""
+    from mcpgawk import panel, remote_login
+    words = remote_login.SESSION_KEPT_OPEN
+    try:
+        raise remote_login.HeldSessionEnded(f"{words} ended while it was being used: closed")
+    except remote_login.HeldSessionEnded as e:
+        line = f"mcpgawk scan --sign-in: kite: {e} — scanning it the ordinary way instead.\n"
+    proc, log = _fake_signin_child(tmp_path, line, exited=False)
+    with panel._SIGNIN_LOCK:
+        panel._SIGNIN_CHILD.clear()
+        panel._SIGNIN_CHILD.update(name="kite", proc=proc, log_path=log,
+                                   url="https://mcp.kite.trade/mcp", started=panel._now())
+    res = panel.run_login_done("kite")
+    assert res["ok"] is False and words in res["message"], res
+    assert "held" not in res["message"], res
 
 
 

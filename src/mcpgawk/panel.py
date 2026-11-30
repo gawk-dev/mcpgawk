@@ -6217,12 +6217,12 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
   <section class="pane" id="p5">
     <div class="card">
       <div class="chead"><div><h1>Trust</h1><p class="csub">Why you can believe this panel: which
-        sandbox actually held each server, where every file lives on disk, and what this build
+        sandbox each server actually ran in, where every file lives on disk, and what this build
         is.</p></div>
         <div class="tools"><a class="gbtn" href="/export/calls.jsonl">Export .jsonl</a>
           <a class="gbtn" href="/export/calls.csv">Export .csv</a></div></div>
       <h2>what actually ran</h2>
-      <div class="note">Per server, from the last behavioural run: which sandbox actually held it
+      <div class="note">Per server, from the last behavioural run: which sandbox it actually ran in
         (<b>proxied-container</b> = full OS isolation · <b>proxy</b> = HTTP-only, weaker ·
         <b>none</b> = remote, cannot be sandboxed), how many of the tools it lists now a kept run
         watched, by name, and how many were deliberately not invoked — an untested tool is never a
@@ -8438,7 +8438,7 @@ def run_login_cancel(name: str | None) -> dict[str, Any]:
     _ACTION.update(login_url="", signin_pending="", notice="")
     if not stopped:
         return {"ok": False, "level": "warn",
-                "message": f"nothing to cancel for {name or 'a sign-in'} — no sign-in is running or held"}
+                "message": f"nothing to cancel for {name or 'a sign-in'} — no sign-in is running or kept open"}
     return {"ok": True, "level": "warn",
             "message": f"{', '.join(stopped)} sign-in cancelled by you — nothing was stored"}
 
@@ -8549,7 +8549,8 @@ def run_login_done(name: str | None) -> dict[str, Any]:
     refused = next((ln for ln in lines if "does not consider this session signed in" in ln), "")
     if refused:
         return {"ok": False, "message": f"{name}: {refused.split(': ', 1)[-1]}"}
-    ended = next((ln for ln in lines if "held session" in ln and "scanning it the ordinary way" in ln), "")
+    from .remote_login import SESSION_KEPT_OPEN
+    ended = next((ln for ln in lines if SESSION_KEPT_OPEN in ln and "scanning it the ordinary way" in ln), "")
     if ended:
         return {"ok": False, "message": f"{name}: {ended.split(': ', 1)[-1]}"}
     return {"ok": False,
@@ -9325,7 +9326,7 @@ _SIGNIN_ROW: dict[str, tuple[str, str, str]] = {
     # an in-band sign-in is a DATE, not a state: the words carry it, and _signin_inband_words()
     # fills the date in. Never the bare "Signed in" — that is what said kite was fine while the
     # server was asking the founder to log in (2026-09-08).
-    "signed_in_inband": ("signed in once, not held", "Signed in earlier", "ok"),
+    "signed_in_inband": ("signed in once, not kept open", "Signed in earlier", "ok"),
     "blocked_vendor": ("not yours to finish", "Blocked by vendor", ""),
     "set_aside":      ("set aside by you", "Set aside", ""),
 }
@@ -9564,7 +9565,7 @@ def signin_state(entry: dict, name: str, *, store: dict | None = None,
         if _at is not None:
             st["headline"], st["sub"] = _signin_inband_words(name, _at)
             out = _finish("signed_in_inband")
-            out["row"] = f"signed in {_signin_when(_at)}, not held" if _at else out["row"]
+            out["row"] = f"signed in {_signin_when(_at)}, not kept open" if _at else out["row"]
             out["chip"] = f"Signed in {_signin_when(_at)}" if _at else out["chip"]
             return out
         st["headline"] = f"{name} is signed in."
@@ -11264,8 +11265,8 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                     + ('Keep blocked leaves every call to it blocked until a person comes back to '
                        'this screen.' if keep_words else
                        'Not yet leaves it waiting here, as it is now.'))
-            _brow = {_hold.HELD: "HELD", _hold.PARTLY: "SOME TOOLS BLOCKED",
-                     _hold.PASSING: "STILL PASSING", _hold.NO_HOOK: "NO GUARD HOOK"
+            _brow = {_hold.HELD: "HELD", _hold.PARTLY: "CHANGED",
+                     _hold.PASSING: "CHANGED, STILL PASSING", _hold.NO_HOOK: "CHANGED, NO GUARD HOOK"
                      }.get(_state, "WAITING FOR YOUR SIGN-OFF")
             eyebrow = (f'1 OF {_eyebrow_n} · TRUST DECISION · {_brow}'
                        + (f' · {n_dec} DECISIONS IN THE QUEUE' if n_dec > 1 else ''))

@@ -191,7 +191,7 @@ def _change_bits(x: dict[str, Any]) -> tuple[list[str], list[str], bool]:
                 lead.append(f"⚠ CHANGED {since}: " + ", ".join(parts)
                             + (" — injection or escalation" if d.get("hostile") else ""))
     if x.get("held_change"):
-        lead.append("⚠ changed and changed back since approval — held for review")
+        lead.append("⚠ changed and changed back since approval, waiting for your review")
     if x.get("reidentified_from"):
         lead.append(f"⚠ now identifies as a different server (was {x['reidentified_from']}) — "
                     f"not compared; treat as unreviewed")

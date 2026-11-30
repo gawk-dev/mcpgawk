@@ -610,6 +610,11 @@ def _clip_notice(text: str, limit: int = 400) -> str:
     return head[:cut if cut > 0 else limit].rstrip() + " …"
 
 
+#: How every message about that session names it, and what the panel finds the ended line by
+#: (panel.run_login_done). One phrase, so the producer and the matcher cannot drift apart.
+SESSION_KEPT_OPEN = "the session kept open for the sign-in"
+
+
 class HeldSessionEnded(RuntimeError):
     """Raised by a `HeldSession` method once its session is gone. A caller falls back to the
     ordinary probe and says so; it must never surface as a traceback in the middle of a scan."""
@@ -648,8 +653,8 @@ class HeldSession:
         # which, uncaught, took the whole scan down with a traceback. Say what actually happened.
         if self._loop.is_closed() or not self._thread.is_alive():
             coro.close()
-            raise HeldSessionEnded("the held session has already ended — the hold expired "
-                                   "or the server closed it — so nothing can be measured "
+            raise HeldSessionEnded(f"{SESSION_KEPT_OPEN} has already ended (its time ran out "
+                                   "or the server closed it), so nothing can be measured "
                                    "through it")
         try:
             return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=timeout)
@@ -657,7 +662,7 @@ class HeldSession:
             # Only claim "the session ended" when it HAS: `.result()` also re-raises whatever the
             # coroutine itself raised, and a server-side RuntimeError must keep its own name.
             if self._loop.is_closed() or not self._thread.is_alive():
-                raise HeldSessionEnded(f"the held session ended while it was being used: "
+                raise HeldSessionEnded(f"{SESSION_KEPT_OPEN} ended while it was being used: "
                                        f"{e}") from e
             raise
 

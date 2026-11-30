@@ -705,7 +705,7 @@ def save(store: dict[str, Any], path: str | None = None) -> None:
         try:
             shutil.copy2(path, keep)
             print(f"mcpgawk: {path} was unreadable; a copy was kept at {keep} before it was "
-                  f"replaced. If it held approvals you still want, recover them from that copy.",
+                  f"replaced. If it had approvals you still want, recover them from that copy.",
                   file=sys.stderr)
         except OSError as exc:
             print(f"mcpgawk: {path} is unreadable AND could not be backed up ({exc}). "

@@ -138,7 +138,7 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
         name = str(r.get("name") or sid)
         kinds = r.get("kinds") if isinstance(r.get("kinds"), dict) else {}
         said = ", ".join(f"{v} {k}" for k, v in kinds.items() if v) or "no tool changes counted"
-        say(f"\n  {name}: {said}; held on {r.get('machines', 0)} machine(s); version {want or '?'}")
+        say(f"\n  {name}: {said}; changed on {r.get('machines', 0)} machine(s); version {want or '?'}")
         mine = own_sighting(store, sid)
         if mine is None:
             say(f"    not signed: this machine has never scanned {name}. Scan it here first.")
