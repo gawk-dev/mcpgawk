@@ -289,7 +289,7 @@ def _calls_summary() -> tuple[Section, str, str]:
     data["recorder_health"] = health
     data["_note"] = ("recorder_health is non-null when the counts above may be INCOMPLETE — "
                      "read it before trusting `checked` vs `deferred`")
-    return (Section("calls-summary", INCLUDED, "seen / checked / deferred / denied counters"),
+    return (Section("calls-summary", INCLUDED, "seen / checked / not checked / blocked counters"),
             "calls-summary.json", json.dumps(redact_record(data), indent=2, default=str))
 
 

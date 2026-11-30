@@ -178,7 +178,7 @@ def _evaluate(hook_input: dict[str, Any], server: str | None,
         basis = (v.row or {}).get("basis") or "internal-error"
 
     if output is not None:
-        reason = _for_gateway(_deny_reason(output) or f"mcpgawk denied {server}/{tool}")
+        reason = _for_gateway(_deny_reason(output) or f"mcpgawk blocked {server}/{tool}")
         return _record(_verdict(False, reason), server, tool, "deny", basis, reason,
                        record, spool_path)
 

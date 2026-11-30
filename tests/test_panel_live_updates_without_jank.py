@@ -177,7 +177,7 @@ def test_a_synchronous_action_reports_under_its_own_label_and_clears_stale_state
     the banner. A banner that mixes two actions' state is wrong twice at once."""
     import mcpgawk.panel as panel
     import mcpgawk.status as _status
-    monkeypatch.setattr(_status, "hold_state_here", lambda: "none")
+    monkeypatch.setattr(_status, "hold_cover_here", lambda: "none")
 
     url, token, port = _serve_in_thread(panel.serve)
     panel._ACTION.update(running=False, label="login · kite", message="old",
@@ -189,6 +189,8 @@ def test_a_synchronous_action_reports_under_its_own_label_and_clears_stale_state
     with _get(url) as r:
         page = r.read().decode()
     assert "keep waiting" in page, "the action's own label is missing from the banner"
-    # The message follows the hook (status.KEEP_WORDS); the hold state is pinned above.
-    assert "Left waiting. No guard hook" in page, "the action's own message is missing"
+    # The message is hold.keep_words: nothing changed. No server was named, so no state is said
+    # (the per-server words: tests/test_every_surface_says_the_same_hold_state.py).
+    assert "Left waiting." in page, "the action's own message is missing"
+    assert "cannot call it" not in page and "Left blocked" not in page
     assert "stale.example" not in page, "the previous action's sign-in link rode this banner"

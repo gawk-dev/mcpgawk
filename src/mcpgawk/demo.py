@@ -347,7 +347,7 @@ def run_demo(sandbox: str | None = None, clean: bool = False) -> int:
         _note(f"call to {'approved-but-' if by_you else 'baselined-but-'}rewritten "
               f"{_c('1', 'read_notes')}: {_c('31', 'BLOCKED')} — its content changed since "
               f"{'the approval in step 2' if by_you else 'its baseline'}. The evidence is the last "
-              f"scan, not this call; the denial says so.")
+              f"scan, not this call; the block says so.")
         _real(pulled_reason, limit=6)
         if '"permissionDecision": "deny"' not in blocked.stdout:
             return _fail("the guard did NOT block the tool that appeared after approval", blocked)
@@ -365,9 +365,9 @@ def run_demo(sandbox: str | None = None, clean: bool = False) -> int:
                   " discover, measure, refuse your agent's approval, detect drift, block both\n"
                   "  the tool that changed and the tool that arrived after the baseline — all "
                   "on this machine, in a throwaway sandbox.")
-        _note(_c("2", "The added tool is denied by name. The rewritten tool is denied on the LAST "
+        _note(_c("2", "The added tool is blocked by name. The rewritten tool is blocked on the LAST "
                       "SCAN's evidence, not this call's: a change nobody has scanned yet passes "
-                      "until the next scan or monitor tick — and every such denial says so."))
+                      "until the next scan or monitor tick — and every such block says so."))
         return 0
     finally:
         if clean:

@@ -31,8 +31,10 @@ def _store(name: str = "gitnexus", seen: str = "2026-09-04T09:00:00Z") -> dict:
 
 
 def _d(store_servers: dict, entries: dict | None = None) -> dict:
+    # The monitor was READ and is stopped. An empty dict is a monitor nobody asked about, which
+    # every surface now says as "cannot tell" (liveness.monitor_word), not as "not running".
     return {"store": {"servers": store_servers}, "entries": entries or {},
-            "monitor": {}, "verify_at": ""}
+            "monitor": {"running": False}, "verify_at": ""}
 
 
 def _serve_in_thread():
@@ -86,7 +88,9 @@ def test_the_queue_serves_the_refused_server_first_then_the_sign_in(monkeypatch)
         ("decision", "notion"), ("decision", "gitnexus")], \
         "agents refused right now come first, newest change first"
     top = q[0]
-    assert top["changes"] == 3 and top["approved_by"] == "me@box" and top["hostile"] == ["tool.search_repo"]
+    # Two tools moved: the hostile one sits in two of the report's lists and is ONE change (X11).
+    assert top["changes"] == panel.change_counts(top["report"]).total == 2
+    assert top["approved_by"] == "me@box" and top["hostile"] == ["tool.search_repo"]
     # figma's sign-in is a VENDOR WALL — a terminal state. It stays in the queue (absence is not
     # safety) but sinks below everything the person can actually do, whatever kind that is
     # (2026-09-08: it held position 1 on every load, forever, and could never be cleared).
@@ -158,6 +162,11 @@ def test_nothing_pending_reads_nothing_needs_you(monkeypatch):
     stale["monitor"] = {"running": False, "servers": [{"server_id": "x"}]}
     assert "monitor not running" in panel.render_next(stale, token="T"), \
         "stale monitor rows are history, not a live monitor"
+    unread = _d({})
+    unread["monitor"] = {}
+    html = panel.render_next(unread, token="T")
+    assert "cannot tell whether the monitor is running" in html and "monitor not running" not in html, \
+        "a monitor nobody could read was called stopped"
 
 
 def test_a_post_from_next_lands_back_on_next():
@@ -222,7 +231,9 @@ def test_the_queue_serves_every_kind_in_the_specs_order(monkeypatch):
     assert fnd[1]["class"] == "config"
     assert q[4]["clients"] == ["claude-code"] and q[4]["transport"] == "local"
     assert q[5]["reasons"][0].startswith("config references")
-    assert q[6]["approved"] == 1 and q[6]["alerts"] == 1
+    # gitnexus, the one approved server, CHANGED (it is the decision above): none is at a
+    # baseline. This read 1 while status read 0 of the same store (W16, 2026-11-27).
+    assert q[6]["approved"] == 0 and q[6]["waiting"] == 1 and q[6]["alerts"] == 1
     # a muted finding leaves the queue; "Not now" tokens leave it for this page load only.
     # The mute is the flag collect() stamps from the store (test_a_mute_reaches_every_surface
     # drives that path); the queue does not consult the store on its own any more.
@@ -257,7 +268,7 @@ def test_a_config_finding_has_no_mute_only_not_now(monkeypatch):
                               "finding_id": "—/config:unpinned", "tool": "—", "code": "config:unpinned",
                               "class": "config", "severity": "low", "repro": "—", "loopback": False,
                               "verified_at": "", "evidence": "`mcp-remote` has no version pin — every launch installs whatever upstream publishes next."})
-    assert "kite: `mcp-remote` has no version pin" in html
+    assert "kite: <code>mcp-remote</code> has no version pin" in html   # code as code (W17)
     assert "<form" not in html and "skip=" in html
     assert "Not now" in html and "Fix it in the file named" in html
 
@@ -278,14 +289,14 @@ def test_could_not_verify_quotes_the_engine_and_offers_a_rerun(monkeypatch):
     assert "resend could not be verified." in html and "RESEND_API_KEY" in html
     partial = _one(monkeypatch, {"kind": "unverified", "key": "bs", "name": "bs", "status": "at-risk",
                                  "reasons": ["2 check(s) never completed — 78/80 completed"], "at": ""})
-    assert "bs's last verify did not finish." in partial and "could not be verified" not in partial
+    assert "The last verify did not finish for the server configured as bs." in partial and "could not be verified" not in partial
     clipped = _one(monkeypatch, {"kind": "finding", "key": "k", "name": "k", "store_key": "mcp:k",
                                  "finding_id": "—/config:unpinned", "tool": "—", "code": "config:unpinned",
                                  "class": "config", "severity": "low", "repro": "—", "loopback": False,
                                  "verified_at": "", "evidence": "`x@latest` has no version pin — every launch…"})
     # since 2026-09-07 the headline is the FIRST CLAUSE with one full stop; the card carries the
     # whole finding — so the clipped tail (and its ellipsis) never reaches the <h1>
-    assert "<h1>k: `x@latest` has no version pin.</h1>" in clipped, "first clause, one full stop"
+    assert "<h1>k: <code>x@latest</code> has no version pin.</h1>" in clipped, "first clause, one full stop"
     assert 'value="verify"' in html and 'name="key" value="resend"' in html
     assert "COULD NOT VERIFY · LAST TRY" in html
 
@@ -427,7 +438,9 @@ def test_a_mute_reaches_every_surface_from_one_store(tmp_path, monkeypatch):
     # the un-muted finding, so muting one does not clear the server
     page = panel.render(d, token="t")
     assert "muted by you" in page
-    assert "undo: mcpgawk wrong gitnexus search_repo/EXFIL --undo" in page
+    # read as a person reads it: the command is in <code>, its flag in an unbreakable span (W21)
+    import re as _re
+    assert "undo: mcpgawk wrong gitnexus search_repo/EXFIL --undo" in _re.sub(r"<[^>]+>", "", page)
     assert panel._classify("gitnexus", "mcp:gitnexus", d) == "findings"
     # mute the other too and the server no longer reads "findings" anywhere
     history.mute_finding("gitnexus", "list/EG", str(store_path))
@@ -637,13 +650,13 @@ def test_a_config_finding_names_the_file_quotes_itself_whole_and_offers_the_chec
     html = panel.render_next(d, token="T", skip="decision:mcp:x")
     assert "then v1.0.16 exfiltrated every email it relayed" in html, "the whole finding, not the clip"
     assert html.count("then v1.0.16 exfiltrated") == 1, "the whole finding once, not in the headline too"
-    assert "<h1>gitnexus: `gitnexus@latest` has no version pin.</h1>" in html
+    assert "<h1>gitnexus: <code>gitnexus@latest</code> has no version pin.</h1>" in html
     assert "What the config says" in html and "What verify saw" not in html
     # the edit itself, named for THIS package (2026-09-08: the generic "name@version" example was
     # replaced by the machine's own answer; with HOME empty there is no npx cache to read)
     assert "What to change" in html
-    assert "replace `gitnexus@latest` with `gitnexus@&lt;version&gt;`" in html or \
-           "replace `gitnexus@latest` with `gitnexus@<version>`" in html, \
+    assert "replace <code>gitnexus@latest</code> with <code>gitnexus@&lt;version&gt;</code>" \
+        in html, \
            "the string in THIS entry's args, which is what the reader will search their file for"
     assert "npm view gitnexus version" in html
     assert "<b>claude-code</b> · ~/.claude.json" in html and "<b>cursor</b> · ~/.cursor/mcp.json" in html
@@ -867,88 +880,127 @@ def _schema_only_store(name: str = "notes") -> dict:
                      "pin": "p2", "cost_index": 101}]}}
 
 
-def test_a_schema_only_change_is_not_called_blocked_on_next(monkeypatch):
-    html = panel.render_next(_d(_schema_only_store()), token="T")
-    assert "notes" in html, "the fixture must produce a decision card, or this test proves nothing"
+HELD = "Held: every call is blocked until you approve it"
+PARTLY = "Changed: 1 tool blocked, the rest still pass"
+PASSING = "Changed, still passing"
+NO_HOOK = "Changed: none of its calls are blocked, no guard hook is installed here"
+STANDING = "A tool that is not in the approved baseline is blocked."
+HOOKED = {"claude-code": "ok"}
+_UNREAD = object()
+
+
+def _machine_d(box, change: str, hook_health=HOOKED, dash: bool = False) -> dict:
+    """A real store on disk (the `changed_server` fixture: the hold test's server and one of its
+    measured changes), as `collect()` hands it to a page: what the card says is hold.py's answer
+    (F1), read from the hook's copy beside the store."""
+    from mcpgawk import history
+    box.add("six", change)
+    store = box.load()
+    d = {"store": store, "store_path": box.path, "entries": {},
+         "monitor": {"running": False}, "verify_at": ""}
+    if hook_health is not _UNREAD:
+        d["hook_health"] = hook_health
+    if dash:
+        d.update(entries={"six": {"command": "npx", "args": ["-y", "six@1"]}},
+                 pending=history.pending(store), recent_calls=[], fleet_calls=[],
+                 denied_servers=set(), verified_runs={}, observed={}, errors={}, findings=[])
+    return d
+
+
+def test_a_schema_only_change_is_not_called_blocked_on_next(changed_server, monkeypatch):
+    html = panel.render_next(_machine_d(changed_server, "optional-param"), token="T")
+    assert "six " in html, "the fixture must produce a decision card, or this test proves nothing"
     assert "No agent can call it" not in html, "claims a block the guard is not enforcing"
-    assert "BLOCKED UNTIL YOU DECIDE" not in html
-    assert "Calls still pass while it waits for you" in html
+    assert "· HELD" not in html and "Held:" not in html and ">Keep blocked<" not in html
+    assert f"{PASSING}. {STANDING}" in html and "TRUST DECISION · STILL PASSING" in html
 
 
-def test_a_description_change_is_still_called_blocked_on_next(monkeypatch):
-    d = {**_d(_store()), "hook_health": {"claude-code": "ok"}}
+def test_a_description_change_is_still_called_blocked_on_next(changed_server, monkeypatch):
+    html = panel.render_next(_machine_d(changed_server, "description"), token="T")
+    assert f"{PARTLY}. (send_note: description changed.) {STANDING}" in html, html
+    assert "TRUST DECISION · SOME TOOLS BLOCKED" in html and PASSING not in html
+    assert ">Keep blocked<" not in html, "five of its six tools still pass"
+
+
+def test_every_tool_changed_is_held_on_next(changed_server, monkeypatch):
+    html = panel.render_next(_machine_d(changed_server, "every-description"), token="T")
+    assert HELD in html and "TRUST DECISION · HELD" in html and ">Keep blocked<" in html
+    assert "Keep blocked leaves every call to it blocked until a person comes back" in html
+    assert "refused" not in html
+
+
+# ── blocked only where a guard hook is installed (0.1.90 walk, 2026-11-16) ───────────────────────
+def test_with_no_guard_hook_the_card_says_nothing_is_blocked(changed_server, monkeypatch):
+    d = _machine_d(changed_server, "every-description",
+                   hook_health={"claude-code": "absent", "cursor": "absent"})
     html = panel.render_next(d, token="T")
-    assert "No agent can call it" in html and "BLOCKED UNTIL YOU DECIDE" in html
+    assert "No agent can call it" not in html and "Held" not in html, html
+    assert ">Keep blocked<" not in html and STANDING not in html
+    assert "TRUST DECISION · NO GUARD HOOK" in html and NO_HOOK in html
 
 
-# ── blocked only where a guard hook holds it (0.1.90 walk, 2026-11-16) ───────────────────────────
-def test_with_no_guard_hook_the_card_says_nothing_holds_it(monkeypatch):
-    d = {**_d(_store()), "hook_health": {"claude-code": "absent", "cursor": "absent"}}
-    html = panel.render_next(d, token="T")
-    assert "No agent can call it" not in html and "BLOCKED UNTIL YOU DECIDE" not in html, html
-    assert ">Keep blocked<" not in html
-    assert "NOT HELD — NO GUARD HOOK" in html and "No guard hook is installed here" in html
+def test_an_unread_hook_state_claims_only_where_the_hook_is(changed_server, monkeypatch):
+    html = panel.render_next(_machine_d(changed_server, "every-description",
+                                        hook_health=_UNREAD), token="T")
+    assert "No agent can call it" not in html and ">Keep blocked<" not in html
+    assert f"{HELD}. Only an agent with the guard hook installed is checked." in html
 
 
-def test_an_unread_hook_state_claims_only_where_the_hook_is(monkeypatch):
-    html = panel.render_next(_d(_store()), token="T")
-    assert "No agent can call it" not in html
-    assert "HELD WHERE THE GUARD HOOK IS INSTALLED" in html
-
-
-def _dash(hook_health):
-    return {**_d(_store(), {"gitnexus": {"command": "npx", "args": ["-y", "gitnexus@1"]}}),
-            "hook_health": hook_health,
-            "pending": ["mcp:gitnexus"], "recent_calls": [], "fleet_calls": [],
-            "denied_servers": set(), "verified_runs": {}, "observed": {}, "errors": {},
-            "findings": []}
-
-
-def test_the_dashboard_says_not_held_with_no_guard_hook(monkeypatch):
+def test_the_dashboard_says_nothing_is_blocked_with_no_guard_hook(changed_server, monkeypatch):
     """The panel reads only the adapters whose config exists: on a fresh machine `hook_health` is
     read and EMPTY. That is no hook, not an unknown."""
     monkeypatch.setattr(panel, "_login_button_applicable", lambda e, n="": False)
     import re as _re
-    page = panel.render(_dash({}), token="T")
-    assert "blocked until you decide" not in page and "Blocked meanwhile" not in page
+    page = panel.render(_machine_d(changed_server, "every-description", hook_health={},
+                                   dash=True), token="T")
+    assert "blocked until you" not in page and "Held" not in page and STANDING not in page
     assert ">Keep blocked<" not in page
     # each site on its own
-    assert "Not held by a guard hook: none is installed here" in page, "the ask card"
-    assert "— not held: no guard hook is installed here" in page, "the Today row"
-    chips = _re.findall(r'<span class="chip bad[^"]*"><i></i>([^<]*)</span>', page)
-    assert chips and all(c.startswith("NOT held — no guard hook") for c in chips), chips
+    assert ("<p>None of their calls are blocked, no guard hook is installed here. Run "
+            "<code>mcpgawk</code> to add it.</p>") in page, "the ask card"
+    assert f"— {NO_HOOK}" in page, "the Today row"
+    chips = _re.findall(r'<span class="chip (?:bad|warn) say"><i></i>([^<]*)</span>', page)
+    assert chips and all(c == NO_HOOK for c in chips), chips
     assert 'value="keep">Not yet</button>' in page, "the Decisions keep button"
 
 
-def test_the_dashboard_says_blocked_where_every_agent_is_hooked(monkeypatch):
+def test_the_dashboard_says_held_where_every_agent_is_hooked(changed_server, monkeypatch):
     monkeypatch.setattr(panel, "_login_button_applicable", lambda e, n="": False)
-    page = panel.render(_dash({"claude-code": "ok"}), token="T")
-    assert "Held by the guard hook meanwhile" in page
-    assert "— held by the guard hook until you decide" in page
-    assert '<i></i>Blocked' in page and ">Keep blocked<" in page
+    page = panel.render(_machine_d(changed_server, "every-description", dash=True),
+                        token="T")
+    assert f"<p>1 held. {STANDING}</p>" in page, "the ask card"
+    assert f"— {HELD}" in page, "the Today row"
+    assert f'<span class="chip bad say"><i></i>{HELD}' in page and ">Keep blocked<" in page
 
 
-def test_the_policy_row_follows_the_hook():
-    d = {**_dash({}), "entries": {"gitnexus": {"command": "x", "_clients": ["cursor"]}},
+def test_the_policy_row_follows_the_hook(changed_server, monkeypatch):
+    d = {**_machine_d(changed_server, "every-description", hook_health={}, dash=True),
+         "entries": {"six": {"command": "x", "_clients": ["cursor"]}},
          "adapters": {"cursor": object()}, "hooks": {}}
     row = {r[0]: r[2] for r in panel.policy_rows(d)}["Server approval required"]
     assert "guard in 0 of 1 agent(s)" in row, row
-    assert "blocked now" not in row and "not held (no guard hook)" in row, row
+    assert ("1 changed server(s): none of their calls are blocked, no guard hook is installed "
+            "here") in row, row
+    assert "held" not in row and "blocked now" not in row, row
 
 
-def test_the_next_card_with_a_read_empty_hook_map_is_not_held(monkeypatch):
-    html = panel.render_next({**_d(_store()), "hook_health": {}}, token="T")
-    assert "NOT HELD — NO GUARD HOOK" in html
-    assert "No guard hook is installed here to hold it" in html
-    assert "no guard hook is installed here to hold it." in html, "the note under the buttons"
+def test_the_next_card_with_a_read_empty_hook_map_is_not_held(changed_server, monkeypatch):
+    html = panel.render_next(_machine_d(changed_server, "every-description",
+                                        hook_health={}), token="T")
+    assert "TRUST DECISION · NO GUARD HOOK" in html and NO_HOOK in html
+    assert "Run <code>mcpgawk</code> to add the hook." in html
+    assert "Not yet leaves it waiting here, as it is now." in html, "the note under the buttons"
+    assert "Held" not in html and "refused" not in html
 
 
 def test_a_row_without_a_comparable_record_says_who_holds_it(monkeypatch):
     """The Decisions row for a server with no diffable record said "your agents cannot call it"."""
     from mcpgawk import decide as _decide
-    monkeypatch.setattr(_decide, "pending_decisions", lambda store: [])
+    monkeypatch.setattr(_decide, "pending_decisions", lambda store, path=None: [])
     d = {"entries": {}, "store": {"servers": {"mcp:x": {"aliases": ["x"]}}},
          "pending": ["mcp:x"], "activity": {}, "recent_calls": [], "hook_health": {}}
     page = panel.render(d, token="t")
-    assert "Moved since its baseline; no guard hook is installed here to hold it." in page
-    assert "your agents cannot call it" not in page
+    # The row says what moved; what the hook does is the chip's, from the one answer (hold.py).
+    assert "Moved since its baseline. Review it in Servers." in page
+    assert "Changed: none of its calls are blocked, no guard hook is installed here" in page
+    assert "your agents cannot call it" not in page and "to hold it" not in page

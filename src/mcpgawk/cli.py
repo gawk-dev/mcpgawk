@@ -144,6 +144,17 @@ def _configured_as_command(parts: list[str], args) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _typed_server(store: dict, typed: str) -> str:
+    """The stored key or name a typed one stands for. `status` and the panel print a key as it is
+    SHOWN — a secret-shaped part of a URL path masked `***` (ledger X6) — and the `approve`
+    command they print carries that form. It is led back to the ONE stored server shown that way;
+    when two are shown alike nothing is guessed, and the name is returned as typed."""
+    if "***" not in typed:
+        return typed
+    from . import panel
+    return panel.resolve_shown(typed, panel.known_idents({"store": store}))
+
+
 def _adhoc_name(label: str, entry: dict | None) -> str | None:
     """The name an AD-HOC target answers to, for its record's alias: the URL for `--http/--sse`,
     the command string for `--stdio`. The placeholder labels (`cli-http`, …) are refused by the
@@ -763,8 +774,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="accept a server's current tools as the trusted baseline (clears DRIFT)",
                        description="Accept a server's current tools as the baseline you trust. "
                                    "Until you do, a tool that appeared after the last baseline is "
-                                   "treated as drift, and its calls are held where the guard hook "
-                                   "is installed. Run it with no "
+                                   "treated as drift, and calls to it are blocked where the guard "
+                                   "hook is installed. Run it with no "
                                    "server name to see what is waiting.")
     a.add_argument("server", nargs="?",
                    help="the server name as it appears in your config, or its asserted identity")
@@ -825,7 +836,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--settings", metavar="PATH",
                    help="settings file to edit (default: ~/.claude/settings.json)")
     g.add_argument("--strict", action="store_true",
-                   help="with install: refuse calls to any server with no baseline on this machine")
+                   help="with install: block calls to any server with no baseline on this machine")
     g.add_argument("--no-strict", action="store_true",
                    help="with install: switch strict mode off (run it in your own terminal)")
     g.add_argument("--install", dest="watch_install", action="store_true",
@@ -906,7 +917,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="review and decide on servers that changed after you approved them (opens locally)",
         description="The one screen a human is required for. Opens a LOCAL page showing each "
                     "server that changed since you trusted it, what changed, and lets you approve "
-                    "or keep it waiting (its calls held where the guard hook is installed). "
+                    "or keep it waiting (the page says which of its calls are blocked "
+                    "meanwhile). "
                     "Read-only over your state until you click; approval needs "
                     "the token printed here, and mcpgawk refuses an approval when it can see "
                     "an agent running it.")
@@ -1484,6 +1496,8 @@ def _approve(args) -> int:
     path = history.default_path()
     store, _store_err = _store_or_say_why(path)
     _warn_if_store_unreadable(_store_err)
+    if args.server:
+        args.server = _typed_server(store, args.server)
     waiting = history.pending(store)
     # LOCKED (approval_lock): a baseline no valid signature vouches for waits for the person too —
     # an approval from before the lock, a first sighting, or a record written into the store by
@@ -1588,17 +1602,26 @@ def _approval_signer(path: str | None) -> "tuple[Any, int | None]":
     return (None, 4) if refused else (signer, None)
 
 
-def _refuse_words() -> str:
-    """What happens to calls to an unsigned server, by whether a guard hook is installed here
-    (status.REFUSE_WORDS). "The agent hook refuses" was printed on machines with no hook."""
-    from .status import REFUSE_WORDS, hold_state_here
-    return REFUSE_WORDS[hold_state_here()]
+def _unsigned_words() -> str:
+    """What happens to calls to an unsigned server on a locked machine, by whether a guard hook
+    is installed here (hold.unsigned_words). "The agent hook refuses" was printed on machines
+    with no hook; a call is "blocked", never "refused" (FOUNDER, 27 Nov 2026)."""
+    from . import hold
+    from .status import hold_cover_here
+    return hold.unsigned_words(hold_cover_here())
 
 
-def _hold_words() -> str:
-    """status.HOLD_WORDS for this machine, "until you decide" said as "until you approve"."""
-    from .status import HOLD_WORDS, hold_state_here
-    return HOLD_WORDS[hold_state_here()].replace("until you decide", "until you approve")
+def _hold_words(key: str) -> str:
+    """What the guard hook does to `key`'s calls, in the one sentence every page prints
+    (hold.words_here): the founder's words, gated on whether a hook is installed here."""
+    from . import hold
+    from .status import hold_cover_here
+    try:
+        path = history.default_path()
+        result = hold.for_keys(history.load(path), [key], path=path).get(key)
+    except Exception:                               # noqa: BLE001 - not known is said as that
+        result = None
+    return hold.words_here(result, hold_cover_here())
 
 
 def _approvals(args) -> int:
@@ -1618,7 +1641,7 @@ def _approvals(args) -> int:
             print(f"LOCKED — approvals on this machine need your passphrase (anchor: {anchor.path}).")
             if unsigned:
                 print(f"{len(unsigned)} server(s) hold a baseline with no valid signature, so "
-                      f"{_refuse_words()}; `mcpgawk approve --list` names them.")
+                      f"{_unsigned_words()}; `mcpgawk approve --list` names them.")
             by_name = history.name_only_approvals(store)
             if by_name:
                 print(f"{len(by_name)} server(s) allowed by name only, their tools NOT checked: "
@@ -1657,8 +1680,8 @@ def _approvals(args) -> int:
             print("Nothing changed.")
             return 1
         print("Once this machine is locked, your agents can call a server only after you approve "
-              "it with your passphrase. Servers approved before the lock are refused until you sign "
-              "them (offered at the end).\n")
+              "it with your passphrase. Every call to a server approved before the lock is blocked "
+              "until you sign it (offered at the end).\n")
         print(f"Choose an approval passphrase (at least {al.MIN_PASSPHRASE} characters). Only "
               f"you should know it: never type it into an agent's chat.")
         first = al.read_passphrase("Approval passphrase: ")
@@ -1702,27 +1725,27 @@ def _approvals(args) -> int:
     never = [k for k in pending if k not in unsigned]
     if never:
         print(f"\n{len(never)} server(s) were never approved — mcpgawk took their baseline when it "
-              f"first saw them. Until you approve them, {_refuse_words()}. Review each, then "
+              f"first saw them. Until you approve them, {_unsigned_words()}. Review each, then "
               f"`mcpgawk approve <server>`:")
         for key in never:
             print(f"    {history.display_name(store, key)} ({key})")
     if not unsigned:
         return 0
     print(f"\n{len(unsigned)} server(s) you approved before the lock. Until they are signed, "
-          f"{_refuse_words()}:")
+          f"{_unsigned_words()}:")
     for key in unsigned:
         print(f"    {history.display_name(store, key)} ({key})")
     try:
         if al.ask("Sign these approvals now, as they stand? [y/N] ").lower() not in ("y", "yes"):
-            print(f"Left unsigned — {_refuse_words()}. `mcpgawk approve --list` names them.")
+            print(f"Left unsigned — {_unsigned_words()}. `mcpgawk approve --list` names them.")
             return 0
         signer = al.unlock(al.read_passphrase("Approval passphrase: "), path)
     except al.NoTerminal:
-        print(f"Left unsigned (no terminal) — {_refuse_words()}. `mcpgawk approve --list` "
+        print(f"Left unsigned (no terminal) — {_unsigned_words()}. `mcpgawk approve --list` "
               "names them.")
         return 0
     except (al.WrongPassphrase, al.NotTheAnchoredKey) as exc:
-        _rw = _refuse_words()
+        _rw = _unsigned_words()
         print(f"Left unsigned — {exc}. {_rw[0].upper()}{_rw[1:]}; "
               f"`mcpgawk approve --list` names them.", file=sys.stderr)
         return 1
@@ -2193,6 +2216,7 @@ def _org_approver(args) -> int:
     from . import approval_lock as al
     from . import org_approver as oa
     from . import org_plane
+    from .safe_http import RedirectRefused
     path = history.default_path()
     try:
         if args.action == "key":
@@ -2252,6 +2276,11 @@ def _org_approver(args) -> int:
     except org_plane.PlaneError as exc:
         print(f"mcpgawk org {args.action}: the plane refused ({exc.code}{': ' + exc.detail if exc.detail else ''}).",
               file=sys.stderr)
+        return 1
+    except RedirectRefused as exc:
+        # S3: before OSError, which it is. The plane answered, with a redirect we do not follow:
+        # neither "could not reach" nor the plane's refusal.
+        print(f"mcpgawk org {args.action}: {exc}.", file=sys.stderr)
         return 1
     except OSError as exc:
         print(f"mcpgawk org {args.action}: could not reach the plane ({exc}).", file=sys.stderr)
@@ -2968,10 +2997,10 @@ def _staleness_advisory() -> None:
 
 def _print_held_change(shown: str, key: str, held: dict, report) -> None:
     """A server back to its approved form after a change since approval: say so, show the change it
-    made, and how to accept it. The guard holds its changed tools until then (history.held_sighting)."""
+    made, and how to accept it. What the guard does to its calls meanwhile is hold.py's answer."""
     at = str(held.get("measured_at") or "")[:10] or "an earlier scan"
     print(f"\n  ⚠ {shown}: matches your baseline now, but it CHANGED on {at} and changed back "
-          f"since. Its changed tools are {_hold_words()}. What it changed to:")
+          f"since. {_hold_words(key)}. What it changed to:")
     print(drift.render(shown, report))
     _print_accept(key)
 

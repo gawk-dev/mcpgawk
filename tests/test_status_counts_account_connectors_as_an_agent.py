@@ -59,7 +59,7 @@ def test_on_does_not_claim_calls_are_checked_when_nothing_has_a_baseline():
     row = next(ln for ln in out.splitlines() if "Claude Code" in ln)
     assert "ON" in row and "checked against your baseline" not in row
     assert "seen and logged" not in row
-    assert "claude.ai connector is held until you allow that connector by name" in row
+    assert "claude.ai connector is blocked until you allow that connector by name" in row
     assert "mcpgawk approve" not in row            # no approval command where an agent reads it
 
 
@@ -83,14 +83,14 @@ def test_recorded_behaviour_with_nothing_approved_is_still_held():
                   behaviour_tools=4)
     row = next(ln for ln in out.splitlines() if "Claude Code" in ln)
     assert "checked against your baseline" not in row
-    assert "no server is approved yet, so every call to an MCP server is held" in row
+    assert "no server is approved yet, so every call to an MCP server is blocked" in row
 
 
 def test_local_servers_none_approved_are_held():
     out = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 2}, baseline_total=0)
     row = next(ln for ln in out.splitlines() if "Claude Code" in ln)
     assert "not checked" not in row and "seen and logged" not in row
-    assert "every call to an MCP server is held" in row
+    assert "every call to an MCP server is blocked" in row
     assert "until you run `mcpgawk` in your own terminal to scan your servers" in row
 
 
@@ -100,7 +100,7 @@ def test_servers_allowed_by_name_are_said_to_pass_unchecked():
     alone = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 2}, baseline_total=0,
                     name_only_total=2)
     row = next(ln for ln in alone.splitlines() if "Claude Code" in ln)
-    assert "every call to an MCP server is held" in row and "2 server(s) allowed by name pass" in row
+    assert "every call to an MCP server is blocked" in row and "2 server(s) allowed by name pass" in row
     beside = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 3}, baseline_total=3,
                      name_only_total=1)
     row = next(ln for ln in beside.splitlines() if "Claude Code" in ln)
@@ -115,7 +115,7 @@ def test_connectors_only_agent_beside_an_approved_server_elsewhere_is_still_held
                   connectors={"claude-code": 4}, baseline_total=3)
     row = next(ln for ln in out.splitlines() if "Claude Code" in ln)
     assert "checked against your baseline" not in row
-    assert "claude.ai connector is held" in row
+    assert "claude.ai connector is blocked" in row
 
 
 def test_locked_counts_only_signed_approvals():
@@ -140,7 +140,7 @@ def test_organisation_and_undecidable_machines_say_who_decides():
     odd = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 2}, baseline_total=5,
                   machine_mode="undecidable", machine_mode_why="its approval anchor could not be read")
     row = next(ln for ln in odd.splitlines() if "Claude Code" in ln)
-    assert "every MCP call is held" in row and "its approval anchor could not be read" in row
+    assert "every MCP call is blocked" in row and "its approval anchor could not be read" in row
 
 
 def test_when_status_cannot_read_the_facts_it_claims_neither_held_nor_checked():

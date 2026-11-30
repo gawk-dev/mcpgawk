@@ -20,6 +20,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { fetchWithinOrigin } from "./safe-fetch.js";
 import { gawkDir } from "./state-home.js";
 const VALIDATE_URL = "https://api.lemonsqueezy.com/v1/licenses/validate";
 const CACHE_FORMAT_VERSION = 2;
@@ -115,16 +116,23 @@ export function readKey() {
         return "";
     }
 }
-const postForm = async (url, body) => {
+/** The real poster. Exported for the redirect tests; production reaches it only through
+ * `checkLicense`, which names Lemon Squeezy's own URL. S3: a redirect never carries the key to
+ * another origin (safe-fetch.ts); a refusal throws, which `validate` reads as "could not find out",
+ * never as "the key is invalid". */
+export const postForm = async (url, body) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
-        const resp = await fetch(url, {
+        const resp = await fetchWithinOrigin(url, {
             method: "POST",
-            headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+            headers: {
+                Accept: "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
             body: new URLSearchParams(body).toString(),
             signal: controller.signal,
-        });
+        }, "Lemon Squeezy");
         return (await resp.json());
     }
     finally {

@@ -21,6 +21,8 @@ from pathlib import Path
 from collections.abc import Iterable
 from typing import Any
 
+from .outcome import BLOCKED, outcome_word  # noqa: F401 - the one source of the outcome word
+
 #: Agents whose MCP calls the guard hook can currently intercept. Claude Code exposes PreToolUse
 #: hooks; the others have no equivalent interception point wired yet, so they are covered only by
 #: the enforce proxy (which routes the server itself, not the agent).
@@ -109,24 +111,12 @@ def hook_health_by_client() -> dict[str, str]:
     return out
 
 
-#: WHO HOLDS A CHANGED SERVER (0.1.90 walk, 2026-11-16). Every surface said "blocked until you
-#: decide" on a machine with no guard hook installed, where nothing blocks anything. The hold is
-#: the hook's, so the words follow the hook: "all" = every agent here has a working hook, "some" =
-#: some do (or it could not be told), "none" = no agent has one. Only a hook that can RUN counts
-#: ("broken" holds nothing). Said of the hook ALONE, in every state: the paid gateway refuses what
-#: the hook refuses, so "nothing holds it" would be false on a machine running the gateway.
-HOLD_WORDS = {
-    "all": "held by the guard hook until you decide",
-    "some": "held where the guard hook is installed, until you decide",
-    "none": "not held: no guard hook is installed here; run `mcpgawk` to add it",
-}
-
-#: The same three states, for a server whose baseline is unsigned on a locked machine.
-REFUSE_WORDS = {
-    "all": "the guard hook refuses calls to them",
-    "some": "the guard hook refuses calls to them where it is installed",
-    "none": "no guard hook is installed here to refuse calls to them (run `mcpgawk` to add it)",
-}
+#: WHETHER A GUARD HOOK IS HERE TO BLOCK ANYTHING (0.1.90 walk, 2026-11-16). Every surface said
+#: "blocked until you decide" on a machine with no guard hook installed, where nothing blocks
+#: anything. `hook_cover` answers it: "all" = every agent here has a working hook, "some" = some
+#: do (or it could not be told), "none" = no agent has one. Only a hook that can RUN counts
+#: ("broken" blocks nothing). The WORDS for a changed server are hold.py's (F1): the founder's
+#: three states, gated on this answer. This module keeps no hold words of its own.
 
 
 def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors: int,
@@ -150,7 +140,7 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
     with their tools not checked. `copy` is the hook's own cause when its copy of the approvals is
     stale or unreadable (every server is then held); `org_untrusted` why an organisation anchor
     cannot be trusted (everything held). `builtins`: this agent's hook also sees Claude Desktop's
-    own tools (guard_hook.AGENT_BUILTIN_SERVERS), which pass and are not MCP servers, so a "held"
+    own tools (guard_hook.AGENT_BUILTIN_SERVERS), which pass and are not MCP servers, so a "blocked"
     claim names them as the exception. No approval command is named: an agent can read this screen,
     and the hook's own message to the person names the step."""
     if error:
@@ -159,7 +149,7 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
     if mode == "organisation":
         if org_untrusted:
             return (f"hook running; this machine's organisation anchor cannot be trusted "
-                    f"({org_untrusted}), so every call to an MCP server is held until your "
+                    f"({org_untrusted}), so every call to an MCP server is blocked until your "
                     f"administrator repairs it")
         # guard_hook._decide_org: the signed list decides; a developer cannot approve here.
         return ("hook running; this machine follows your organisation's signed list: a server not "
@@ -167,17 +157,17 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
     if mode == "undecidable":
         why = f" ({mode_why})" if mode_why else ""
         return (f"hook running; it cannot tell how this machine is set up{why}, so every MCP call "
-                f"is held until your administrator repairs it")
+                f"is blocked until your administrator repairs it")
     if copy:
         # NOT_APPROVED_PERSON["copy"]: every server is held, built-ins too (they need a fresh copy).
-        return (f"hook running; {copy}, so every call to an MCP server is held until you run "
+        return (f"hook running; {copy}, so every call to an MCP server is blocked until you run "
                 f"`mcpgawk scan` in your own terminal to rebuild it (that approves nothing)")
     named = (f"; {by_name} server(s) allowed by name pass, their tools not checked"
              if by_name else "")
-    held = ("every call to an MCP server is held"
+    held = ("every call to an MCP server is blocked"
             + (" (Claude Desktop's own tools are not)" if builtins else ""))
     if servers == 0 and connectors:
-        return ("hook running; a call to a claude.ai connector is held until you allow that "
+        return ("hook running; a call to a claude.ai connector is blocked until you allow that "
                 "connector by name in your own terminal (its tools are then not checked)" + named)
     if servers == 0:
         return "hook running; no MCP server is configured for this agent yet" + named
@@ -192,6 +182,23 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
     # OBSERVED behaviour: say both, or the stronger free tier reads as if it did not exist.
     return ("every call to an MCP server checked against your baseline + observed behaviour "
             "(where recorded)" + named)
+
+
+def hook_words(client: str, *, servers: int, connectors: int, facts: dict,
+               approved: int | None = None) -> str:
+    """What a running guard hook does with ONE agent's MCP calls: `on_words`, fed from
+    `runtime_facts`. `mcpgawk status` and the panel's Agents tab both call THIS (release walk W5:
+    the tab built its own arguments, passed no connectors, and threw the words away whenever a
+    server was approved, so "N server(s) allowed by name pass, their tools not checked" was on
+    one screen and missing from the other)."""
+    facts = facts if isinstance(facts, dict) else {}
+    usable = facts.get("usable_total")
+    return on_words(mode=facts.get("machine_mode"), mode_why=facts.get("machine_mode_why"),
+                    servers=servers, connectors=connectors,
+                    approved=(approved or 0) if usable is None else usable,
+                    by_name=facts.get("name_only_total") or 0, error=facts.get("facts_error"),
+                    copy=facts.get("copy_problem"), org_untrusted=facts.get("org_untrusted"),
+                    builtins=client == "claude-code")
 
 
 def runtime_facts(store: dict | None, covered: "Iterable[str]" = (),
@@ -265,17 +272,10 @@ def runtime_facts(store: dict | None, covered: "Iterable[str]" = (),
     return facts
 
 
-#: What "keep" / "not yet" leaves behind, said by the same three states.
-KEEP_WORDS = {
-    "all": "Left blocked. Your agents still cannot call it.",
-    "some": "Left waiting. Agents with the guard hook still cannot call it.",
-    "none": "Left waiting. No guard hook is installed here to hold it — run `mcpgawk` to add one.",
-}
-
-
-def hold_state(hook_health: dict[str, str] | None,
+def hook_cover(hook_health: dict[str, str] | None,
                agents: Iterable[str] | None = None) -> str:
-    """"all", "some" or "none" — see HOLD_WORDS. `hook_health` None = could not be read, which
+    """"all", "some" or "none": how many of the agents here have a working guard hook (the
+    gate hold.py's words are read through). `hook_health` None = could not be read, which
     claims neither a hold nor its absence; so does an EMPTY map, which is what the probe hands
     back when it failed (every install has adapters to ask). `agents` None = which agents are here
     is not known, so a working hook somewhere only earns "some".
@@ -298,8 +298,17 @@ def hold_state(hook_health: dict[str, str] | None,
     return "all" if present <= on else "some"
 
 
-def hold_state_here() -> str:
-    """hold_state for this machine: the agents discovery finds, and each one's own hook."""
+def hold_cover(hook_health: dict[str, str] | None,
+               agents: Iterable[str] | None = None) -> str:
+    """`hook_cover`, narrowed for the words about a changed server (`hold.cover_here`): where the
+    only working hook is in an agent the per-tool behaviour was not measured for, nothing is
+    claimed about which calls are blocked."""
+    from . import hold
+    return hold.cover_here(hook_cover(hook_health, agents), hook_health)
+
+
+def hold_cover_here() -> str:
+    """`hold_cover` for this machine. Cannot tell is "some", which claims neither."""
     try:
         from .discover import discover_servers
         found = discover_servers()
@@ -308,21 +317,35 @@ def hold_state_here() -> str:
     except Exception:                               # noqa: BLE001
         present = None
     try:
-        health = hook_health_by_client()
+        return hold_cover(hook_health_by_client(), present)
     except Exception:                               # noqa: BLE001
         return "some"
-    return hold_state(health, present)
 
 
-def queued_keys(store: dict) -> set[str]:
-    """Pending servers whose change the guard only QUEUES (calls still pass), by `decide`'s own
-    rule — the panel's chip and /next use the same one. Empty on any failure: the caller then says
-    blocked, the safer error."""
+def queued_keys(store: dict, path: "str | os.PathLike | None" = None) -> set[str]:
+    """Pending servers that changed and whose calls all still pass, by the ONE answer every page
+    reads (`hold.blocked_tools`, the hook's own predicates over the copy it enforces). `path` is
+    the file `store` was loaded from. Empty on any failure, and a server the answer cannot place
+    is in neither set: a caller words it as unknown, never as blocked and never as passing."""
     try:
-        from .decide import _blocks_calls, pending_decisions
-        return {it["key"] for it in pending_decisions(store) if not _blocks_calls(it["report"])}
+        from . import history, hold
+        holds = hold.for_keys(store, history.pending(store), path=path)
+        return {k for k, h in holds.items() if hold.hold_state(h) == hold.PASSING}
     except Exception:                               # noqa: BLE001
         return set()
+
+
+#: More rows than the call log can hold (it is rotated by size): "read all of it".
+WHOLE_LOG = 10_000_000
+
+
+def log_activity() -> dict:
+    """The call log's totals, over the WHOLE log: the one count `status` and the panel print as
+    "calls seen". `spool.summarise()` reads its newest 5,000 rows by default, and that cap was
+    printed as the total: "5000 MCP call(s) seen across 468 agent session(s), 12 server(s)" of a
+    log holding 14,041 rows, 574 sessions and 16 servers (X17, 2026-11-27)."""
+    from . import spool
+    return spool.summarise(limit=WHOLE_LOG)
 
 
 def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path | None",
@@ -330,6 +353,7 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            baseline_words: str | None = None,
            pending_keys: list[str] | None = None,
            pending_queued: list[str] | None = None,
+           pending_hold: dict | None = None,
            behaviour_tools: int | None, enforce_available: bool,
            last_activity: str | None, activity: dict | None = None,
            muted_total: int = 0, behavioural_unavailable: str | None = None,
@@ -342,16 +366,27 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            machine_mode: str | None = None, machine_mode_why: str | None = None,
            name_only_total: int = 0, usable_total: int | None = None,
            facts_error: str | None = None, copy_problem: str | None = None,
-           org_untrusted: str | None = None) -> str:
+           org_untrusted: str | None = None,
+           gateway: dict | None = None, monitor: dict | None = None) -> str:
     """The whole picture, ordered by what the reader must act on.
 
     `behaviour_tools is None` means "no profile" — distinct from 0, which would mean a profile that
     observed nothing. The two justify very different levels of confidence and must not render the
     same way.
 
-    `unprotected` is "grace" or "ended" when a beta trial has lapsed: the enforce gateway is still
-    running but PASSING CALLS THROUGH without enforcing, so the one screen that answers "am I
-    protected?" must say NO, loudly, rather than showing the hooks as if they still guarded.
+    `gateway` is `liveness.gateway_facts()`: whether an enforce gateway is live on this machine
+    and whether the trial has lapsed. The words are `liveness.gateway_state`'s, the panel's own:
+    a LIVE gateway on a lapsed trial passes every call through, and this screen says so loudly;
+    a lapsed trial with no gateway running is said as that. `unprotected` is the lapse alone
+    ("grace" / "ended"), kept for the JSON face; it prints nothing here, because the lapse alone
+    printed "PASSING EVERY CALL THROUGH … they are not protected" on a machine with no gateway
+    running and the guard hook on 3 of 5 agents (W4, 2026-11-27).
+
+    `monitor` is `liveness.monitor_running()`: running, not running, or cannot tell.
+
+    `pending_hold` is `hold.for_keys` over `pending_keys`: what the guard hook does to each changed
+    server's calls. A server it does not name is said as not known, never as blocked or passing.
+    `pending_queued` (the names whose calls all still pass) is the JSON face's and prints nothing.
     """
     out: list[str] = ["", "  RUNTIME CHECKING"]
     # Round 10 on the Windows laptop (2026-11-26): with MCPGAWK_STATE_HOME set this screen showed
@@ -362,12 +397,18 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         out.append(f"      ⚠ MCPGAWK_STATE_HOME is set: this shows the state under {os.path.abspath(root)}.")
         out.append("      Your agents' hook does not follow it: it checks every call against the "
                    "approvals in your own home.")
-    if unprotected:
-        out.append("      ⚠ UNPROTECTED — your trial has "
-                   + ("ended" if unprotected == "ended" else "ended (the grant is still valid)")
-                   + ". The enforce gateway is PASSING EVERY CALL THROUGH and enforcing NOTHING.")
-        out.append("      Your agents still work; they are not protected. Subscribe at "
-                   "https://mcp.gawk.dev/pricing.html, or `mcpgawk enforce uninstall` to remove it.")
+    from .liveness import CANNOT_TELL, NOT_RUNNING, gateway_state, monitor_word
+    gs = gateway_state(gateway, hook_cover(hook_health, agents)) if gateway is not None else None
+    # An unreadable run registry is said only where a gateway can exist or a trial has lapsed.
+    if gs is not None and gs.title and (enforce_available or gs.lapse):
+        _title = gs.title + (" " if gs.body.startswith("(") else " — ")
+        out.append(f"      ⚠ {_title}{gs.body}" + ("" if gs.body.endswith(".") else "."))
+        if gs.hook and gs.running != CANNOT_TELL:
+            out.append(f"      {gs.hook}")
+        if gs.offers_subscription:
+            out.append("      Subscribe at https://mcp.gawk.dev/pricing.html to restore the "
+                       "gateway's enforcement"
+                       + (", or `mcpgawk enforce uninstall` to remove it." if gs.alarm else "."))
 
     connectors = {c: n for c, n in (connectors or {}).items() if isinstance(n, int) and n > 0}
     if connectors and not agents_error:
@@ -395,11 +436,14 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
             # What the hook DOES with this agent's calls (on_words). W18 (2026-11-22) stopped this
             # row claiming "checked" with nothing approved; its replacement, "seen and logged, not
             # checked", became false when class G made the hook hold those calls.
-            words = on_words(mode=machine_mode, mode_why=machine_mode_why, servers=count,
-                             connectors=connectors.get(client, 0),
-                             approved=baseline_total if usable_total is None else usable_total,
-                             by_name=name_only_total, error=facts_error, copy=copy_problem,
-                             org_untrusted=org_untrusted, builtins=client == "claude-code")
+            words = hook_words(client, servers=count, connectors=connectors.get(client, 0),
+                               approved=baseline_total,
+                               facts={"machine_mode": machine_mode,
+                                      "machine_mode_why": machine_mode_why,
+                                      "usable_total": usable_total,
+                                      "name_only_total": name_only_total,
+                                      "facts_error": facts_error, "copy_problem": copy_problem,
+                                      "org_untrusted": org_untrusted})
             out.append(f"      {name:<{width}}  ON   {words}")
         elif client in HOOK_CAPABLE and health == "broken" and (hook_problems or {}).get(
                 f"{client}:stale"):
@@ -470,24 +514,26 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         out.append(f"      {muted_total} finding(s) muted by you as false positives "
                    f"(mcpgawk wrong — still listed on scans, never hidden)")
     if pending:
-        # BLOCKED vs QUEUED, said apart (audit 2026-11-10, item E): a shape-only change with no new
-        # permission is queued and calls still pass (decide._blocks_calls). With no split known,
-        # every server reads blocked: calling a blocked change harmless is the worse error.
-        queued = [n for n in pending if n in set(pending_queued or ())]
-        blocked = [n for n in pending if n not in set(queued)]
+        # ONE ANSWER PER SERVER (F1; W1, X1): the hook blocks per tool, so each changed server
+        # carries its own state, in the founder's words (hold.py), and the count names each state
+        # apart. "held" over all of them was false for a change that widens nothing; "calls still
+        # pass" was false for a baseline nobody approved. With no hook installed nothing is
+        # blocked, and no hold word is printed.
+        from . import hold as _hold
+        cover = hold_cover(hook_health, agents)
+        holds = pending_hold or {}
+        by_name = [holds.get(key) for key in (list(pending_keys or []) + [None] * len(pending))]
+        by_name = by_name[:len(pending)]
         out.append("")
-        if blocked:
-            # Held only where a guard hook can run (HOLD_WORDS): "blocked" on a machine with no
-            # hook claimed a block nothing was enforcing (0.1.90 walk, 2026-11-16).
-            out.append(f"      {len(blocked)} server(s) changed since their baseline —")
-            out.append(f"      {HOLD_WORDS[hold_state(hook_health, agents)]}:")
-            for name in blocked[:10]:
-                out.append(f"          {name}")
-        if queued:
-            out.append(f"      {len(queued)} server(s) changed only the shape of a tool — calls still "
-                       f"pass until you decide:")
-            for name in queued[:10]:
-                out.append(f"          {name}")
+        out.append(f"      {len(pending)} server(s) changed since their baseline: "
+                   f"{_hold.count_words(by_name, cover)}.")
+        if cover == _hold.COVER_NONE:
+            out.append("      Run `mcpgawk` to add the guard hook.")
+        for name, result in list(zip(pending, by_name))[:10]:
+            out.append(f"          {name}" if cover == _hold.COVER_NONE else
+                       f"          {name}: {_hold.words_here(result, cover, qualify=False)}")
+        if cover != _hold.COVER_NONE:
+            out.append(f"      {_hold.STANDING_LINE}")
         out.append("      Review: mcpgawk scan")
         # The exact command per server, by key: a display name can be a whole command line with
         # spaces, which `approve <name>` cannot take unquoted (new-developer walk, 2026-09-26).
@@ -495,7 +541,10 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         if keys:
             out.append("      Accept:")
             for key in keys[:10]:
-                out.append(f"          mcpgawk approve {shlex.quote(key)}")
+                # The key as it is SHOWN (X6), quoted AFTER masking: a bare `***` is a glob, and
+                # zsh refuses the whole line ("no matches found") before mcpgawk starts.
+                from .redact import redact_urls_in_text as _shown
+                out.append(f"          mcpgawk approve {shlex.quote(_shown(key) or key)}")
         else:
             out.append("      Accept: mcpgawk approve <name>")
     if appeared_error:
@@ -518,16 +567,32 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
     # Monitor de-duplicates alerts, so "0 new" is not "nothing wrong". An UNACKNOWLEDGED alert is
     # an open question about a server you trusted, and it belongs on the screen that answers
     # "am I protected?" — this surface did not read monitor at all.
+    #
+    # Whether it is RUNNING is its own fact (liveness.monitor_word, the panel's answer): a store
+    # with no open alert says nothing of whether anything is still checking, and "no record" is
+    # "nothing is re-checking" only when the monitor is known to be stopped (W3, 2026-11-27).
+    mw = monitor_word(monitor) if monitor is not None else None
+    _mon_now = ("" if mw is None
+                else f"{mw.short} — nothing is re-checking your servers between scans"
+                if mw.state == NOT_RUNNING
+                else f"{mw.short} — the run registry is unreadable" if mw.state == CANNOT_TELL
+                else mw.short)
     if monitor_open is None:
         if enforce_available:
-            out.append("      monitor: no record on this machine — nothing is re-checking your "
-                       "servers between scans")
+            out.append("      monitor: no record on this machine"
+                       + (" — nothing is re-checking your servers between scans"
+                          if mw is not None and mw.state == NOT_RUNNING
+                          else f" — {_mon_now}" if mw is not None else ""))
     elif monitor_open:
         out.append(f"      ⚠ {monitor_open} OPEN monitor alert(s) — a watched server changed or "
                    f"stopped answering and nobody has accepted it")
         out.append("        `mcpgawk monitor status` lists them")
+        if _mon_now:
+            out.append(f"      {_mon_now}")
     else:
         out.append("      monitor: no open alerts")
+        if _mon_now:
+            out.append(f"      {_mon_now}")
 
     out += ["", "  WHAT IT HAS ACTUALLY SEEN"]
     if activity and activity.get("calls"):
@@ -544,44 +609,34 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                        "(written before the distinction existed)")
         else:
             out.append(f"      {checked} actually checked against a baseline")
-        by_all = activity.get("window_deferred_by_server") or {}
-        to_connectors = sum(v for k, v in by_all.items()
-                            if isinstance(k, str) and k.startswith("claude_ai_") and isinstance(v, int))
-        try:
-            from .guard_hook import AGENT_BUILTIN_SERVERS as _builtins
-        except Exception:                          # noqa: BLE001 - a missing line, not a verdict
-            _builtins = frozenset()
-        # Claude Desktop's own tools: logged by builds before the hook stopped treating them as
-        # servers (W6), and still logged on locked machines. No scan covers them either.
-        to_builtins = sum(v for k, v in by_all.items() if k in _builtins and isinstance(v, int))
-        # The scan advice only where a scan could help (laptop round 4, 2026-11-22).
-        only_connectors = bool(by_all) and to_connectors + to_builtins == sum(
-            v for v in by_all.values() if isinstance(v, int))
         if deferred:
-            # The usual cause is a server never approved on this machine; a stale copy of the
-            # baselines is the rarer one (audit 2026-11-10, item I). Lifetime count kept, with
-            # what is true NOW beside it — never instead of it (spool.read summary).
-            out.append(f"      ⚠ {deferred} call(s) NOT checked — the guard had nothing to check "
-                       f"them against (a server not approved on this machine, or a baseline copy "
-                       f"that was out of date) and let them through."
-                       + ("" if only_connectors else " Run `mcpgawk scan`."))
+            # WHY, from the causes the hook recorded on those rows (not_checked.py, release walk
+            # W6). This line used to state a cause of its own ("a server not approved on this
+            # machine, or a baseline copy that was out of date") and advise a scan for it, while
+            # the panel gave three others for the same calls. Lifetime count kept, with what is
+            # true NOW beside it, never instead of it (spool.read summary).
+            from . import not_checked as _nc
+            nc = activity.get("not_checked")
+            nc = nc if isinstance(nc, dict) else {}
+            why = nc.get("all_words") or ""
+            out.append(f"      ⚠ {deferred} call(s) NOT checked" + (f": {why}" if why else "")
+                       + ". They went through.")
             w = activity.get("window_deferred")
             if isinstance(w, int):
                 days = activity.get("window_days") or 7
-                by = activity.get("window_deferred_by_server") or {}
-                top = ", ".join(f"{k} ({v})" for k, v in list(by.items())[:5])
-                out.append(f"        {w} in the last {days} days"
-                           + (f": {top}" if w and top else ""))
-                if to_builtins:
-                    out.append(f"        {to_builtins} of them were Claude Desktop's own built-in "
-                               f"tools, which are not MCP servers you configured")
-                if to_connectors:
-                    # claude.ai connectors run in the person's Anthropic account: scan lists them
-                    # as not scannable, so no scan will ever check these (laptop, 2026-11-22).
-                    out.append(f"        {to_connectors} of them went to claude.ai connectors, which "
-                               f"run in your Anthropic account and cannot be scanned or checked")
+                lines = _nc.server_lines(nc.get("window_by_server"), top=5)
+                if w and lines:
+                    out.append(f"        {w} in the last {days} days:")
+                    out += [f"          {ln}" for ln in lines]
+                else:
+                    by = activity.get("window_deferred_by_server") or {}
+                    top = ", ".join(f"{k} ({v})" for k, v in list(by.items())[:5])
+                    out.append(f"        {w} in the last {days} days"
+                               + (f": {top}" if w and top else ""))
+        # The panel's word for the same rows (outcome.py): "38 denied" here beside the panel's
+        # "blocked" was one outcome under two names (release walk W8, 2026-11-27).
         denied = activity.get("denied") or 0
-        out.append(f"      {denied} denied" if denied else "      none denied")
+        out.append(f"      {denied} {BLOCKED}" if denied else f"      none {BLOCKED}")
         no_session = activity.get("no_session") or 0
         if no_session:
             out.append(f"      {no_session} call(s) carried no session identity — the"
@@ -603,7 +658,11 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         out.append("        the counts above may be incomplete — absence of rows is not quiet")
 
     out += ["", f"  Last run: {last_activity or 'nothing recorded yet'}", ""]
-    return "\n".join(out)
+    # SHOWN, NOT STORED (ledger X6): a server's key, alias or recorded target keeps its URL path
+    # in the store, and a path can carry a secret. Masked as the panel masks it; `approve` leads
+    # the shown form back to the stored key (cli._typed_server), so the commands above still run.
+    from .redact import redact_urls_in_text
+    return redact_urls_in_text("\n".join(out)) or ""
 
 
 def collect() -> dict:
@@ -651,23 +710,32 @@ def collect() -> dict:
         # so a held sighting — a server that appeared after the fleet approval and that nobody has
         # approved — was counted here as "at an approved baseline" (walk, 2026-10-05). The panel's
         # policy row and protect's "Protected" count already asked this question.
-        from .protect import at_approved_baseline
-        _covered = at_approved_baseline(store, pending_keys)
+        from .protect import baseline_facts
+        _bf = baseline_facts(store, pending=pending_keys)
+        _covered = _bf.at_baseline
         baseline_total = len(_covered)
         # What the hook will do with a call, by its own rules (on_words reads these).
         runtime = runtime_facts(None if baseline_error else store, _covered,
                                 store_path=history.default_path())
         # The words follow the records' origins — history's one rule, shared with the bare
         # run's Protected line and the panel's See step (2026-10-09).
-        baseline_words = history.at_baseline_words_for(store, _covered)
+        baseline_words = _bf.words()
         # Resolve to what the USER calls each server, not our internal identity key.
         pending = [history.display_name(store, k) for k in pending_keys]
-        _queued = queued_keys(store)
-        pending_queued = [history.display_name(store, k) for k in pending_keys if k in _queued]
+        # What the hook does to each changed server's calls: the one answer (hold.py), read from
+        # the copy the hook enforces. Failure leaves a server unnamed, which prints as not known.
+        try:
+            from . import hold as _hold
+            pending_hold = _hold.for_keys(store, pending_keys, path=history.default_path())
+        except Exception:                          # noqa: BLE001
+            pending_hold = {}
+        pending_queued = [history.display_name(store, k) for k in pending_keys
+                          if k in pending_hold
+                          and _hold.hold_state(pending_hold[k]) == _hold.PASSING]
         muted_total = history.muted_total(store)
     except Exception as exc:                       # noqa: BLE001
         pending, pending_keys, baseline_total, muted_total = [], [], 0, 0
-        pending_queued = []
+        pending_queued, pending_hold = [], {}
         baseline_words = None
         baseline_error = f"{type(exc).__name__}: {exc}"
         store = None
@@ -722,18 +790,19 @@ def collect() -> dict:
     except Exception:                              # noqa: BLE001
         enforce_available = False
 
-    # A lapsed trial: the gateway still runs but no longer enforces. "am I protected?" must answer
-    # NO on this screen, not show the hooks as if they still guarded. Visibility only — never break
-    # status if the paid engine cannot be consulted.
-    unprotected: str | None = None
-    if enforce_available:
-        try:
-            from gawk_platform.cli import ENDED, GRACE, license_state
-            _lstate, _ = license_state()
-            if _lstate in (GRACE, ENDED):
-                unprotected = _lstate
-        except Exception:                          # noqa: BLE001
-            unprotected = None
+    # Is a gateway live here, has the trial lapsed, is the monitor running: the panel's own reads
+    # (liveness), so the two screens cannot disagree. This derived the lapse a second time, with
+    # no liveness, and swallowed a licence check that raised. Visibility only: never break status
+    # if a read fails.
+    gateway: dict | None = None
+    monitor: dict | None = None
+    try:
+        from .liveness import gateway_facts, monitor_running
+        gateway = gateway_facts()
+        monitor = monitor_running()
+    except Exception:                              # noqa: BLE001
+        gateway, monitor = None, None
+    unprotected: str | None = (gateway or {}).get("unprotected")
 
     # OPEN alerts, not new ones. Monitor de-duplicates, so a permanently dead or drifted server
     # raises its alert once and reports "0 new" for ever after; `mcpgawk status` did not read
@@ -764,16 +833,23 @@ def collect() -> dict:
     last_activity = None
     try:
         from . import runlog
-        rows = runlog.list_runs(limit=1)
+        # The newest run that DID something: a `scan --help` row printed help and scanned
+        # nothing, and "Last run: scan — ok" over one read as a scan (W20, 2026-11-27).
+        rows = [r for r in runlog.list_runs(limit=50) if not runlog.is_help_run(r)]
         if rows:
             r = rows[0]
-            last_activity = f"{r.kind} — {r.status} at {r.started_at}"
+            last_activity = f"{runlog.display_kind(r)} — {r.status} at {r.started_at}"
     except Exception:                              # noqa: BLE001
         last_activity = None
 
     try:
         from . import spool
-        activity = spool.summarise()
+        activity = log_activity()
+        if isinstance(activity, dict):
+            # The causes beside the counts, over the same rows by the same window rule.
+            from . import not_checked as _nc
+            activity["not_checked"] = _nc.summary(spool.read(limit=WHOLE_LOG),
+                                                  activity.get("window_days") or 7)
     except Exception:                              # noqa: BLE001
         activity = None
 
@@ -811,12 +887,14 @@ def collect() -> dict:
                   agents_error=agents_error,
                   baseline_total=baseline_total, baseline_words=baseline_words,
                   pending=pending, pending_keys=pending_keys, pending_queued=pending_queued,
+                  pending_hold=pending_hold,
                   baseline_error=baseline_error,
                   behaviour_tools=behaviour_tools, enforce_available=enforce_available,
                   last_activity=last_activity, activity=activity, muted_total=muted_total,
                   behavioural_unavailable=behavioural_unavailable,
                   behavioural_note=behavioural_note,
                   monitor_open=monitor_open, unprotected=unprotected,
+                  gateway=gateway, monitor=monitor,
                   appeared=appeared, appeared_since=appeared_since,
                   appeared_states=appeared_states, appeared_error=appeared_error,
                   **runtime)
@@ -926,6 +1004,11 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
         "pending": list(collected.get("pending") or []),
         # Additive: the pending servers whose change is only queued (calls still pass).
         "pending_queued": list(collected.get("pending_queued") or []),
+        # Additive (F1): each pending server's state here, by name, from the one answer every page
+        # reads (hold.py): held, partly, passing, unknown, or no-hook where no guard hook is
+        # installed. `hook_cover` is the gate those were read through.
+        "pending_hold": None,
+        "hook_cover": None,
         "baseline_total": collected.get("baseline_total"),
         # Servers in an agent config since the fleet approval, by the scan's own rule. A consumer
         # reading `baseline_total` alone could not learn that anything had appeared.
@@ -943,6 +1026,16 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
                                      ("appeared", collected.get("appeared_error"))) if v},
     }
     try:
+        from . import hold as _hold
+        cover = hold_cover(hook_health, collected.get("agents"))
+        holds = collected.get("pending_hold") or {}
+        keys = list(collected.get("pending_keys") or [])
+        out["hook_cover"] = cover
+        out["pending_hold"] = {name: _hold.state_here(holds.get(key), cover)
+                               for name, key in zip(out["pending"], keys)}
+    except Exception as exc:                       # noqa: BLE001 - said, never a plausible state
+        out["errors"]["pending_hold"] = f"{type(exc).__name__}: {exc}"
+    try:
         from . import panel
         d = panel_data if panel_data is not None else panel.collect()
         rows = panel.state(d)["servers"]
@@ -953,11 +1046,19 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
             row["seen_at"] = extra.get("seen_at")
             row["seen_pin"] = extra.get("seen_pin")
             row["pending"] = extra.get("pending", False)
+            row["hold"] = extra.get("hold")              # the state every page shows (F1)
+            row["hold_words"] = extra.get("hold_words")
             row["verified"] = extra.get("verified")
             row["sandbox"] = extra.get("sandbox")
             row["hosts_seen"] = extra.get("hosts_seen")
         out["servers"] = panel._api_jsonable(rows)
     except Exception as exc:                       # noqa: BLE001 — status never dies; it says so
+        out["errors"]["servers"] = f"{type(exc).__name__}: {exc}"
+    try:
+        from . import panel as _panel
+        out = _panel._shown_json(out)              # shown, not stored (X6): keys, aliases, targets
+    except Exception as exc:                       # noqa: BLE001 — unmasked rows are not printed
+        out["servers"] = None
         out["errors"]["servers"] = f"{type(exc).__name__}: {exc}"
     _json.dumps(out)                               # serialisable, or raise HERE not at the printer
     return out

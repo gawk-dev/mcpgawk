@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from . import terminal
 
@@ -162,6 +163,54 @@ def at_approved_baseline(store: dict[str, Any],
             if k not in waiting and history.approved(store, k) is not None]
 
 
+@dataclass(frozen=True)
+class BaselineFacts:
+    """The sets a surface may count, each under its own name (`baseline_facts`)."""
+    #: THE count the noun "baseline" carries: `at_approved_baseline`. Store-wide, so a server
+    #: with an approved record that no agent config declares any more is in it, as `status` counts.
+    at_baseline: list[str]
+    #: An approved record whose newest sighting differs from it: waiting on a decision.
+    changed_waiting: list[str]
+    #: Configured servers (one per config name), and how many of them have an approved record
+    #: for the guard hook to compare a call against, changed ones included. None when the caller
+    #: gave no fleet.
+    configured: "int | None"
+    configured_with_record: "int | None"
+    _store: dict[str, Any]
+
+    def words(self, *, plural: bool = False) -> str:
+        """The words after the count of `at_baseline` (history.at_baseline_words_for)."""
+        return history.at_baseline_words_for(self._store, self.at_baseline, plural=plural)
+
+
+def baseline_facts(store: dict[str, Any],
+                   configured: "Iterable[str | None] | None" = None,
+                   pending: "list[str] | None" = None) -> BaselineFacts:
+    """What counts as a baseline, answered ONCE for every surface (release walk W16, 2026-11-27).
+
+    One machine showed "18 baseline(s)" (Trust: every approved record), "14 of 20 servers have a
+    baseline" (Activity and /next: configured servers, changed ones included), "14 servers at a
+    baseline — 13 you approved, 1 …" (/next) and "11 at a baseline — 8 you approved, 3 …"
+    (status, Today). THE RULE FOR WORDS: the noun "baseline" with a count means `at_baseline` and
+    nothing else. A sentence that needs another set says that set's own words ("N of M configured
+    servers have a record to compare a call against", "N changed since their baseline and waiting
+    on you"), so two different numbers never carry one noun.
+
+    `configured` is the store key of each configured server, one per config name, None for a
+    server with no record; `pending` may be passed by a caller that already has
+    `history.pending(store)`."""
+    waiting = list(history.pending(store) if pending is None else pending)
+    at = at_approved_baseline(store, waiting)
+    rows = None if configured is None else list(configured)
+    return BaselineFacts(
+        at_baseline=at,
+        changed_waiting=[k for k in waiting if history.approved(store, k) is not None],
+        configured=None if rows is None else len(rows),
+        configured_with_record=None if rows is None else sum(
+            1 for k in rows if k and history.approved(store, k) is not None),
+        _store=store)
+
+
 def protection_report(store: dict[str, Any], guard_line: str,
                       unchecked: list[tuple[str, str]]) -> str:
     """What the user is left with: what is covered, what needs them, what was not checked.
@@ -173,7 +222,8 @@ def protection_report(store: dict[str, Any], guard_line: str,
     appeared = history.held(store)
     # Only a server with an approved record is covered. Counting every row put a planted server
     # that appeared after the fleet approval under "Protected" (0.1.68, 2026-10-04).
-    covered = at_approved_baseline(store, waiting)
+    facts = baseline_facts(store, pending=waiting)
+    covered = facts.at_baseline
 
     out: list[str] = [""]
     if waiting:
@@ -189,7 +239,7 @@ def protection_report(store: dict[str, Any], guard_line: str,
         out.append("")
 
     out.append(f"  Protected: {len(covered)} server(s) "
-               f"{history.at_baseline_words_for(store, covered, plural=True)}.")
+               f"{facts.words(plural=True)}.")
     out.append(f"  {guard_line}")
 
     if appeared:

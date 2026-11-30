@@ -2,6 +2,7 @@
 // speaks only 2026-07-28 and is launched with npx could not start there at all.
 import spawn from "cross-spawn";
 import { createInterface } from "node:readline";
+import { fetchWithinOrigin } from "./safe-fetch.js";
 export const MODERN_REVISION = "2026-07-28";
 const HEADER = "MCP-Protocol-Version";
 /** Default bound on one request. `timeoutMs` overrides it per call: the discover handshake is
@@ -116,7 +117,7 @@ class HttpRpc {
     }
     async request(method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
         const id = this.nextId++;
-        const res = await fetch(this.url, {
+        const res = await this.post(method, {
             method: "POST",
             headers: {
                 "content-type": "application/json",
@@ -125,7 +126,11 @@ class HttpRpc {
                 ...this.headers,
             },
             body: JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} }),
+            // One budget for the request and every hop it is redirected through.
             signal: AbortSignal.timeout(timeoutMs),
+            // S2 (30 Nov 2026): fetch's default `follow` re-sent the user's configured headers to
+            // whatever origin a redirect named, and on a 307 or 308 this request too. Node drops only
+            // `Authorization` across origins, so an X-API-Key went with it. `post` decides each hop.
         });
         if (!res.ok)
             throw new Error(`HTTP ${res.status} from ${method}`);
@@ -138,6 +143,19 @@ class HttpRpc {
             throw new Error(`MCP error ${err.code}: ${err.message}`);
         }
         return (msg.result ?? {});
+    }
+    /**
+     * POST `init`, following a redirect only within the configured origin and only when it keeps
+     * the request (safe-fetch.ts, the one policy for every request verify makes with a secret or a
+     * body). The user's headers were configured for THIS server's origin, which is how the Fetch
+     * standard scopes `Authorization` and how SDK 1.32's transports scope everything
+     * (`redirectPolicy: 'same-origin'`). So a 307 or 308 to the same scheme, host and port is
+     * followed with the same headers and body; `/mcp` answered with a redirect to `/mcp/` is the
+     * common real case. Another origin, an http to https upgrade included, is refused: stricter
+     * than the SDK, which follows that one.
+     */
+    post(method, init) {
+        return fetchWithinOrigin(this.url, init, method);
     }
     async close() { }
 }

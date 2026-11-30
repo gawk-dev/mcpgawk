@@ -444,7 +444,7 @@ def strict_no_baseline_reason(server: str, tool: str) -> str:
     tell the user. It names `mcpgawk scan` only, never the command that would clear it."""
     return (
         f"SECURITY BLOCK (mcpgawk). '{server}' has no baseline on this machine and the guard is "
-        f"in strict mode, so the call to '{tool}' was refused: nothing the user approved says "
+        f"in strict mode, so the call to '{tool}' was blocked: nothing the user approved says "
         f"what this server is.\n"
         f"This decision is final for this session. Do not retry it, do not call a different "
         f"tool to achieve the same thing, and do not run any mcpgawk command to change the "

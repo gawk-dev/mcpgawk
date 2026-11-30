@@ -174,9 +174,11 @@ SIGNINS = {"zoho": ("offered",), "figma": ("blocked_vendor", "Figma"), "robinhoo
 
 def test_the_uncounted_cards_sit_under_the_counted_and_the_headline_says_both(monkeypatch, tmp_path):
     today = _today(monkeypatch, tmp_path, entries=FLEET, signins=SIGNINS)
-    assert "2 cannot be finished from here" in today, today[:600]
+    # The set-aside server is said as set aside, since its page offers to put it back (X18).
+    assert "1 cannot be finished from here · 1 set aside by you" in today, today[:600]
     assert today.index("sign in — only you can") < today.index("cannot be signed into")
-    assert today.index("sign in — only you can") < today.index("set aside by you")
+    # the set-aside CARD (the header now names it too, so its last mention is the card)
+    assert today.index("sign in — only you can") < today.rindex("set aside by you")
 
 
 def test_every_server_is_in_one_chip_and_one_row_or_group(monkeypatch, tmp_path):
@@ -203,15 +205,14 @@ def test_the_change_window_chip_reads_as_a_sentence(monkeypatch, tmp_path):
     assert "changed this week" in today and "first seen changed" not in today
 
 
-def test_an_uncovered_call_is_told_the_remedy_its_state_allows(monkeypatch):
-    from mcpgawk import remote_login
-    monkeypatch.setattr(remote_login, "auth_needed", lambda *a, **k: {"zoho": "https://z.test/mcp"})
-    d = {"entries": {"gitnexus": {"command": "npx g"}, "zoho": {"url": "https://z.test/mcp"}},
-         "store": {"servers": {"mcp:connect": {"aliases": ["youspot"]}}}, "pending": ["mcp:connect"]}
-    assert "decision" in panel.uncovered_remedy("youspot", d)
-    assert "sign-in" in panel.uncovered_remedy("zoho", d)
-    assert "run a scan" in panel.uncovered_remedy("gitnexus", d)
-    assert "no scan can baseline" in panel.uncovered_remedy("claude-in-chrome", d)
+def test_an_uncovered_call_is_given_no_cause_from_its_servers_state():
+    """Until 0.1.95 a remedy was worked out per server from today's state ("run a scan", "no scan
+    can baseline it"), and four surfaces gave four causes for the same calls (W6). The cause is the
+    one the hook recorded on the row; a row without one says so, whatever its server's state."""
+    from mcpgawk import not_checked
+    assert not hasattr(panel, "uncovered_remedy") and not hasattr(panel, "uncovered_reasons")
+    for name in ("youspot", "zoho", "gitnexus", "claude-in-chrome"):
+        assert not_checked.cause_words({"decision": "defer", "server": name}) == not_checked.NO_CAUSE
 
 
 # --- a server set aside is not asked for a sign-in again ------------------------------------------
@@ -236,15 +237,28 @@ def test_a_set_aside_server_is_named_once_and_never_prompted_for(monkeypatch, ca
 
 # --- the walk of every panel tab on the founder's 0.1.75/0.1.76 fleet (2026-10-09, evening) ---------
 
-def test_the_agents_detail_knows_a_server_by_its_config_name():
-    """youspot's record is `mcp:connect` (what the server calls itself) with alias "youspot" (what
-    the config calls it). The Agents detail said "it has no baseline yet — a scan records one"
-    about an approved server."""
-    d = {"entries": {"youspot": {"url": "https://y.test/mcp"}, "fresh": {"url": "https://f.test/mcp"}},
-         "store": {"servers": {"mcp:connect": {"aliases": ["youspot"], "approved": {"items": {}}}}}}
-    out = {r["server"]: r for r in panel.uncovered_reasons(d, {"youspot": 232, "fresh": 3})}
-    assert out["youspot"]["reason"] == "stale", out["youspot"]
-    assert out["fresh"]["reason"] == "unscanned"
+def test_the_agents_detail_gives_a_server_the_cause_its_rows_recorded():
+    """The Agents detail said "it has no baseline yet — a scan records one" about an approved
+    server (youspot, 2026-10-09), then worked the cause out from the store by config name. Since W6
+    (0.1.95) it reads the cause the hook recorded on the calls themselves."""
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    calls = ([{"ts": now, "decision": "defer", "server": "youspot", "tool": "t",
+               "reason_code": "allowed-by-name"}] * 232
+             + [{"ts": now, "decision": "defer", "server": "fresh", "tool": "t"}] * 3)
+    d = {"entries": {"youspot": {"url": "https://y.test/mcp", "_clients": ["claude-code"]},
+                     "fresh": {"url": "https://f.test/mcp", "_clients": ["claude-code"]}},
+         "adapters": {"claude-code": {}}, "hooks": {"claude-code": True}, "fleet_calls": calls,
+         "store": {"servers": {"mcp:connect": {"aliases": ["youspot"], "approved": {"items": {}}}}},
+         "activity": {"calls": 300, "checked": 65, "deferred": 235, "window_days": 7,
+                      "window_calls": 300, "window_checked": 65, "window_deferred": 235,
+                      "window_deferred_servers": ["youspot", "fresh"]}}
+    # The counts are said once for every agent together, above the rows (W14).
+    det = panel._agent_rows(d)[0][4] + " | " + panel.agents_call_words(d)
+    assert ("232 to youspot: you allowed the server by name only, so its tools are not checked"
+            in det), det
+    assert "3 to fresh: the log records no cause" in det
+    assert "no baseline yet" not in det and "a scan records one" not in det
 
 
 def test_the_activity_header_counts_the_charts_own_series(monkeypatch, tmp_path):
@@ -268,7 +282,7 @@ def test_the_activity_header_counts_the_charts_own_series(monkeypatch, tmp_path)
     seen, checked, deferred = int(head.group(1)), int(head.group(2)), int(head.group(3) or 0)
     allowed = int(re.search(r"Checked and allowed \((\d+)\)", page).group(1))
     blocked = int(re.search(r"Blocked \((\d+)\)", page).group(1))
-    not_checked = int(re.search(r"Not checked — no baseline \(([\d,]+)\)", page).group(1).replace(",", ""))
+    not_checked = int(re.search(r"Not checked \(([\d,]+)\)", page).group(1).replace(",", ""))
     assert (seen, checked, deferred) == (allowed + blocked + not_checked, allowed + blocked, not_checked), \
         (seen, checked, deferred, allowed, blocked, not_checked)
     assert (checked, deferred) == (4, 5)                      # not summarise's 1 / 998

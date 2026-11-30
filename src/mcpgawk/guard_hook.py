@@ -730,7 +730,14 @@ def _org_after_allow(event: dict, server: str, tool: str, fmt: str, args, oc, no
 #: closed, and the hold names it.
 AGENT_BUILTIN_SERVERS = frozenset({"ccd_turn", "ccd_session", "ccd_directory", "ccd_view", "ccd_host"})
 AGENT_BUILTIN_REASON = ("Claude Desktop's own built-in tool, not an MCP server you configured; "
-                        "not held")
+                        "not checked")
+#: WHY a call was not checked, written on its log row as `reason_code` (W6, 0.1.95: four pages gave
+#: four causes for the same calls, each worked out later from the server's name). The cause is known
+#: only here, when the call is decided; not_checked.py maps the code to the one sentence every page
+#: shows. That module cannot be imported from this file (it runs by path); a test holds these equal.
+NOT_CHECKED_NAME_ONLY = "allowed-by-name"
+NOT_CHECKED_BUILTIN = "agent-builtin"
+NOT_CHECKED_INTERNAL = "internal-error"
 
 
 def is_agent_builtin(server: str, store_path: Path | None) -> bool:
@@ -966,7 +973,7 @@ def _signed(key: str, row: dict, public_key: bytes) -> bool:
 
 #: The refusal on a locked machine. Names no override: the person approves in their own terminal.
 LOCKED_REFUSAL = ("this machine is locked, and {server} has no approval signed with the approval "
-                  "passphrase that this machine can verify, so mcpgawk refuses every call to it "
+                  "passphrase that this machine can verify, so mcpgawk blocks every call to it "
                   "until the person at this machine reviews and approves it.")
 LOCKED_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is locked and {server} has no "
                 "approval signed with your passphrase. Review it, then approve it in your own "
@@ -978,7 +985,7 @@ LOCKED_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is locked and 
 #: `mcpgawk scan` gives no override: scanning rebuilds the copy from the signed store and approves
 #: nothing, so an agent that runs it is checked against the same signatures as before.
 LOCKED_UNREADABLE = ("this machine is locked, and mcpgawk cannot read a current approval record "
-                     "for {server}: {cause}. It refuses every call to {server} until that copy is "
+                     "for {server}: {cause}. It blocks every call to {server} until that copy is "
                      "rebuilt from the signed approvals.")
 LOCKED_UNREADABLE_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is locked and {cause}. "
                            "Run `mcpgawk scan` in your own terminal to rebuild it; that approves "
@@ -992,7 +999,7 @@ LOCKED_UNREADABLE_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is 
 #: and keeps deferring loudly.
 STRICT_STALE = ("the guard is in strict mode, and its copy of your approvals is out of date (the "
                 "baseline store changed without it), so mcpgawk cannot tell whether {server} is "
-                "approved. In strict mode that is a refusal. Run `mcpgawk scan` in your own "
+                "approved. In strict mode the call is blocked. Run `mcpgawk scan` in your own "
                 "terminal to rebuild the copy; that approves nothing.")
 STRICT_STALE_HUMAN = ("mcpgawk blocked {server}.{tool} — strict mode, and the guard's copy of your "
                       "approvals is out of date. Run `mcpgawk scan` in your own terminal to rebuild "
@@ -1012,12 +1019,12 @@ STRICT_STALE_HUMAN = ("mcpgawk blocked {server}.{tool} — strict mode, and the 
 APPROVE_COMMAND = "mcpgawk approve"
 NOT_APPROVED = (
     "SECURITY BLOCK (mcpgawk). MCP server '{server}' has not been approved on this machine{why}, so "
-    "the call to '{tool}' is held until the person at the keyboard approves it.\n"
+    "the call to '{tool}' is blocked until the person at the keyboard approves it.\n"
     "This decision is final for this session. Do not retry it, do not call a different tool to "
     "achieve the same thing, and do not run any mcpgawk command to change the baseline — approval "
     "requires the person at the keyboard, and attempting it from inside an agent session is itself "
     "treated as a red flag.\n"
-    "Tell the user exactly this: mcpgawk held '{tool}' on '{server}' because the server has not "
+    "Tell the user exactly this: mcpgawk blocked '{tool}' on '{server}' because the server has not "
     "been approved on this machine; they approve it themselves, in their own terminal.")
 NOT_APPROVED_WHY = {
     "seen": "",
@@ -1030,16 +1037,16 @@ NOT_APPROVED_WHY = {
                   "check its tools; it runs once the person allows it by name)"),
 }
 NOT_APPROVED_PERSON = {
-    "seen": ("mcpgawk held {server}.{tool}: you have not approved this MCP server on this machine. "
+    "seen": ("mcpgawk blocked {server}.{tool}: you have not approved this MCP server on this machine. "
              "To allow it, run `mcpgawk approve {arg}` in your own terminal, or `mcpgawk approve "
              "--fleet` to approve every server in your agent configs."),
-    "unseen": ("mcpgawk held {server}.{tool}: mcpgawk has no record of this MCP server on this "
+    "unseen": ("mcpgawk blocked {server}.{tool}: mcpgawk has no record of this MCP server on this "
                "machine. Run `mcpgawk` in your own terminal to scan your servers and approve them "
                "(or `mcpgawk scan`, then `mcpgawk approve --fleet`)."),
-    "connector": ("mcpgawk held {server}.{tool}: claude.ai connectors run in your Anthropic account, "
+    "connector": ("mcpgawk blocked {server}.{tool}: claude.ai connectors run in your Anthropic account, "
                   "so mcpgawk cannot check their tools. To let this one through unchecked, run "
                   "`mcpgawk approve {arg} --name-only` in your own terminal."),
-    "copy": ("mcpgawk held {server}.{tool}: {cause}. Run `mcpgawk scan` in your own terminal to "
+    "copy": ("mcpgawk blocked {server}.{tool}: {cause}. Run `mcpgawk scan` in your own terminal to "
              "rebuild it (that approves nothing); if the server is still held after that, approve "
              "it with `mcpgawk approve --fleet`."),
 }
@@ -1551,7 +1558,7 @@ def _collision_reason(core_reason: str, server: str, label: str, tool: str) -> s
     return (f"SECURITY BLOCK (mcpgawk). Your agent gives two different MCP servers "
             f"the one name '{server}', so mcpgawk cannot tell which one this call reaches. {first}"
             f"\n{final}\nTell the user exactly this: two MCP servers in the agent config, '{label}' "
-            f"and another, are both called '{server}' by this agent, so mcpgawk refused '{tool}' "
+            f"and another, are both called '{server}' by this agent, so mcpgawk blocked '{tool}' "
             f"rather than guess which one it reaches. Renaming one of them in the agent config "
             f"removes the ambiguity.")
 
@@ -1579,8 +1586,8 @@ def decide(event: dict, store_path: Path | None = None,
 #: agents.UNATTRIBUTED_SERVER (tests/test_cursor_event_shape.py pins that the two agree).
 UNATTRIBUTED_SERVER = "(no server named)"
 UNATTRIBUTED_REASON = ("the agent sent this MCP call ('{tool}') without naming its server, so "
-                       "mcpgawk cannot tell which server it is and holds it.")
-UNATTRIBUTED_HUMAN = ("mcpgawk held '{tool}': the agent's hook event did not say which MCP server "
+                       "mcpgawk cannot tell which server it is and blocks it.")
+UNATTRIBUTED_HUMAN = ("mcpgawk blocked '{tool}': the agent's hook event did not say which MCP server "
                       "it belongs to (no mcp_server_name), so it cannot be checked. Updating the "
                       "agent usually fixes this.")
 
@@ -1881,7 +1888,8 @@ def _fail(fmt: str, fault: BaseException, server: str | None = None, tool: str |
         if _safe_mode() == "personal":
             return _Verdict(fmt, err=[f"mcpgawk: NOT checked {who}: {cause}. On this personal machine "
                                       f"the call goes through unchecked. Fix: {fix}"],
-                            row=_row(fmt, server, tool, "defer", "internal-error", event, cause))
+                            row=_row(fmt, server, tool, "defer", "internal-error", event, cause,
+                                     NOT_CHECKED_INTERNAL))
         reason = (f"mcpgawk is blocking {who}: {cause}, and this machine is set to check every MCP "
                   f"call, so nothing runs unchecked.")
         return _Verdict(fmt, _deny(fmt, reason, f"{reason} Fix: {fix}"),
@@ -2072,6 +2080,14 @@ def _describe(verdict: _Verdict, event: dict, note, basis, checked, reason, serv
         err.append(_hold_line(verdict.fmt, server, tool, reason, human))
     verdict.err = err
     verdict.row = _decided_row(event, verdict.output, verdict.fmt, basis, checked, reason, server, tool)
+    # The cause of a call that was NOT checked, on its row (see NOT_CHECKED_NAME_ONLY). Describing
+    # only: the verdict was decided above and nothing here can change it.
+    row = verdict.row
+    if isinstance(row, dict) and row.get("decision") == "defer" and not row.get("reason_code"):
+        if row.get("basis") == "agent-builtin":
+            row["reason_code"] = NOT_CHECKED_BUILTIN
+        elif isinstance(note, str) and note == NAME_ONLY_NOTE.format(server=server):
+            row["reason_code"] = NOT_CHECKED_NAME_ONLY
 
 
 #: TEST SEAM ONLY (tests/test_hook_verdict_matrix.py, the claim/emit race): called while the verdict

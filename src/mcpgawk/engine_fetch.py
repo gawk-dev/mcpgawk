@@ -36,6 +36,7 @@ import urllib.request
 from pathlib import Path
 
 from . import terminal
+from .safe_http import RedirectRefused, open_within_origin
 
 ENDPOINT = "https://mcp.gawk.dev/api/license-status"
 
@@ -79,11 +80,13 @@ def request_body(key: str) -> str:
 
 
 def _post(url: str, payload: dict) -> tuple[int, dict]:
+    """The key, POSTed. S3: never to another origin (safe_http); a refused redirect raises
+    RedirectRefused, which `login_with_fetch` says in words."""
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json",
                                           "User-Agent": "mcpgawk-login"})
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:      # noqa: S310 — https, fixed host
+        with open_within_origin(req, timeout=20, what="the licence server") as resp:  # fixed host
             return resp.status, json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         try:
@@ -186,7 +189,12 @@ def login_with_fetch(key: str) -> int:
               "quotes:  mcpgawk login 'gawk-beta.…'", file=sys.stderr)
         return EXIT_NOT_ELIGIBLE
     print("Fetching the paid engine with your key (pre-built, checksum-verified) …", flush=True)
-    status, body = _post(ENDPOINT, json.loads(request_body(key)))
+    try:
+        status, body = _post(ENDPOINT, json.loads(request_body(key)))
+    except RedirectRefused as exc:
+        # Not "not available right now": the service answered, with a redirect we do not follow.
+        print(f"mcpgawk login: {exc}. Nothing changed on this machine.", file=sys.stderr)
+        return EXIT_INCOMPLETE
     if status == 403:
         print("mcpgawk login: this key does not unlock the engine — it is not on a live trial or "
               "subscription. Subscribe at https://mcp.gawk.dev/subscribe, start a free trial at "

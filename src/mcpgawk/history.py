@@ -1904,11 +1904,15 @@ def _legacy_adhoc_target(target: str) -> str:
     keeps it, which re-keys that server. Without this derivation the upgrade would orphan the
     baseline: a "new" server, a first sighting, silence — the reset ADR-0012 exists to prevent.
     Used only to FIND an old record (`record`'s migration, `resolve_all`'s fallback), never to
-    write one."""
-    from .redact import redact, redact_url, redact_urls_in_text
-    if "://" in target and " " not in target.strip():
-        return redact(redact_url(target) or target) or target
-    return redact_urls_in_text(target) or target
+    write one.
+
+    FROZEN, from `released_masking`, never through the live maskers (W19 follow-up, 30 Nov 2026).
+    Derived through `redact_urls_in_text` and `redact`, this key moved every time they tightened:
+    W19 made the legacy key of an `mcp-remote <url>?clientId=<id>` alias read `clientId=***`, which
+    no release wrote, and the trial-key signature (2026-11-16) lost the record 0.1.69 stored for a
+    `user:pass@host` URL carrying one. Display may keep tightening; a key must not move."""
+    from .released_masking import adhoc_target as released
+    return released(target)
 
 
 def _legacy_adhoc_keys(key: str, raw_alias: str | None) -> tuple[str, ...]:

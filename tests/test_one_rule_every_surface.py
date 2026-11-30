@@ -182,13 +182,21 @@ def _pane(page: str, pane_id: str) -> str:
     return page[start:page.index("</section>", start)]
 
 
-def _surfaces(origin: str) -> dict[str, str]:
-    store = _store_for(origin)
+def _on_disk(store: dict, tmp_path) -> tuple[dict, str]:
+    """The store as the product holds it: written by `history.save`, so the hook's copy exists
+    beside it and a page can read what the hook does (hold.py reads that copy, F1)."""
+    path = str(tmp_path / "history.json")
+    history.save(store, path)
+    return history.load(path), path
+
+
+def _surfaces(origin: str, tmp_path) -> dict[str, str]:
+    store, path = _on_disk(_store_for(origin), tmp_path)
     key = "mcp:s"
     report = drift.compare(history.approved(store, key), store["servers"][key]["history"][-1])
     report.baseline_origin = history.baseline_origin(store, key)
     org = {"s": report.baseline_origin}
-    d = {"store": store, "entries": {}, "monitor": {}, "verify_at": ""}
+    d = {"store": store, "store_path": path, "entries": {}, "monitor": {}, "verify_at": ""}
     return {
         "scan head": drift.render("s", report).splitlines()[0],
         "scan headline": drift.render_headline(["s"], origins=org),
@@ -200,14 +208,14 @@ def _surfaces(origin: str) -> dict[str, str]:
         "panel next evidence": panel._next_diff(report),
         "decisions tab": _pane(panel.render({**d, "pending": [key], "activity": {}, "recent_calls": [],
                                              "findings": [], "unscannable": []}, token="T"), "p3"),
-        "decide page": decide.render_page(decide.pending_decisions(store), "T"),
+        "decide page": decide.render_page(decide.pending_decisions(store, path), "T"),
         "decide evidence": decide._diff_block(report),
     }
 
 
 @pytest.mark.parametrize("origin", sorted(ORIGINS))
-def test_every_surface_agrees_on_who_approved_the_baseline(origin):
-    out = _surfaces(origin)
+def test_every_surface_agrees_on_who_approved_the_baseline(origin, tmp_path):
+    out = _surfaces(origin, tmp_path)
     for surface, text in out.items():
         low = text.lower()
         claims_person = "you approved" in low or "fleet approval" in low
@@ -272,14 +280,15 @@ def _store_at_baseline(origin: str) -> dict:
     return {**store_extras, "servers": {"mcp:s": entry}}
 
 
-def _steady_surfaces(origin: str) -> dict[str, str]:
-    store = _store_at_baseline(origin)
+def _steady_surfaces(origin: str, tmp_path) -> dict[str, str]:
+    store, path = _on_disk(_store_at_baseline(origin), tmp_path)
     st = dict(hook_health={}, guard_path=None, agents={}, baseline_total=1,
               baseline_words=history.at_baseline_words_for(store, ["mcp:s"]),
               pending=[], pending_keys=[], behaviour_tools=None, enforce_available=False,
               last_activity=None)
-    d = {"store": store, "entries": {"s": {"url": "https://s.test/mcp", "_clients": ["cursor"]}},
-         "monitor": {}, "verify_at": "", "pending": [], "appeared": {},
+    d = {"store": store, "store_path": path,
+         "entries": {"s": {"url": "https://s.test/mcp", "_clients": ["cursor"]}},
+         "monitor": {"running": False}, "verify_at": "", "pending": [], "appeared": {},
          "gateway": {}, "activity": {}, "recent_calls": [], "findings": [], "unscannable": []}
     see = panel.journey_steps(d)[0]["fact"]
     # /next, the unwatched card: "Nothing is re-checking your N server(s) …" (walk of the built
@@ -298,8 +307,8 @@ def _steady_surfaces(origin: str) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("origin", sorted(ORIGINS))
-def test_every_count_surface_agrees_on_whether_the_baseline_was_approved(origin):
-    out = _steady_surfaces(origin)
+def test_every_count_surface_agrees_on_whether_the_baseline_was_approved(origin, tmp_path):
+    out = _steady_surfaces(origin, tmp_path)
     for surface, text in out.items():
         low = text.lower()
         assert "1 " in text or "protected:" in low, (surface, text[:200])
@@ -458,11 +467,20 @@ def test_a_record_without_the_summary_still_compares_and_says_inputs_changed():
     assert "input schema CHANGED: send" in drift.render("s", r)
 
 
-def test_a_schema_change_still_queues_rather_than_blocks():
+@pytest.mark.parametrize("change", ["optional-param", "hint-narrowed"])
+def test_a_schema_change_still_queues_rather_than_blocks(change, changed_server):
     # FOUNDER 2026-08-15: every other schema change waits for sign-off without blocking; the
-    # article's "first group" is unchanged by showing the diff (HANDOFF 2026-10-20).
-    assert decide._blocks_calls(_enum_dropped()) is False
-    assert decide._blocks_calls(_default_moved()) is False
+    # article's "first group" is unchanged by showing the diff (HANDOFF 2026-10-20). The rule is
+    # no longer decide's own (`_blocks_calls`): it is the hook's, read through hold.py (F1), and
+    # the decide page and status's queued set take it from there.
+    from mcpgawk import hold
+    key = changed_server.add("six", change)
+    store, path = changed_server.load(), changed_server.path
+    [item] = decide.pending_decisions(store, path)
+    assert hold.hold_state(item["hold"]) == hold.PASSING and not item["hold"].blocked
+    assert status.queued_keys(store, path) == {key}
+    page = decide.render_page([item], "T", cover="all")
+    assert "Changed, still passing" in page and "Held:" not in page and "tool blocked" not in page
 
 
 def test_a_parameter_wording_change_names_what_the_summary_cannot_see():

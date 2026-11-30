@@ -63,5 +63,5 @@ def test_an_unreadable_baseline_gets_no_tally():
 
 def test_the_tally_is_the_first_line_of_what_changed_on_next():
     import inspect
-    src = inspect.getsource(panel.render_next)
+    src = inspect.getsource(panel._render_next_stored)
     assert "'<h2>What changed</h2>' + _next_tally(it[\"report\"])" in src

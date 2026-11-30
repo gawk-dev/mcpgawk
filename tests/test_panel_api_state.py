@@ -169,7 +169,8 @@ def test_a_cli_scanned_server_is_joined_by_its_bare_identity():
                               "tool": "t", "decision": "deny", "basis": "declared",
                               "adapter": "claude-code"})
     row = panel.api_state(d)["store"]["servers"]["mcp:bare"]
-    assert row["calls_seen"] == 1 and row["tier"] == "blocked"
+    # The blocked call is counted; the tier is the server's own state, not that call (X5).
+    assert row["calls_seen"] == 1 and row["tier"] == "unverified"
 
 
 def test_a_remote_server_without_a_verify_says_not_exercised():

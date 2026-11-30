@@ -37,23 +37,34 @@ def _activity(by):
 def test_status_does_not_send_connector_calls_to_scan():
     out = _render(_activity({"claude_ai_Google_Calendar": 3, "claude_ai_Gmail": 1}))
     assert "Run `mcpgawk scan`" not in out
-    assert "claude.ai connector" in out
+    assert "claude_ai_Google_Calendar (3)" in out
 
 
-def test_status_still_sends_ordinary_unchecked_calls_to_scan():
+def test_status_gives_unchecked_calls_no_remedy_of_its_own():
+    """Status advised a scan for unchecked calls it guessed a scan could cover. Since W6 (0.1.95)
+    it says the cause the hook recorded on the rows and advises nothing from a server's name."""
     out = _render(_activity({"claude_ai_Gmail": 1, "github": 4}))
-    assert "Run `mcpgawk scan`" in out
-    assert "1 of them went to claude.ai connectors" in out
+    assert "Run `mcpgawk scan`" not in out
+    assert "5 call(s) NOT checked" in out and "github (4)" in out
 
 
-def test_only_calls_a_scan_could_cover_get_the_scan_advice():
+def test_each_server_is_listed_with_the_cause_its_rows_recorded():
     """Laptop, 2026-11-22, round 4: ccd_turn (31), x (20), claude_ai_Google_Calendar (1) all sat
-    under "Run `mcpgawk scan`". Claude Desktop's built-in tools and connectors are named apart, and
-    the advice stays only because x could be scanned."""
-    out = _render(_activity({"ccd_turn": 31, "x": 20, "claude_ai_Google_Calendar": 1}))
-    assert "Run `mcpgawk scan`" in out
-    assert "31 of them were Claude Desktop's own built-in tools" in out
-    assert "1 of them went to claude.ai connectors" in out
+    under "Run `mcpgawk scan`". Each is listed with the cause the hook recorded on its rows."""
+    from mcpgawk import not_checked
+    activity = _activity({"ccd_turn": 31, "x": 20, "claude_ai_Google_Calendar": 1})
+    rows = ([{"decision": "defer", "server": "ccd_turn", "basis": "agent-builtin", "ts": "9"}] * 31
+            + [{"decision": "defer", "server": "x", "ts": "9"}] * 20
+            + [{"decision": "defer", "server": "claude_ai_Google_Calendar", "ts": "9",
+                "reason_code": not_checked.NAME_ONLY}])
+    activity["not_checked"] = not_checked.summary(rows)
+    out = _render(activity)
+    assert "Run `mcpgawk scan`" not in out
+    assert ("31 to ccd_turn: Claude Desktop's own built-in tool, not an MCP server you configured"
+            in out), out
+    assert "20 to x: the log records no cause" in out
+    assert ("1 to claude_ai_Google_Calendar: you allowed the server by name only, so its tools "
+            "are not checked") in out
 
 
 def test_no_scan_advice_when_only_built_ins_and_connectors_went_unchecked():

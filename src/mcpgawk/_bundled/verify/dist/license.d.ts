@@ -20,6 +20,11 @@ export declare function loadCache(): LicenseState | null;
 export declare function saveCache(state: LicenseState): void;
 export declare function readKey(): string;
 type PostFn = (url: string, body: Record<string, string>) => Promise<Record<string, unknown>>;
+/** The real poster. Exported for the redirect tests; production reaches it only through
+ * `checkLicense`, which names Lemon Squeezy's own URL. S3: a redirect never carries the key to
+ * another origin (safe-fetch.ts); a refusal throws, which `validate` reads as "could not find out",
+ * never as "the key is invalid". */
+export declare const postForm: PostFn;
 /**
  * WHOSE licence is this? (review P12, 2026-11-12). Lemon Squeezy's validate endpoint answers for
  * every store, so valid + active only proves the key is real SOMEWHERE: anyone can open a store and

@@ -207,10 +207,45 @@ def redact_url_for_display(url: str | None) -> str | None:
     NEVER for a URL that is USED or STORED: history keys (`adhoc_target`) would re-key and could
     merge two servers whose paths differ only by the token, and the fleet JSON `url` is what the
     VS Code extension signs in with. A path segment is masked by shape, and a tenant id has the
-    same shape as a key."""
+    same shape as a key.
+
+    A query VALUE that names an account, client or install (`clientId=…`), or is shaped like an
+    id or a key whatever its parameter is called, is masked here too (ledger W19, 0.1.95 walk: a
+    monitor alert showed a vendor URL's `clientId` whole beside `apiKey=***`). Display only, for
+    the same reason as the path: `redact_url` builds history keys."""
     if not url:
         return url
-    return _mask_path_secrets(redact_url(url) or url)
+    return _mask_path_secrets(_mask_query_ids(redact_url(url) or url))
+
+
+#: Query-parameter NAMES whose value identifies an account, a client app or an install. Not a
+#: credential on its own, but half of one beside a key, and an identifier of the customer either
+#: way. Case-insensitive: `clientId`, `client_id`, `CLIENT-ID`, `appid`, `id`.
+_ID_PARAM = re.compile(r"(?i)^(?:(?:client|app|application|tenant|account|install|installation|"
+                       r"workspace|project|org|organisation|organization|customer|user)[_-]?)?id$")
+
+
+def _looks_like_query_secret(value: str) -> bool:
+    """A query value shaped like an id or a key: 16 or more URL-safe characters mixing letters and
+    digits. A page number, a width, a date, a version or a word does not match."""
+    return (len(value) >= 16 and re.fullmatch(r"[A-Za-z0-9_-]+", value) is not None
+            and re.search(r"\d", value) is not None and re.search(r"[A-Za-z]", value) is not None)
+
+
+def _mask_query_ids(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    if not pairs:
+        return url
+    masked = [(k, "***" if (v and v != "***"
+                            and (_ID_PARAM.match(k) or _looks_like_query_secret(v))) else v)
+              for k, v in pairs]
+    if masked == pairs:
+        return url
+    return urlunsplit(parts._replace(query=urlencode(masked, safe="*")))
 
 
 def _looks_like_path_secret(segment: str) -> bool:

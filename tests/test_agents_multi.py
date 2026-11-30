@@ -227,7 +227,9 @@ def test_agents_without_a_hook_point_are_named_with_the_reason():
     """VS Code and Claude Desktop genuinely cannot block a call. Saying nothing would let a gap
     read as coverage."""
     assert set(agents.NO_HOOK_POINT) == {"vscode", "claude-desktop"}
-    assert all("proxy" in why for why in agents.NO_HOOK_POINT.values())
+    # One register for both (X18, 0.1.95 walk): what the agent lacks, said the same way.
+    assert all(why.endswith(" has no hook point that can block a tool call")
+               for why in agents.NO_HOOK_POINT.values())
 
 
 # --- Kimi CLI: the TOML adapter ---------------------------------------------------------------- #

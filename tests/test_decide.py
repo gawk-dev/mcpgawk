@@ -262,67 +262,82 @@ def test_a_store_with_no_recorded_latest_is_skipped_not_crashed():
 
 
 # --- the card says what the guard does ---------------------------------------------------------- #
+# The rule is the hook's, read through hold.py (F1, 29 Nov 2026), not decide's own: each case is
+# a real store on disk (the `changed_server` fixture), and the card prints the founder's words.
 
-def _schema_store(new_props: list[str]) -> dict:
-    """Same description, different input schema: the guard queues this (decision.py) unless a new
-    parameter names a destination or code to execute."""
-    item = {"tool.search_repo": "h1"}
-    texts = {"tool.search_repo": OLD}
-    return {"servers": {"mcp:gitnexus": {
-        "aliases": ["gitnexus"],
-        "approved": {"items": item, "texts": texts, "schemas": {"tool.search_repo": "s1"},
-                     "props": {"tool.search_repo": ["query"]},
-                     "measured_at": "2026-07-21T09:00:00Z", "pin": "p1", "cost_index": 100},
-        "history": [{"items": item, "texts": texts, "schemas": {"tool.search_repo": "s2"},
-                     "props": {"tool.search_repo": new_props},
-                     "measured_at": "2026-07-28T09:00:00Z", "pin": "p2", "cost_index": 100}]}}}
+HELD = "Held: every call is blocked until you approve it"
+PARTLY = "Changed: 1 tool blocked, the rest still pass"
+PASSING = "Changed, still passing"
+STANDING = "A tool that is not in the approved baseline is blocked."
 
 
-def test_a_queued_schema_change_is_not_called_blocked():
+def _card(box, change: str, cover: str = "all", nobody_approved: bool = False) -> str:
+    box.add("six", change, nobody_approved=nobody_approved)
+    return decide.render_page(decide.pending_decisions(box.load(), box.path), token="t",
+                              cover=cover)
+
+
+def test_a_schema_change_that_widens_nothing_is_not_called_blocked(changed_server):
     """A reworded or widened input the guard lets through must not be shown as 'blocked': the
     person would decide under a false picture of what their agent can do right now."""
-    items = decide.pending_decisions(_schema_store(["query", "limit"]))
-    assert items, "a schema-only change must still be a pending decision"
-    page = decide.render_page(items, token="t")
-    assert "queued · waiting on you" in page and "Calls still go through" in page
-    assert "blocked · waiting on you" not in page
+    page = _card(changed_server, "optional-param")
+    assert PASSING in page and "waiting on you" in page
+    assert "Held:" not in page and "tool blocked" not in page and ">Keep blocking<" not in page
+    assert STANDING in page
 
 
-def test_a_new_destination_parameter_is_still_called_blocked():
-    page = decide.render_page(decide.pending_decisions(_schema_store(["query", "url"])), token="t",
-                              held="all")
-    assert "blocked · waiting on you" in page and "queued" not in page
+def test_a_new_destination_parameter_is_still_called_blocked(changed_server):
+    page = _card(changed_server, "destination-param")
+    assert PARTLY in page and PASSING not in page
 
 
-def test_a_description_change_is_still_called_blocked():
-    page = decide.render_page(decide.pending_decisions(_store()), token="t", held="all")
-    assert "blocked · waiting on you" in page and "queued · waiting" not in page
-    assert ">Keep blocking<" in page
+def test_a_description_change_is_still_called_blocked(changed_server):
+    page = _card(changed_server, "description")
+    assert PARTLY in page and PASSING not in page
+    assert ">Not yet<" in page, "the other five tools still pass: nothing to keep blocking"
 
 
-# ── blocked only where a guard hook holds it (0.1.90 walk, 2026-11-16) ───────────────────────────
-def test_with_no_guard_hook_decide_says_nothing_holds_it():
-    page = decide.render_page(decide.pending_decisions(_store()), token="t", held="none")
-    assert "blocked · waiting" not in page and "cannot call it until" not in page, page
+def test_a_baseline_nobody_approved_is_held_whatever_changed(changed_server):
+    """X1: decide's own rule said "calls still go through" here while every call was blocked."""
+    page = _card(changed_server, "optional-param", nobody_approved=True)
+    assert HELD in page and PASSING not in page and ">Keep blocking<" in page
+
+
+# ── blocked only where a guard hook is installed (0.1.90 walk, 2026-11-16) ───────────────────────
+def test_with_no_guard_hook_decide_says_nothing_is_blocked(changed_server):
+    page = _card(changed_server, "description", cover="none", nobody_approved=True)
+    assert "Changed: none of its calls are blocked, no guard hook is installed here" in page
+    assert "Held" not in page and "tool blocked" not in page and STANDING not in page, page
     assert ">Keep blocking<" not in page and ">Not yet<" in page
-    assert "No guard hook is installed here" in page
+    assert "Run <code>mcpgawk</code> to add it." in page
 
 
-def test_decide_by_default_claims_only_where_the_hook_is():
-    page = decide.render_page(decide.pending_decisions(_store()), token="t")
-    assert "blocked · waiting" not in page and "Agents with the guard hook" in page
+def test_decide_by_default_claims_only_where_the_hook_is(changed_server):
+    changed_server.add("six", "optional-param", nobody_approved=True)
+    page = decide.render_page(decide.pending_decisions(changed_server.load(), changed_server.path),
+                              token="t")
+    assert f"{HELD}. Only an agent with the guard hook installed is checked." in page
+    assert ">Keep blocking<" not in page
 
 
-def test_the_keep_words_follow_the_hook(monkeypatch):
+def test_a_store_with_no_file_claims_no_state():
+    """A dict nobody saved has no copy for a hook to enforce: the card says so, never "held"."""
+    page = decide.render_page(decide.pending_decisions(_store()), token="t", cover="all")
+    assert "Changed: mcpgawk cannot say here which of its calls are blocked" in page
+    assert "Held" not in page and "still pass" not in page
+
+
+def test_the_keep_words_say_the_servers_state_again(changed_server, monkeypatch):
     from mcpgawk import status
-    from mcpgawk.status import KEEP_WORDS
-    monkeypatch.setattr(status, "hold_state_here", lambda: "none")
-    assert decide._keep_note() == KEEP_WORDS["none"]
-    monkeypatch.setattr(status, "hold_state_here", lambda: "all")
-    assert decide._keep_note() == KEEP_WORDS["all"]
-    assert "cannot call it" in KEEP_WORDS["all"]
-    assert "blocked" not in KEEP_WORDS["none"]
-    assert "No guard hook is installed here to hold it" in KEEP_WORDS["none"]
+    KEY = changed_server.add("six", "description")
+    monkeypatch.setenv("MCPGAWK_HISTORY", changed_server.path)
+    monkeypatch.setattr(status, "hold_cover_here", lambda: "none")
+    assert decide._keep_note(KEY) == ("Left waiting. Changed: none of its calls are blocked, no "
+                                      "guard hook is installed here.")
+    monkeypatch.setattr(status, "hold_cover_here", lambda: "all")
+    assert decide._keep_note(KEY) == f"Left waiting. {PARTLY}."
+    assert decide._keep_note("mcp:other") == "Left waiting.", "a server not waiting gets no state"
+    assert "cannot call it" not in decide._keep_note(KEY)
 
 
 # ── when the change was seen reaches the screen (audit 2026-11-10, item H) ───────────────────────

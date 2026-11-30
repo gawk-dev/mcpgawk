@@ -700,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
                       "[--strict|--no-strict] [--agent NAME] [--install|--remove]\n\n"
                       "Installs a Claude Code PreToolUse hook that checks every MCP tool call "
                       "against your approved baseline, locally. With --strict the hook also "
-                      "refuses calls to any server that has no baseline on this machine.")
+                      "blocks calls to any server that has no baseline on this machine.")
                 return 0
             print(status(override))
             print(f"  strict: {'on' if _strict_now() else 'off'}")
@@ -720,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
                 for line in _rewrite_hooked_agents():
                     print(line)
             print(f"  strict: {'on' if _strict_now() else 'off'}"
-                  + (" — a call to a server with no baseline on this machine is refused."
+                  + (" — a call to a server with no baseline on this machine is blocked."
                      if _strict_now() else ""))
             print("  Claude Code picks this up without a restart.")
             return 0

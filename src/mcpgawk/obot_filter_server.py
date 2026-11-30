@@ -67,7 +67,7 @@ def coverage_note(store_path: str | None = None) -> str:
     if server is None:
         return (f"{SERVER_NAME}: MCPGAWK_SERVER is not set, so every call passes UNEVALUATED. "
                 f"Obot does not tell a filter which server a call is headed for; set it to one of "
-                f"the {len(approved)} approved baselines ({', '.join(approved)}) and attach this "
+                f"the {len(approved)} servers on record here ({', '.join(approved)}) and attach this "
                 f"instance to that server with a server-name selector.")
     # Resolved through the VERDICT path's own lookup, never by membership in the key list. Store
     # keys are qualified (`mcp:vault-rag`), and the decision core resolves a bare name through the

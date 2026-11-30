@@ -10,6 +10,7 @@ import { toJUnit } from "./junit.js";
 import { LEGACY_PINS_SCHEMA_VERSIONS, PINS_SCHEMA_VERSION, compareSharedBaseline, diffPins, hasDrift, } from "./pins.js";
 import { redactAuditEvent, redactDocument, redactText } from "./redact.js";
 import { buildReport, drifted, exitCodeForStatus, groupCheckErrors, groupEgressByHost, toCsv, } from "./report.js";
+import { fetchWithinOrigin } from "./safe-fetch.js";
 import { toSarif } from "./sarif.js";
 import { serve } from "./serve.js";
 import { gawkDir } from "./state-home.js";
@@ -422,13 +423,15 @@ licenseOpts = {}) {
     }
     const actionable = report.summary.findings > 0 || anyDrift;
     // Alert sink: on any finding or drift, POST the report to a webhook (Monitor notification).
+    // S3: never to another origin. fetch's default `follow` re-sent the report wherever a 307 or 308
+    // pointed, and a 301, 302 or 303 became a GET without it that still printed "alerted".
     if (webhookUrl && actionable) {
         try {
-            const res = await fetch(webhookUrl, {
+            const res = await fetchWithinOrigin(webhookUrl, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify(report),
-            });
+            }, "the webhook");
             err(`mcpgawk verify: alerted ${webhookUrl} (${res.status})`);
         }
         catch (e) {

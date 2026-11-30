@@ -106,7 +106,7 @@ def test_the_spool_fold_reports_what_was_actually_seen():
     assert "12 MCP call(s) seen" in out
     assert "12 actually checked" in out
     assert "3 agent session(s)" in out
-    assert "1 denied" in out
+    assert "1 blocked" in out
     assert "2026-07-28T10:00:00Z" in out
 
 
@@ -119,8 +119,11 @@ def test_calls_the_guard_declined_to_check_are_never_counted_as_checked():
     assert "802 MCP call(s) seen" in out
     assert "802 MCP call(s) checked" not in out, "the total must never be presented as checked"
     assert "1 actually checked" in out
-    assert "801 call(s) NOT checked" in out
-    assert "mcpgawk scan" in out, "the gap must name the repair"
+    assert "801 call(s) NOT checked" in out and "They went through." in out
+    # The gap named "mcpgawk scan" as the repair for every one of them, from the count alone. The
+    # 0.1.95 walk found four causes on four surfaces for the same calls (W6): the line now says
+    # the cause the hook recorded on the rows (not_checked.py) and advises nothing it cannot know.
+    assert "mcpgawk scan" not in out
 
 
 def test_a_log_predating_the_distinction_says_so_rather_than_guessing():
@@ -134,10 +137,10 @@ def test_a_log_predating_the_distinction_says_so_rather_than_guessing():
 
 
 def test_zero_denials_is_stated_explicitly_not_omitted():
-    """'none denied' is information; a missing line is ambiguity."""
+    """'none blocked' is information; a missing line is ambiguity."""
     out = _render(activity={"calls": 5, "sessions": 1, "servers": 1,
                             "denied": 0, "last_seen": "2026-07-28T10:00:00Z"})
-    assert "none denied" in out
+    assert "none blocked" in out
 
 
 # --- what the checking is against -------------------------------------------------------------- #
@@ -291,51 +294,93 @@ def test_collect_reads_the_profile_the_rest_of_the_product_writes(tmp_path, monk
 _HOOKED = dict(hook_health={"claude-code": "ok"}, agents={"claude-code": 2})
 
 
-def test_a_queued_change_is_not_called_blocked():
-    out = _render(pending=["notes", "resend"], pending_keys=["mcp:notes", "mcp:resend"],
-                  pending_queued=["notes"], **_HOOKED)
-    assert "1 server(s) changed since their baseline —" in out, out
-    assert "held by the guard hook until you decide" in out, out
-    assert "calls still pass" in out and "notes" in out.split("calls still pass", 1)[1], out
+def _hold(key, blocked=(), passing=(), whole=None, unknown=None):
+    from mcpgawk import hold
+    return hold.Hold(key=key, blocked={t: hold.DESCRIPTION for t in blocked},
+                     passing=frozenset(passing), whole_server_cause=whole, unknown_cause=unknown)
 
 
-def test_without_a_split_every_pending_server_still_reads_blocked():
-    """Calling a blocked change harmless is the worse error: no split means blocked."""
+_THREE = dict(pending=["notes", "resend", "kite"],
+              pending_keys=["mcp:notes", "mcp:resend", "mcp:kite"],
+              pending_hold={"mcp:notes": _hold("mcp:notes", passing=["a", "b"]),
+                            "mcp:resend": _hold("mcp:resend", blocked=["a"], whole="origin"),
+                            "mcp:kite": _hold("mcp:kite", blocked=["a", "b"], passing=["c"])})
+
+
+def test_each_changed_server_says_its_own_state():
+    """One word over all of them was the defect (W1): the hook blocks per tool, so each server
+    carries one of the founder's three states (29 Nov 2026), and the count names each apart."""
+    out = _render(**_THREE, **_HOOKED)
+    assert ("3 server(s) changed since their baseline: 1 held, 1 with some tools blocked, "
+            "1 still passing.") in out, out
+    assert "notes: Changed, still passing" in out, out
+    assert "resend: Held: every call is blocked until you approve it" in out, out
+    assert "kite: Changed: 2 tools blocked, the rest still pass" in out, out
+    assert "A tool that is not in the approved baseline is blocked." in out, out
+    assert "held by the guard hook" not in out and "calls still pass until" not in out, out
+
+
+def test_without_an_answer_a_pending_server_is_said_as_not_known():
+    """No answer used to read "blocked", the safer error of two. It is neither now: a server the
+    one source did not place is never said to be held, and never said to be passing."""
     out = _render(pending=["resend"], pending_keys=["mcp:resend"], **_HOOKED)
-    assert "held by the guard hook" in out and "calls still pass" not in out
+    assert "resend: Changed: mcpgawk cannot say here which of its calls are blocked" in out, out
+    assert "Held" not in out and "still pass" not in out, out
+    out = _render(pending=["resend"], pending_keys=["mcp:resend"], pending_queued=["resend"],
+                  **_HOOKED)
+    assert "still pass" not in out, "the JSON face's list is not an answer the text may print"
 
 
-# ── held only where a hook holds it (0.1.90 walk, 2026-11-16) ─────────────────────────────────────
+# ── blocked only where a hook is installed (0.1.90 walk, 2026-11-16) ──────────────────────────────
 # `status` said "blocked until you decide" on a machine with no guard hook, where nothing blocks.
-def test_with_no_guard_hook_a_changed_server_is_said_not_held():
-    out = _render(pending=["notes"], pending_keys=["mcp:notes"],
-                  hook_health={"claude-code": "absent", "cursor": "absent"}, agents={"cursor": 1})
-    assert "blocked until" not in out and "held by" not in out, out
-    assert "not held: no guard hook is installed here; run `mcpgawk` to add it" in out, out
+_NO_HOOK = ("3 server(s) changed since their baseline: none of their calls are blocked, no guard "
+            "hook is installed here.")
 
 
-def test_a_broken_hook_holds_nothing():
-    out = _render(pending=["notes"], pending_keys=["mcp:notes"],
-                  hook_health={"claude-code": "broken"}, agents={"claude-code": 1})
-    assert "not held: no guard hook" in out, out
+def test_with_no_guard_hook_no_changed_server_is_said_to_be_held():
+    out = _render(**_THREE, hook_health={"claude-code": "absent", "cursor": "absent"},
+                  agents={"cursor": 1})
+    assert _NO_HOOK in out and "Run `mcpgawk` to add the guard hook." in out, out
+    assert "Held" not in out and "held" not in out and "still pass" not in out, out
+    assert "tools blocked" not in out and "not in the approved baseline is blocked" not in out, out
 
 
-def test_some_agents_hooked_says_where_it_holds():
-    out = _render(pending=["notes"], pending_keys=["mcp:notes"],
-                  hook_health={"claude-code": "ok", "cursor": "absent"},
+def test_a_broken_hook_blocks_nothing():
+    out = _render(**_THREE, hook_health={"claude-code": "broken"}, agents={"claude-code": 1})
+    assert _NO_HOOK in out and "Held" not in out, out
+
+
+def test_some_agents_hooked_says_where_it_is_checked():
+    out = _render(**_THREE, hook_health={"claude-code": "ok", "cursor": "absent"},
                   agents={"claude-code": 1, "cursor": 1})
-    assert "held where the guard hook is installed, until you decide" in out, out
+    assert ("1 still passing. Only an agent with the guard hook installed is checked.") in out, out
+    assert "resend: Held: every call is blocked until you approve it" in out, out
 
 
 def test_an_unreadable_hook_probe_claims_neither_way():
-    out = _render(pending=["notes"], pending_keys=["mcp:notes"], hook_health={})
-    assert "held where the guard hook is installed" in out, out
+    out = _render(**_THREE, hook_health={})
+    assert "Only an agent with the guard hook installed is checked." in out, out
+    assert "no guard hook is installed here" not in out, out
 
 
-def test_queued_keys_come_from_decides_own_rule():
-    from test_panel_next import _schema_only_store, _store
-    store = {"servers": {**_schema_only_store("notes"), **_store("gitnexus")}}
-    assert status.queued_keys(store) == {"mcp:notes"}
+def test_a_hook_in_another_agent_only_claims_no_state():
+    """The per-tool behaviour was measured through Claude Code's hook: with that one missing,
+    which calls another agent's hook blocks is not claimed."""
+    out = _render(**_THREE, hook_health={"claude-code": "absent", "cursor": "ok"},
+                  agents={"claude-code": 1, "cursor": 1})
+    assert "3 where mcpgawk cannot say which calls are blocked." in out, out
+    assert "Held" not in out and "still pass" not in out, out
+
+
+def test_queued_keys_come_from_the_one_answer(changed_server):
+    """The set whose calls all still pass is hold.py's (the hook's own predicates over the copy
+    it enforces), not a rule of status's or decide's. A store with no file is in neither set."""
+    key = changed_server.add("six", "optional-param")
+    changed_server.add("reworded", "description")
+    changed_server.add("unvouched", "optional-param", nobody_approved=True)
+    store = changed_server.load()
+    assert status.queued_keys(store, changed_server.path) == {key}
+    assert status.queued_keys(store) == set(), "no file, no answer"
 
 
 # ── what is true NOW, beside the lifetime count (audit 2026-11-10, item I) ───────────────────────
@@ -355,10 +400,16 @@ def test_status_shows_the_recent_unchecked_calls_and_where_they_went():
     assert "figma (12)" in out and "notes (3)" in out, out
 
 
-def test_the_unchecked_reason_names_the_common_case():
-    """Most defers are calls to a server never approved here, not a stale projection."""
+def test_the_unchecked_line_states_no_cause_of_its_own():
+    """This line said "a server not approved on this machine, or a baseline copy that was out of
+    date" of every unchecked call (W6, 0.1.95 walk: four surfaces, four causes). The cause is the
+    one the hook recorded on the rows (not_checked.py); a summary without a tally gets none."""
     out = _render(activity=_activity())
-    assert "not approved on this machine" in out, out
+    assert "200 call(s) NOT checked. They went through." in out, out
+    assert "not approved on this machine" not in out and "Run `mcpgawk scan`" not in out
+    told = dict(_activity(), not_checked={"all_words": "the log records no cause (200)"})
+    assert ("200 call(s) NOT checked: the log records no cause (200). They went through."
+            in _render(activity=told))
 
 
 def test_an_old_log_without_the_window_reads_as_before():

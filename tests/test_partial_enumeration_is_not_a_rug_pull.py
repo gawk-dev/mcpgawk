@@ -121,8 +121,8 @@ def test_the_screen_names_the_kind_that_changed_not_always_tools():
                        "approved": base, "history": [curr]}}
     html = panel.render_next({"store": {"servers": store}, "entries": {}, "monitor": {},
                               "verify_at": ""}, token="T")
-    assert "change to the resources it declares" in html, html[:500]
-    assert "to the tools it declares" not in html
+    assert "1 of the resources it declares changed, was added or was removed" in html, html[:500]
+    assert "of the tools it declares" not in html
 
 
 # ---- the WRITE side: gate the record, not just the comparison ----------------------------------

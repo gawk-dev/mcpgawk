@@ -18,6 +18,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .safe_http import open_within_origin
+
 SCHEME = "gawk.plane-request/1"
 #: How far the approver's clock and the plane's may differ before a signed call is refused.
 MAX_SKEW_S = 300
@@ -59,8 +61,11 @@ def call(plane: str, method: str, path: str, *, signer: Any, key_id: str,
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(plane.rstrip("/") + path, data=raw if body is not None else None,
                                  headers=headers, method=method.upper())
+    # S3: never to another origin. urllib followed a GET to any host with the signature headers,
+    # which a receiver could replay for MAX_SKEW_S. A refused redirect raises RedirectRefused (an
+    # OSError, not a PlaneError: the plane did not refuse anything); the CLI says it in words.
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:          # noqa: S310 - a plane the approver named
+        with open_within_origin(req, timeout=30, what="the plane") as resp:  # a plane the approver named
             status, reply = resp.status, resp.read(4 * 1024 * 1024)
     except urllib.error.HTTPError as exc:
         status, reply = exc.code, exc.read(65536)

@@ -117,66 +117,93 @@ def test_status_says_held_only_once_a_guard_hook_is_installed(tmp_path, monkeypa
                               capture_output=True, text=True, encoding="utf-8", timeout=120,
                               stdin=subprocess.DEVNULL)
 
+    # The words are hold.py's since F1 (29 Nov 2026): the founder's three states where a hook
+    # enforces them, and one plain sentence where none is installed. srv's only tool changed, so
+    # with a hook every call to it is blocked (and on a locked machine, for want of a signature).
+    no_hook = ("1 server(s) changed since their baseline: none of their calls are blocked, no "
+               "guard hook is installed here.")
     before = " ".join(run("status").stdout.split())
-    assert "changed since their baseline" in before, before
-    assert "blocked until" not in before and "held by" not in before, before
-    assert "not held: no guard hook is installed here" in before, before
+    assert no_hook in before, before
+    assert "blocked until" not in before and "Held" not in before and "held" not in before, before
 
     assert run("guard", "install").returncode == 0
     assert (home / ".claude" / "settings.json").is_file()
     cursor_only = " ".join(run("status").stdout.split())
-    assert "not held: no guard hook is installed here" in cursor_only, cursor_only
+    assert no_hook in cursor_only and "Held" not in cursor_only, cursor_only
 
     (home / ".claude.json").write_text(json.dumps(
         {"mcpServers": {"srv": {"command": "definitely-not-launched-mcp"}}}))
     both = " ".join(run("status").stdout.split())
-    assert "held where the guard hook is installed, until you decide" in both, both
-    assert "not held" not in both, both
+    assert ("1 server(s) changed since their baseline: 1 held. Only an agent with the guard hook "
+            "installed is checked.") in both, both
+    assert "srv: Held: every call is blocked until you approve it" in both, both
+    assert "A tool that is not in the approved baseline is blocked." in both, both
+    assert "no guard hook is installed here" not in both, both
 
 
-def test_approve_and_decide_help_say_held_where_the_hook_is():
+def test_approve_and_decide_help_claim_a_block_only_where_the_hook_is():
+    """Neither help text says a changed server is "held" (the hook blocks per tool, F1), and
+    neither claims a block on a machine with no hook."""
     subs = cli.build_parser()._subparsers._group_actions[0].choices
-    for name in ("approve", "decide"):
-        text = " ".join(subs[name].format_help().split())
-        assert "held where the guard hook is installed" in text, text
-        assert "calls are blocked" not in text and "keep blocking" not in text, text
+    approve = " ".join(subs["approve"].format_help().split())
+    assert "calls to it are blocked where the guard hook is installed" in approve, approve
+    decide_help = " ".join(subs["decide"].format_help().split())
+    assert "the page says which of its calls are blocked meanwhile" in decide_help, decide_help
+    for text in (approve, decide_help):
+        assert "held" not in text and "keep blocking" not in text, text
 
 
-@pytest.mark.parametrize("state", ["all", "some", "none"])
-def test_unsigned_and_held_change_words_follow_the_hook(state, monkeypatch):
+@pytest.mark.parametrize("state", ["all", "some", "none", "other"])
+def test_unsigned_words_follow_the_hook(state, monkeypatch):
+    """A call is "blocked", never "refused" (FOUNDER, 27 Nov 2026); and nothing is blocked where
+    no guard hook is installed."""
     from mcpgawk import status
-    monkeypatch.setattr(status, "hold_state_here", lambda: state)
-    refuse, hold = cli._refuse_words(), cli._hold_words()
+    monkeypatch.setattr(status, "hold_cover_here", lambda: state)
+    words = cli._unsigned_words()
     if state == "none":
-        assert "no guard hook is installed here to refuse calls" in refuse
-        assert hold.startswith("not held")
+        assert words.startswith("no call to them is blocked, because no guard hook is installed")
+    elif state == "other":
+        assert words == "mcpgawk cannot say here which calls to them are blocked"
     else:
-        assert "guard hook refuses" in refuse and "held" in hold and "not held" not in hold
-    assert "agent hook refuses" not in refuse and "blocked" not in hold
+        assert words.startswith("every call to them is blocked")
+        assert ("where the guard hook is installed" in words) == (state == "some")
+    assert "refuse" not in words and "held" not in words
 
 
-@pytest.mark.parametrize("state, want", [("none", "are not held: no guard hook is installed"),
-                                          ("all", "are held by the guard hook until you approve")])
-def test_a_change_that_changed_back_says_who_holds_it(state, want, monkeypatch, capsys):
-    """scan's "changed on <day> and changed back" line said "stay blocked until you approve"."""
+@pytest.mark.parametrize("state, want, never", [
+    ("none", "Changed: none of its calls are blocked, no guard hook is installed here.", "Held"),
+    ("all", "Held: every call is blocked until you approve it.", "no guard hook"),
+    ("other", "Changed: mcpgawk cannot say here which of its calls are blocked.", "Held")])
+def test_a_change_that_changed_back_says_what_the_hook_does(state, want, never, tmp_path,
+                                                           monkeypatch, capsys):
+    """scan's "changed on <day> and changed back" line said "stay blocked until you approve", then
+    "are held by the guard hook". It now prints the one sentence every page prints for that
+    server (hold.py): srv's only tool changed and changed back, so every call to it is blocked."""
     from mcpgawk import status
-    monkeypatch.setattr(status, "hold_state_here", lambda: state)
+    monkeypatch.setattr(history, "require_human_approval", lambda signer=None: None)
+    store = str(tmp_path / "history.json")
+    monkeypatch.setenv("MCPGAWK_HISTORY", store)
+    _pending_store(store)
+    history.record("mcp:srv", _rec("Read notes", "2026-11-03T00:00:00+00:00"), path=store,
+                   alias="srv")
+    monkeypatch.setattr(status, "hold_cover_here", lambda: state)
     report = drift.compare(_rec("Read notes", "2026-11-01T00:00:00+00:00"),
                            _rec("Read notes, and more", "2026-11-02T00:00:00+00:00"))
     cli._print_held_change("srv", "mcp:srv", {"measured_at": "2026-11-02"}, report)
     out = " ".join(capsys.readouterr().out.split())
-    assert want in out and "stay blocked" not in out, out
+    assert want in out and never not in out and "stay blocked" not in out, out
+    assert "are held" not in out and "not held" not in out, out
 
 
-def test_hold_state_is_judged_over_the_agents_present():
-    from mcpgawk.status import hold_state
-    assert hold_state({"claude-code": "ok", "cursor": "absent"}, ["cursor"]) == "none"
-    assert hold_state({"claude-code": "ok", "cursor": "absent"}, ["cursor", "claude-code"]) == "some"
-    assert hold_state({"claude-code": "ok"}, ["claude-code"]) == "all"
-    assert hold_state({"claude-code": "ok"}, []) == "all"
-    assert hold_state({"claude-code": "broken"}, ["claude-code"]) == "none"
-    assert hold_state({}, ["claude-code"]) == "some"
-    assert hold_state({"claude-code": "ok"}, None) == "some"
+def test_hook_cover_is_judged_over_the_agents_present():
+    from mcpgawk.status import hook_cover
+    assert hook_cover({"claude-code": "ok", "cursor": "absent"}, ["cursor"]) == "none"
+    assert hook_cover({"claude-code": "ok", "cursor": "absent"}, ["cursor", "claude-code"]) == "some"
+    assert hook_cover({"claude-code": "ok"}, ["claude-code"]) == "all"
+    assert hook_cover({"claude-code": "ok"}, []) == "all"
+    assert hook_cover({"claude-code": "broken"}, ["claude-code"]) == "none"
+    assert hook_cover({}, ["claude-code"]) == "some"
+    assert hook_cover({"claude-code": "ok"}, None) == "some"
 
 
 def test_bare_approve_lists_and_exits_like_approve_list(tmp_path, monkeypatch, capsys):

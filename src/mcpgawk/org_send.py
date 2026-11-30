@@ -100,12 +100,16 @@ def _save_state(doc: dict[str, Any]) -> None:
 
 
 def _post(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, Any]]:
-    """The one outbound call. Returns (status, parsed JSON object or {})."""
+    """The one outbound call. Returns (status, parsed JSON object or {}). S3: never to another
+    origin. urllib re-sent the organisation key and the machine token on the GET it made of a
+    301, 302 or 303 to any host; a refused redirect now raises (safe_http.RedirectRefused), which
+    `send` records as failed, never as the organisation's refusal."""
     import urllib.error
     import urllib.request
+    from .safe_http import open_within_origin
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:     # noqa: S310 - the anchor's plane, https or loopback
+        with open_within_origin(req, timeout=15, what="the organisation plane") as resp:  # the anchor's plane
             status, raw = resp.status, resp.read(65536)
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read(65536)

@@ -39,7 +39,7 @@ def test_the_card_is_static_and_token_free():
 
 def test_render_actually_places_the_card_on_the_hub():
     """A card that exists but is never rendered is the dead-code pattern; pin the call site."""
-    assert "_connect_card()" in inspect.getsource(panel.render)
+    assert "_connect_card()" in inspect.getsource(panel._render_stored)
 
 
 def test_the_setup_prompt_lets_the_agent_do_the_plumbing():

@@ -327,13 +327,23 @@ def reconcile_stale(*, path: str | None = None) -> int:
     return changed
 
 
+def is_help_run(run: Any) -> bool:
+    """A run that only printed its help (`scan --help`): it scanned and verified nothing."""
+    summary = getattr(run, "summary", None)
+    return isinstance(summary, dict) and bool(summary.get("help"))
+
+
+#: What a help run did, said wherever its row is listed (W20, 2026-11-27: five `scan --help` rows
+#: read "ok · fleet-wide", as if each had scanned the fleet).
+HELP_WORDS = "printed its help; nothing was scanned"
+
+
 def display_kind(run: Any) -> str:
     """What a run WAS, for any list a person reads. [FOUNDER 2026-09-25] D18: `scan --help` keeps
     its row — it exists to trace unattended callers (a334cca) — but it is labelled, never shown as
     a scan."""
     kind = getattr(run, "kind", "") or ""
-    summary = getattr(run, "summary", None)
-    return f"{kind} --help" if isinstance(summary, dict) and summary.get("help") else kind
+    return f"{kind} --help" if is_help_run(run) else kind
 
 
 def list_runs(*, kind: str | None = None, limit: int = 100, since: str | None = None,

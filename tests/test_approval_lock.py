@@ -319,15 +319,17 @@ def test_a_short_passphrase_is_refused_before_asking_again(tmp_path, store, anch
 
 
 @pytest.mark.parametrize("held, want, never", [
-    ("none", "no guard hook is installed here to refuse calls to them", "the guard hook refuses"),
-    ("all", "the guard hook refuses calls to them", "no guard hook is installed"),
+    ("none", "no call to them is blocked, because no guard hook is installed here",
+     "every call to them is blocked"),
+    ("all", "every call to them is blocked", "no guard hook is installed"),
 ])
-def test_lock_and_status_say_who_refuses_by_the_hook(tmp_path, anchor_dir, person, monkeypatch,
+def test_lock_and_status_say_what_is_blocked_by_the_hook(tmp_path, anchor_dir, person, monkeypatch,
                                                      capsys, held, want, never):
     """0.1.90 walk (2026-11-16): `approvals status` and `approvals lock` said "the agent hook
-    refuses calls to them" on a machine with no guard hook installed."""
+    refuses calls to them" on a machine with no guard hook installed. A call is "blocked", never
+    "refused" (FOUNDER, 27 Nov 2026): the words are hold.unsigned_words."""
     from mcpgawk import cli, status
-    monkeypatch.setattr(status, "hold_state_here", lambda: held)
+    monkeypatch.setattr(status, "hold_cover_here", lambda: held)
     store = str(tmp_path / "home" / ".mcpgawk" / "history.json")
     Path(store).parent.mkdir(parents=True)
     history.save({"servers": {
@@ -337,10 +339,12 @@ def test_lock_and_status_say_who_refuses_by_the_hook(tmp_path, anchor_dir, perso
     assert _cli_lock(store, monkeypatch, [PASS, PASS, PASS]) == 0
     lock_out = " ".join(capsys.readouterr().out.split())
     assert want in lock_out and never not in lock_out, lock_out
-    assert "agent hook refuses" not in lock_out
+    assert "refuses" not in lock_out and "are refused" not in lock_out, lock_out
+    assert "is blocked until you sign it" in lock_out, lock_out
     assert cli._dispatch(["approvals", "status"]) == 0
     st_out = " ".join(capsys.readouterr().out.split())
     assert "LOCKED" in st_out and want in st_out and never not in st_out, st_out
+    assert "refuse" not in st_out, st_out
 
 
 @pytest.mark.skipif(not hasattr(os, "fork") or sys.platform.startswith("win"), reason="POSIX pty")

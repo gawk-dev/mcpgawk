@@ -638,13 +638,26 @@ def detect_unscannable(home: Path | str | None = None,
     plat = platform if platform is not None else sys.platform
     found: list[dict[str, str]] = []
 
+    def _excluded(name: str) -> bool:
+        # Claude Code's caches spell a PLUGIN's server `plugin:<plugin>:<server>`; the fleet
+        # records it as the agent addresses it, `plugin_<plugin>_<server>` (see discover's plugin
+        # sweep). The same server was listed as account-hosted with "no local endpoint to scan"
+        # and, on /next, as configured and never measured (X16, 2026-11-27).
+        if not exclude:
+            return False
+        if name in exclude:
+            return True
+        if name.startswith("plugin:") and name.count(":") >= 2:
+            return "plugin_" + name[len("plugin:"):].replace(":", "_", 1) in exclude
+        return False
+
     cache = _read_config(home_path / ".claude" / "mcp-needs-auth-cache.json")
     # Claude Code's needs-auth cache names EVERY server that answered 401 — account-hosted
     # connectors AND servers configured in a local mcp.json. The configured ones are scannable
     # (they need a sign-in, which is a different row), so a caller that knows its fleet passes
     # those names and they are not claimed to run "in your Anthropic account".
     for name in sorted(cache or {}):
-        if exclude and str(name) in exclude:
+        if _excluded(str(name)):
             continue
         found.append({"name": str(name), "kind": "account-hosted",
                       "why": "runs in your Anthropic account — no local endpoint to scan"})
@@ -661,7 +674,7 @@ def detect_unscannable(home: Path | str | None = None,
     if isinstance(ever, list):
         for name in ever:
             n = str(name)
-            if n in seen or (exclude and n in exclude):
+            if n in seen or _excluded(n):
                 continue
             seen.add(n)
             found.append({"name": n, "kind": "account-hosted",

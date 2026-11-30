@@ -73,15 +73,22 @@ def test_the_trust_table_reads_windows_paths_with_backslashes(monkeypatch, tmp_p
 
 # --- W30: a claude.ai connector is named as one ------------------------------------------------
 
-def test_a_claude_ai_connector_is_named_as_one():
-    got = panel.uncovered_remedy("claude_ai_Google_Calendar", {})
-    assert got == ("a claude.ai connector: it runs in your Anthropic account, so it can be named "
-                   "but no scan can check it")
+def test_a_claude_ai_connector_is_given_no_cause_from_its_name():
+    """W30 worded a connector's unchecked calls from its name. Since W6 (0.1.95) the cause is the
+    one the hook recorded on the row (not_checked.py); a name alone gives none."""
+    from mcpgawk import not_checked
+    assert not hasattr(panel, "uncovered_remedy")
+    for name in ("claude_ai_Google_Calendar", "claude-in-chrome"):
+        assert not_checked.cause_words({"decision": "defer", "server": name}) == \
+            "the log records no cause"
 
 
-def test_other_unknown_names_keep_the_old_words():
-    got = panel.uncovered_remedy("claude-in-chrome", {})
-    assert got.startswith("not an MCP server entry on this machine")
+def test_a_row_the_hook_coded_says_that_cause_whatever_the_server_is_called():
+    from mcpgawk import not_checked
+    row = {"decision": "defer", "server": "claude_ai_Google_Calendar",
+           "reason_code": not_checked.NAME_ONLY}
+    assert not_checked.cause_words(row) == \
+        "you allowed the server by name only, so its tools are not checked"
 
 
 def test_the_prefix_matches_the_hook():

@@ -47,7 +47,7 @@ def test_a_completed_banner_carries_its_subject_and_its_time():
     html = _action_banner({"running": False, "label": "verify · vault-rag",
                            "message": "1 tool(s) with findings", "rows": [], "at": _now()})
     assert "verify · vault-rag" in html, html
-    assert "just now" in html or "m ago" in html, "no timestamp rendered"
+    assert "just now" in html or "min ago" in html, "no timestamp rendered"
 
 
 def test_a_stale_result_is_not_presented_as_the_current_state():
@@ -100,15 +100,17 @@ def test_the_post_action_redirect_anchors_at_the_result():
     assert 'id="action"' in text, "the anchor target does not exist in the page"
 
 
-def test_a_denied_server_stays_blocked_beyond_the_display_window():
-    """The Blocked TIER asked a 40-row display window, so a server the guard stopped 100 calls ago
-    silently lost the tier while the banner still announced it. Reproduced on the founder's fleet
-    2026-08-14: "Blocked → 0 of 17" beside 10 rendered deny chips."""
-    from mcpgawk.panel import _classify
+def test_a_blocked_call_is_remembered_beyond_the_display_window():
+    """Whether the guard blocked a call to a server asked a 40-row display window, so a server it
+    stopped 100 calls ago silently lost the fact while the banner still announced it. Reproduced
+    on the founder's fleet 2026-08-14: "Blocked → 0 of 17" beside 10 rendered deny chips. The
+    fact is read from the whole log (`denied_servers`). It is no longer a TIER (X5, 2026-11-27):
+    the tier is the server's state now, from the hold source."""
+    from mcpgawk.panel import _classify, had_blocked_call
 
     d = {"denied_servers": {"resend"}, "recent_calls": [], "findings": [], "pending": []}
-    assert _classify("resend", "mcp:resend", d) == "blocked"
-    assert _classify("other", "mcp:other", d) != "blocked"
+    assert had_blocked_call("resend", d) and not had_blocked_call("other", d)
+    assert _classify("resend", "mcp:resend", d) != "blocked", "a past blocked call is not a hold"
 
 
 def test_the_verify_step_never_counts_more_servers_than_exist():
@@ -487,33 +489,33 @@ def test_a_stale_monitor_row_is_history_not_coverage():
     assert '<span class="chip ok">checked</span>' in pane
 
 
-def test_schema_only_drift_never_renders_as_blocked():
+def test_schema_only_drift_never_renders_as_blocked(changed_server):
     """The hook denies by tool-name projection, so a schema-only change leaves every call
     passing — the Decisions chip said "Blocked" anyway (browserstack, live 2026-08-15).
-    Claiming enforcement that is not happening is the worst lie a security product renders."""
+    Claiming enforcement that is not happening is the worst lie a security product renders.
+    Since F1 (29 Nov 2026) the chip is hold.py's answer over the store on disk, in the founder's
+    words: two servers approved by a person, then one schema-only change and one added tool."""
     from mcpgawk import panel
 
-    store = {"servers": {
-        "mcp:schema-only": {
-            "aliases": ["schema-only"],
-            "approved": {"items": {"tool.a": "f1"}, "schemas": {"tool.a": "s1"}},
-            "history": [{"items": {"tool.a": "f1"}, "schemas": {"tool.a": "s2"}}]},
-        "mcp:tools-added": {
-            "aliases": ["tools-added"],
-            "approved": {"items": {"tool.a": "f1"}},
-            "history": [{"items": {"tool.a": "f1", "tool.evil": "f2"}}]},
-    }}
+    changed_server.add("schema-only", "optional-param")
+    changed_server.add("tools-added", "tool-added")
     html = panel.render(
-        {"entries": {}, "store": store, "pending": ["mcp:schema-only", "mcp:tools-added"],
+        {"entries": {}, "store": changed_server.load(), "store_path": changed_server.path,
+         "pending": ["mcp:schema-only", "mcp:tools-added"],
          "findings": [], "recent_calls": [], "hooks": {}, "adapters": {},
          "hook_health": {"claude-code": "ok"},
          "unscannable": [], "observed": {}},
         token="tok", action=None)
     import re as _re
     rows = {m.group(1): m.group(0) for m in
-            _re.finditer(r"<tr><td class=\"nm\">([\w-]+)</td>(?:(?!</tr>).)*</tr>", html, _re.S)}
-    assert "NOT blocked" in rows.get("schema-only", ""), "schema-only drift claimed enforcement"
-    assert ">Blocked<" in rows.get("tools-added", ""), "a genuinely blocked drift lost its chip"
+            _re.finditer(r"<tr><td class=\"nm\">([\w-]+)(?:<br>|</td>)(?:(?!</tr>).)*</tr>", html,
+                         _re.S)}
+    assert "Changed, still passing" in rows.get("schema-only", ""), \
+        "schema-only drift claimed enforcement"
+    assert "Held" not in rows.get("schema-only", "") and "tool blocked" not in rows["schema-only"]
+    assert "Changed: 1 tool blocked, the rest still pass" in rows.get("tools-added", ""), \
+        "a genuinely blocked drift lost its chip"
+    assert "export_all: not in the approved baseline" in rows["tools-added"]
 
 
 def test_gateway_setup_writes_configs_but_never_a_secret_and_never_twice(monkeypatch, tmp_path):
@@ -807,7 +809,7 @@ def test_a_run_whose_recorder_died_says_interrupted_not_running(monkeypatch):
     monkeypatch.setattr(panel, "verify_runs_dir", lambda: panel.Path("/nonexistent"))
 
     lines = panel.session_log_lines()
-    assert any("verify fleet · interrupted" in ln["text"] for ln in lines), lines
+    assert any("verify fleet-wide · interrupted" in ln["text"] for ln in lines), lines
 
     html = panel.render(
         {"entries": {}, "store": {"servers": {}}, "pending": [], "findings": [],

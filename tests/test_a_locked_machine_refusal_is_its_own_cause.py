@@ -46,5 +46,8 @@ def test_the_unreadable_variant_keeps_its_cause_and_sends_the_person_to_scan():
 def test_the_regime_sentence_says_when_the_machine_is_locked():
     f = {"agents": 1, "hooked": 1, "servers": 2, "baselined": 2, "not_checked": 0, "locked": True}
     s = panel.regime_sentence(f)
-    assert "This machine is locked: a server with no signed approval is refused entirely." in s, s
-    assert "locked" not in panel.regime_sentence({**f, "locked": False})
+    # A call is "blocked", never "refused" (FOUNDER, 27 Nov 2026; X4).
+    assert ("This machine is locked: every call to a server with no signed approval is "
+            "blocked.") in s, s
+    assert "refused" not in s, s
+    assert "machine is locked" not in panel.regime_sentence({**f, "locked": False})

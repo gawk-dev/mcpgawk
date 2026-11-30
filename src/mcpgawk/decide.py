@@ -46,11 +46,20 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 7717
 
 
-def pending_decisions(store: dict[str, Any]) -> list[dict[str, Any]]:
-    """One entry per server awaiting a human. Pure — no I/O, no clock, so it is directly testable
-    and the page cannot disagree with `mcpgawk status` about what is outstanding."""
+def pending_decisions(store: dict[str, Any],
+                      path: "str | os.PathLike | None" = None) -> list[dict[str, Any]]:
+    """One entry per server awaiting a human, so the page cannot disagree with `mcpgawk status`
+    about what is outstanding.
+
+    Each entry carries `hold`: what the guard hook does to that server's calls, from the ONE
+    answer every page reads (`hold.blocked_tools`, F1). `path` is the file `store` was loaded
+    from; the answer is read from the hook's copy beside it. With no `path` the store is not one
+    a hook reads, and `hold` says unknown: never blocked, never passing."""
+    from . import hold as _hold
+    pending = history.pending(store)
+    holds = _hold.for_keys(store, pending, path=path)
     out: list[dict[str, Any]] = []
-    for key in history.pending(store):
+    for key in pending:
         # The sighting to REVIEW, not merely the last: a change that reverted is still shown as the
         # change it was (history.sighting_to_review, the one rule pending() uses too).
         approved, latest = history.approved(store, key), history.sighting_to_review(store, key)
@@ -81,6 +90,7 @@ def pending_decisions(store: dict[str, Any]) -> list[dict[str, Any]]:
                          if u["record"] is not None else None}
                         for u in history.unshown_changes(store, key)],
             "hostile": list(report.hostile),
+            "hold": holds.get(key),
             # Sightings carry `measured_at`; `seen` is only in older test fixtures (audit
             # 2026-11-10, item H: this read `seen` alone, so it was always empty in real stores).
             "seen_at": latest.get("measured_at") or latest.get("seen") or "",
@@ -241,19 +251,6 @@ def _hint_row(report: drift.DriftReport, tool: str, mark: str = "") -> str:
             f'{_esc(report.hint_summary(tool))}</div>{body}</div>')
 
 
-def _blocks_calls(r: drift.DriftReport) -> bool:
-    """Does the guard REFUSE calls on this change, or only queue it? Every card used to say
-    "blocked", including a type change or a reworded parameter that the guard lets through while it
-    waits for sign-off (decision.py, FOUNDER 2026-08-15). Queue-only is claimed ONLY when the whole
-    change is schema/annotation movement with no permission growth; anything else keeps the
-    blocked wording, because calling a blocked change harmless is the worse error."""
-    if (r.unreadable or r.login_changed or r.transport_changed or r.protocol_changed
-            or r.added or r.changed or r.hostile):
-        return True
-    moved = r.schema_changed + r.annotation_changed
-    return not moved or any(r.permission_changes(k) for k in moved)
-
-
 def _unshown_block(unshown: Any) -> str:
     """The changes the diff above leaves out (history.unshown_changes), each with its sighting's own
     diff, or the plain fact that its text is gone. Empty when there are none."""
@@ -282,31 +279,41 @@ def _total_line(total: Any) -> str:
     return f'<p class="sub"><b>In total</b>, {_esc(words)}.</p>' if words else ""
 
 
-def _held_here() -> str:
-    """status.hold_state_here, never raising: a page that cannot tell claims only "where hooked"."""
+def _cover_here() -> str:
+    """status.hold_cover_here, never raising: a page that cannot tell claims only "where hooked"."""
     try:
-        from .status import hold_state_here
-        return hold_state_here()
+        from .status import hold_cover_here
+        return hold_cover_here()
     except Exception:                               # noqa: BLE001
         return "some"
 
 
-def _keep_note() -> str:
-    """What "keep" leaves behind, by whether a guard hook holds it here (status.KEEP_WORDS)."""
-    from .status import KEEP_WORDS
-    return KEEP_WORDS[_held_here()]
+def _keep_note(key: str = "") -> str:
+    """What "not yet" leaves behind for `key`: nothing changes, and its state is said again in
+    the same words the card used (hold.keep_words). A key that is not waiting gets no state."""
+    from . import hold as _hold
+    try:
+        path = history.default_path()
+        store = history.load_checked(path)[0]
+        if key not in history.pending(store):
+            return _hold.KEEP_PREFIX
+        return _hold.keep_words(_hold.for_keys(store, [key], path=path).get(key), _cover_here())
+    except Exception:                               # noqa: BLE001
+        return _hold.KEEP_PREFIX
 
 
 def render_page(items: list[dict[str, Any]], token: str, note: str = "",
                 gaps: dict[str, Any] | None = None, store_error: str | None = None,
-                held: str = "some") -> str:
+                cover: str = "some") -> str:
     """The whole UI. One file, no assets, no network — it must work on a machine with no internet
     and must never fetch anything, because a security tool that phones out to render itself is
     making a claim it cannot keep.
 
-    `held` is status.hold_state for this machine: a blocking change is said to be blocked only
-    where a guard hook can hold it (0.1.90 walk, 2026-11-16). The default claims no more than
-    "where the guard hook is installed"."""
+    `cover` is status.hold_cover for this machine. Each card says what the guard hook does to
+    that server's calls in the founder's words, from the entry's own `hold` (hold.py, F1): never
+    "held" where no hook is installed (0.1.90 walk, 2026-11-16), and never one word for a change
+    the hook judges tool by tool. The default claims no more than "where the hook is installed"."""
+    from . import hold as _hold
     if store_error:
         # Review H1, 2026-11-12: an unreadable store came back empty and this page said "Nothing is
         # waiting on you. Every server with a baseline still matches it." over a check that never
@@ -345,18 +352,12 @@ def render_page(items: list[dict[str, Any]], token: str, note: str = "",
         for it in items:
             r: drift.DriftReport = it["report"]
             danger = " danger" if it["hostile"] else ""
-            if _blocks_calls(r) and held == "all":
-                pill, gate = "blocked · waiting on you", "Your agents cannot call it until you decide."
-            elif _blocks_calls(r) and held == "none":
-                pill, gate = ("not held · waiting on you",
-                              ("No guard hook is installed here to hold it. Run "
-                               "<code>mcpgawk</code> to add it."))
-            elif _blocks_calls(r):
-                pill, gate = ("held where hooked · waiting on you",
-                              "Agents with the guard hook cannot call it until you decide.")
-            else:
-                pill, gate = ("queued · waiting on you",
-                              "Calls still go through; this waits for your sign-off.")
+            state = _hold.state_here(it.get("hold"), cover)
+            pill = "waiting on you"
+            gate = _esc(_hold.words_here(it.get("hold"), cover)) + "."
+            if state == _hold.NO_HOOK:
+                gate += " Run <code>mcpgawk</code> to add it."
+            keep = "Keep blocking" if state == _hold.HELD and cover == _hold.COVER_ALL else "Not yet"
             cards.append(f"""
 <section class="card{danger}">
   <div class="head">
@@ -372,12 +373,15 @@ def render_page(items: list[dict[str, Any]], token: str, note: str = "",
     <input type="hidden" name="token" value="{_esc(token)}">
     <input type="hidden" name="key" value="{_esc(it['key'])}">
     <input type="hidden" name="pin" value="{_esc(it.get('pin') or '')}">
-    <button name="action" value="keep" class="btn danger-btn">{"Keep blocking" if held == "all" else "Not yet"}</button>
+    <button name="action" value="keep" class="btn danger-btn">{keep}</button>
     <button name="action" value="approve" class="btn">Trust this change</button>
   </form>''') if token else
    '<p class="sub">Read-only view. Open the link printed in your terminal to decide.</p>'}
 </section>""")
-        body = "\n".join(cards)
+        # THE STANDING LINE, once over the list, where a hook is there to enforce it.
+        standing = ("" if cover == _hold.COVER_NONE else
+                    f'<p class="standing">{_esc(_hold.STANDING_LINE)}</p>')
+        body = standing + "\n".join(cards)
 
     msg = f'<div class="note">{_esc(note)}</div>' if note else ""
     return f"""<!doctype html><html><head><meta charset="utf-8">
@@ -401,6 +405,7 @@ padding:22px 24px;margin-bottom:18px}}
 .pill{{font-family:var(--mono);font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;
 padding:2px 8px;border-radius:99px;border:1px solid var(--bad);color:var(--bad)}}
 .sub{{color:var(--muted);font-size:15px;margin:6px 0 16px}}
+.standing{{color:var(--muted);font-size:14px;margin:0 0 14px}}
 .ev{{border-top:1px solid var(--rule);padding:12px 0}}
 .lbl{{font-family:var(--mono);font-size:12.5px}}
 .ev.danger .lbl{{color:var(--bad)}}
@@ -519,9 +524,9 @@ h1{{font-size:19px;margin:0 0 8px}} p{{margin:0;color:#5C6068}}
         server = self._decide_server()
         shown = (server.token
                  if secrets.compare_digest((q.get("t") or [""])[0], server.token) else "")
-        self._send(200, render_page(pending_decisions(store), shown,
+        self._send(200, render_page(pending_decisions(store, history.default_path()), shown,
                                     getattr(self.server, "note", ""), uncovered(store),
-                                    store_error=store_error, held=_held_here()))
+                                    store_error=store_error, cover=_cover_here()))
 
     def do_POST(self) -> None:              # noqa: N802
         if self._foreign():
@@ -545,7 +550,7 @@ h1{{font-size:19px;margin:0 0 8px}} p{{margin:0;color:#5C6068}}
         if action == "approve" and key:
             note = _approve_reviewed(key, form.get("pin", ""), self._decide_server().signer)
         elif action == "keep":
-            note = _keep_note()
+            note = _keep_note(key)
         self._decide_server().note = note
         # Carry the token back: without it the human lands on the read view and the remaining
         # decisions become unclickable after the first approval.

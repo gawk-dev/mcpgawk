@@ -98,3 +98,120 @@ def test_blocked_calls_older_than_the_rows_read_are_said_not_guessed():
     s = panel._blocked_count_sentence([{"code": decision.REASON_TOOL_CHANGED}], total=4)
     assert s == ("4 blocked: 1 because a tool changed or appeared since its baseline · "
                  "3 older than the rows this page reads"), s
+
+
+# --- W2 (release walk 2026-11-27): the count and the table are one answer ---------------------- #
+#
+# Activity read "17 blocked: 10 because this machine is locked · 2 with no cause recorded · 5 older
+# than the rows this page reads" and, directly under it, "No call in this log was blocked". The
+# count covered every server; the table and the all-clear looked at fleet servers only. One
+# function now returns both, so the tests below render the page from a temp home and compare the
+# sentence with the table under it.
+
+_ALL_CLEAR = "No call in this log was blocked"
+
+
+def _row(server: str, tool: str, decision_: str, ts: str | None = None, **more) -> dict:
+    import time
+    return {"ts": ts or time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z", "session": "s",
+            "server": server, "tool": tool, "decision": decision_, "basis": "declared",
+            "adapter": "claude-code", **more}
+
+
+@pytest.fixture
+def activity(request, tmp_path, monkeypatch):
+    """Render the panel from a temp home whose fleet is one server, `notes`, and whose call log is
+    the rows given (oldest first). Returns (the count sentence, the blocked-calls table)."""
+    import json
+
+    home = request.getfixturevalue("_never_the_real_agent_configs")
+    if home is None:
+        pytest.skip("needs the temp home")
+    cfg = home / ".cursor" / "mcp.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({"mcpServers": {
+        "notes": {"command": "/nonexistent/notes-binary", "args": []}}}), encoding="utf-8")
+    target = str(tmp_path / "calls.jsonl")
+    monkeypatch.setenv(spool.SPOOL_ENV, target)
+    monkeypatch.setenv("MCPGAWK_HISTORY", str(tmp_path / "history.json"))
+    monkeypatch.setenv("MCPGAWK_RUNS", str(tmp_path / "runs.db"))
+    monkeypatch.setenv("GAWK_BEHAVIOUR_PROFILE", str(tmp_path / "behaviour.json"))
+    monkeypatch.setenv("MCPGAWK_NO_UPDATE_CHECK", "1")
+
+    def _render(rows: list[dict]) -> tuple[str, str]:
+        with open(target, "a", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        page = panel.render(panel.collect(), token="T")
+        sentence = re.search(r"(\d+ blocked.*?)</span>", page[page.index("<h1>Activity</h1>"):], re.S)
+        assert sentence, "the Activity count sentence did not render"
+        table = page[page.index("Needs your attention"):page.index("The full record")]
+        return re.sub(r"\s+", " ", sentence.group(1)), table
+
+    return _render
+
+
+def _blocked_calls_listed(table: str) -> int:
+    """How many blocked calls the table accounts for: one per row, or the row's ×N."""
+    total = 0
+    for tr in re.findall(r"<tr><td class=\"dim\">.*?</tr>", table, re.S):
+        if 'chip bad">blocked<' not in tr:
+            continue
+        rep = re.search(r"×(\d+) identical", tr)
+        total += int(rep.group(1)) if rep else 1
+    return total
+
+
+def test_a_blocked_call_to_a_server_outside_the_fleet_is_counted_and_listed(activity):
+    sentence, table = activity([
+        _row("notes", "get_note", "allow"),
+        _row("not-in-fleet", "export_all", "deny", reason="r",
+             reason_code=decision.REASON_NO_BASELINE_STRICT)])
+    assert sentence.startswith("1 blocked:"), sentence
+    assert _blocked_calls_listed(table) == 1, table
+    assert "not-in-fleet.export_all" in table
+    assert "not in your current fleet" in table, "the row does not say the server is outside the fleet"
+    assert _ALL_CLEAR not in table, "an all-clear under a count of 1 blocked"
+
+
+def test_the_count_and_the_table_agree_across_repeats_and_servers(activity):
+    sentence, table = activity([
+        _row("notes", "a", "deny", reason="r", reason_code=decision.REASON_TOOL_CHANGED),
+        _row("notes", "a", "deny", reason="r", reason_code=decision.REASON_TOOL_CHANGED),
+        _row("not-in-fleet", "x", "deny", reason="r", reason_code=decision.REASON_NO_BASELINE_STRICT),
+        _row("notes", "b", "allow"), _row("not-in-fleet", "y", "defer")])
+    assert int(sentence.split(" ", 1)[0]) == 3, sentence
+    assert _blocked_calls_listed(table) == 3, table
+    assert _ALL_CLEAR not in table
+
+
+def test_the_all_clear_renders_when_nothing_was_blocked(activity):
+    sentence, table = activity([_row("notes", "get_note", "allow"),
+                                _row("not-in-fleet", "y", "defer")])
+    assert sentence == "0 blocked", sentence
+    assert _blocked_calls_listed(table) == 0
+    assert _ALL_CLEAR in table
+
+
+def test_a_blocked_call_before_the_charts_window_is_listed_and_withholds_the_all_clear(activity):
+    """The count's window is the chart's 14 days. A blocked call from before it is still a blocked
+    call in this log: "0 blocked" over "No call in this log was blocked" would be false."""
+    sentence, table = activity([
+        _row("notes", "old_tool", "deny", ts="2026-01-05T09:00:00Z", reason="r",
+             reason_code=decision.REASON_TOOL_CHANGED),
+        _row("notes", "get_note", "allow")])
+    assert sentence.startswith("0 blocked") and "1 more before" in sentence, sentence
+    assert _blocked_calls_listed(table) == 1 and "notes.old_tool" in table, table
+    assert _ALL_CLEAR not in table
+
+
+def test_a_count_larger_than_the_rows_read_withholds_the_all_clear(activity):
+    """The page reads the newest 2,000 rows; the chart counts further back. A blocked call the
+    chart counted and the page did not read is said to be unread, never passed off as none."""
+    sentence, table = activity(
+        [_row("notes", "deep", "deny", reason="r", reason_code=decision.REASON_TOOL_CHANGED)]
+        + [_row("notes", "get_note", "allow") for _ in range(2001)])
+    assert sentence == "1 blocked: 1 older than the rows this page reads", sentence
+    assert _blocked_calls_listed(table) == 0
+    assert _ALL_CLEAR not in table, "an all-clear under a count the page could not list"
+    assert "older than the rows this page reads" in table, "the empty table does not say why"

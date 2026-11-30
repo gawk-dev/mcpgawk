@@ -31,9 +31,14 @@ import re
 import os
 import pathlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
+
+if TYPE_CHECKING:                     # `_ago`'s annotation only; every runtime use imports locally
+    from datetime import datetime
 
 from . import dxt, state_home
+from . import not_checked
+from .outcome import ALLOWED, BLOCKED, NOT_CHECKED, _OUTCOME_WORDS, outcome_word  # noqa: F401
 
 TABS = ("fleet", "runtime", "evidence", "decisions")
 
@@ -143,7 +148,15 @@ def collect() -> dict[str, Any]:
         # fired and the error tile never appeared. The reason has to travel WITH the result.
         store, load_error = history.load_checked(history.default_path())
         data["store"] = store
+        data["store_path"] = str(history.default_path())
         data["pending"] = history.pending(store)
+        # What the guard hook does to each changed server's calls, read ONCE per refresh from the
+        # hook's copy beside the store (hold.py, F1): every tab words a changed server from this.
+        try:
+            from . import hold as _hold
+            data["holds"] = _hold.for_keys(store, data["pending"], path=data["store_path"])
+        except Exception:                          # noqa: BLE001 - no answer is said as not known
+            data["holds"] = {}
         if load_error:
             data["errors"]["baseline"] = load_error
         # What the hook will do with a call, by its own rules: status's facts, so the Agents tab
@@ -156,6 +169,14 @@ def collect() -> dict[str, Any]:
                                             store_path=history.default_path())
         except Exception as exc:                   # noqa: BLE001 - said, never a plausible answer
             data["runtime"] = {"facts_error": type(exc).__name__}
+        # claude.ai connectors per agent, as status counts them (W5: the Agents tab passed 0, so
+        # an agent with only connectors had no row and the connector sentence could never show).
+        try:
+            from . import status as _status
+            data["connectors"] = _status.account_connectors(
+                exclude={str(k) for k in (data.get("entries") or {})})
+        except Exception:                          # noqa: BLE001 - no count, never a made-up one
+            data["connectors"] = {}
     except Exception as exc:                       # noqa: BLE001
         data["store"], data["pending"] = {"servers": {}}, []
         data["errors"]["baseline"] = f"{type(exc).__name__}: {exc}"
@@ -177,17 +198,10 @@ def collect() -> dict[str, Any]:
                                       f"would NOT be named")
 
     try:
-        data["activity"] = spool.summarise()
+        # The whole log, as `status` counts it (status.log_activity): never the reader's cap.
+        from . import status as _status_log
+        data["activity"] = _status_log.log_activity()
         data["recent_calls"] = spool.read(limit=40)
-        # How many of the DECLINED calls went to a capability no scan can baseline (a browser
-        # host)? "Run a scan" is the wrong advice for those, and on this machine they were
-        # 1,323 of 1,933 (2026-09-03). Same window as `summarise`.
-        _unsc = {str(u.get("name")) for u in (data.get("unscannable") or [])
-                 if isinstance(u, dict)}
-        if _unsc and isinstance(data["activity"], dict):
-            data["activity"]["deferred_unscannable"] = sum(
-                1 for r in spool.read(limit=5000)
-                if r.get("decision") == "defer" and str(r.get("server")) in _unsc)
         # DENIALS ARE NOT A RECENT-EVENTS QUESTION. `recent_calls` is a 40-row display window, and
         # classification used it — so a server the guard blocked 100 calls ago silently lost its
         # "Blocked" tier while the banner (which reads full state) still said a server was blocked
@@ -196,7 +210,9 @@ def collect() -> dict[str, Any]:
         # ONE wide read, shared by everything that needs more than the display tile. It used to be
         # two separate scans of the same file; `read` returns most-recent-first, so the narrower
         # windows are slices of the wide one and stay exactly what they were.
-        _wide = spool.read(limit=5000)
+        # THE WHOLE LOG, not its newest 5,000 rows: the agent map printed that cap's share as
+        # each agent's calls, with no window said (X17, 2026-11-27).
+        _wide = spool.read(limit=_status_log.WHOLE_LOG)
         data["denied_servers"] = {r.get("server") for r in _wide
                                   if r.get("decision") == "deny" and r.get("server")}
         # A wider window than the recent-calls tile: sessions are the unit an operator reviews
@@ -206,6 +222,11 @@ def collect() -> dict[str, Any]:
         # went quiet last week is still a pair the operator governs, and a narrow window would
         # drop it from the fleet entirely rather than show it as idle.
         data["fleet_calls"] = _wide
+        # WHY the calls that were not checked were not: the causes the hook recorded on those
+        # rows, tallied beside the counts (not_checked.py; one source for every tab, W6).
+        if isinstance(data["activity"], dict):
+            data["activity"]["not_checked"] = not_checked.summary(
+                _wide, data["activity"].get("window_days") or 7)
     except Exception as exc:                       # noqa: BLE001
         data["activity"], data["recent_calls"] = None, []
         data["denied_servers"] = set()
@@ -233,8 +254,13 @@ def collect() -> dict[str, Any]:
 
     try:
         data["runs"] = runlog.list_runs(limit=12)
+        # The newest verify RUN, from the same registry Evidence lists: the header and /next say
+        # when it ran and how it ended, so it matches a listed row (W20, 2026-11-27).
+        _v = runlog.list_runs(kind="verify", limit=1)
+        data["last_verify_run"] = _v[0] if _v else None
     except Exception as exc:                       # noqa: BLE001
         data["runs"] = []
+        data["last_verify_run"] = None
         data["errors"]["runs"] = f"{type(exc).__name__}: {exc}"
 
     data["observed"] = {}
@@ -252,6 +278,17 @@ def collect() -> dict[str, Any]:
             data["verified_runs"] = _doc.get("verified") or {}
     except Exception as exc:                       # noqa: BLE001
         data["errors"]["observed"] = f"{type(exc).__name__}: {exc}"
+
+    # ONE RECORD, ONE WATCH STATE (X14, 2026-11-27). The profile and the verify report key a
+    # server by the config name the run used; a record answering to two names (kite, kite#2)
+    # read "5 watched · proxy" under one and "0 · none" under the other. Each name of a record
+    # that has no entry of its own is given the record's, when its names agree on one.
+    try:
+        _st_names = _dict_at(data, "store", {"servers": {}}).get("servers") or {}
+        for _field in ("verified_runs", "observed"):
+            data[_field] = _spread_by_record(data.get(_field) or {}, _st_names)
+    except Exception:                              # noqa: BLE001 — the per-name reads still stand
+        pass
 
     #: The last verify's FULL report — the findings themselves, not a count of them. Kept so the
     #: rest of the panel can respond to a verify at all; before this the convictions lived only in
@@ -405,6 +442,11 @@ def _agent_rows(d: dict[str, Any]) -> list[tuple[str, str, str, int, str]]:
         if isinstance(entry, dict):
             for c in entry.get("_clients") or []:
                 counts[str(c)] = counts.get(str(c), 0) + 1
+    # An agent with only claude.ai connectors has a row too, as in `mcpgawk status` (W5).
+    connectors = {str(c): n for c, n in (d.get("connectors") or {}).items()
+                  if isinstance(n, int) and n > 0} if isinstance(d.get("connectors"), dict) else {}
+    for c in connectors:
+        counts.setdefault(c, 0)
 
     rows = []
     for client, n in sorted(counts.items(), key=lambda kv: -kv[1]):
@@ -420,68 +462,17 @@ def _agent_rows(d: dict[str, Any]) -> list[tuple[str, str, str, int, str]]:
                 # the screen a beta tester screenshots. `_activity_headline` had already been fixed
                 # for exactly this and its docstring says so; the Agents tab kept the old claim.
                 #
-                # The counts are MACHINE-WIDE — the spool records no per-client breakdown — so the
-                # wording says "on this machine" rather than implying it measured this agent.
-                act = _dict_at(d, "activity")
-                seen = act.get("calls") or 0
-                checked, deferred = act.get("checked"), act.get("deferred") or 0
-                # NOT CHECKING AGAINST A BASELINE (2026-11-27): spool counts a HELD call as checked,
-                # so with nothing approved this row read "every MCP call checked against your
-                # baseline (5 on this machine)" for five calls held for want of one. Where the hook
-                # is not checking against approvals, the row says what it does (status.on_words).
+                # THE CALL COUNTS ARE MACHINE-WIDE, said ONCE above the table (`agents_call_words`):
+                # this row repeated "74 of 1312" on every hooked agent, Cursor and Codex included
+                # (W14, 2026-11-27). The row says what the hook does for THIS agent.
                 rt = d.get("runtime")
                 words = None
                 if isinstance(rt, dict):
-                    from .status import on_words
-                    words = on_words(mode=rt.get("machine_mode"), mode_why=rt.get("machine_mode_why"),
-                                     servers=n, connectors=0, approved=rt.get("usable_total") or 0,
-                                     by_name=rt.get("name_only_total") or 0,
-                                     error=rt.get("facts_error"), copy=rt.get("copy_problem"),
-                                     org_untrusted=rt.get("org_untrusted"),
-                                     builtins=client == "claude-code")
-                if words and not words.startswith("every call to an MCP server checked"):
-                    det = ("hook installed — " + words.removeprefix("hook running; ")
-                           + (f" ({seen} MCP call(s) seen on this machine)" if seen else ""))
-                elif checked is None:
-                    det = "hook installed — this log does not record how many calls were checked"
-                elif not seen:
-                    det = "hook installed — no MCP calls seen yet, so nothing has been checked"
-                elif deferred:
-                    # THE WINDOW, NOT THE LIFETIME. This read "113 of 2206 call(s) were checked"
-                    # — six weeks of history, in which every kite deferral happened in July and
-                    # kite has been checked since 9 August. What a person needs is what is true
-                    # now, and WHICH servers are uncovered (founder, 2026-09-08).
-                    _wd = act.get("window_days") or 7
-                    _wc, _wk = act.get("window_calls"), act.get("window_checked")
-                    _wdef = act.get("window_deferred") or 0
-                    _who = [str(x) for x in (act.get("window_deferred_servers") or [])][:3]
-                    if _wc is None or _wk is None:
-                        det = (f"hook installed — on this machine {checked} of {seen} call(s) were "
-                               f"checked; {deferred} were NOT — no or stale baseline, or a "
-                               f"capability no scan can reach (a browser host).")
-                    elif not _wc:
-                        det = (f"hook installed — no MCP calls in the last {_wd} days "
-                               f"({checked} of {seen} checked since {_esc(str(act.get('first_seen') or '')[:10])})")
-                    elif not _wdef:
-                        det = (f"every MCP call checked against your baseline "
-                               f"({_wk} in the last {_wd} days on this machine)")
-                    else:
-                        # ONE GROUP PER REASON. The single list read as one problem; it was two.
-                        _groups = uncovered_reasons(d, act.get("window_deferred_by_server") or {})
-                        _bits = []
-                        for _g in _groups[:3]:
-                            _bits.append(f"{_g['calls']} to {_g['server']} ({_g['why']})")
-                        det = (f"hook installed — in the last {_wd} days {_wk} of {_wc} call(s) on "
-                               f"this machine were checked. {_wdef} were NOT"
-                               + (": " + "; ".join(_bits) if _bits else
-                                  (f", all to {', '.join(_who)}" if _who else ""))
-                               # Said of THESE calls, never as the rule: since W1 class G a server
-                               # no person approved is HELD, so "a server with no baseline is let
-                               # through" stopped being true (status.on_words, 2026-11-27).
-                               + ". Those calls were let through unchecked.")
-                else:
-                    det = (f"every MCP call checked against your baseline "
-                           f"({checked} on this machine)")
+                    from . import status as _status
+                    words = _status.hook_words(client, servers=n,
+                                               connectors=connectors.get(client, 0), facts=rt)
+                det = ("hook installed — " + words.removeprefix("hook running; ") if words
+                       else "hook installed")
                 rows.append((client, label, "on", n, det))
             else:
                 rows.append((client, label, "off", n,
@@ -490,6 +481,80 @@ def _agent_rows(d: dict[str, Any]) -> list[tuple[str, str, str, int, str]]:
             why = (d.get("no_hook") or {}).get(client, "no pre-execution hook point")
             rows.append((client, label, "none", n, why))
     return rows
+
+
+def agents_call_words(d: dict[str, Any]) -> str:
+    """The call log's counts for every agent on this machine together, said once on the Agents
+    tab. MACHINE-WIDE: the counts are not split by agent, so they are never printed on an
+    agent's row (W14). Never claims a call was checked that the log does not count as checked."""
+    act = _dict_at(d, "activity")
+    seen = act.get("calls") or 0
+    checked, deferred = act.get("checked"), act.get("deferred") or 0
+    # NOT CHECKING AGAINST A BASELINE (2026-11-27): spool counts a HELD call as checked,
+    # so with nothing approved this row read "every MCP call checked against your
+    # baseline (5 on this machine)" for five calls held for want of one. Where the hook
+    # is not checking against approvals, the row says what it does (status.on_words).
+    # WHAT THE HOOK DOES is always said, in status's own words through status's own
+    # function (W5, 0.1.95 walk: with a server approved this row dropped them, so "N
+    # server(s) allowed by name pass, their tools not checked" was in `mcpgawk status`
+    # and missing here, beside a cause this tab had worked out for itself).
+    nc = _not_checked_summary(d)
+    if checked is None:
+        log = "this log does not record how many calls were checked"
+    elif not seen:
+        log = "no MCP calls seen yet, so nothing has been checked"
+    elif deferred:
+        # THE WINDOW, NOT THE LIFETIME. This read "113 of 2206 call(s) were checked"
+        # — six weeks of history, in which every kite deferral happened in July and
+        # kite has been checked since 9 August. What a person needs is what is true
+        # now, and WHICH servers are uncovered (founder, 2026-09-08).
+        _wd = act.get("window_days") or 7
+        _wc, _wk = act.get("window_calls"), act.get("window_checked")
+        _wdef = act.get("window_deferred") or 0
+        _who = [str(x) for x in (act.get("window_deferred_servers") or [])][:3]
+        if _wc is None or _wk is None:
+            _why = nc.get("all_words") or ""
+            log = (f"on this machine {checked} of {seen} call(s) were checked; "
+                   f"{deferred} were NOT" + (f": {_why}" if _why else ""))
+        elif not _wc:
+            log = (f"no MCP calls in the last {_wd} days "
+                   f"({checked} of {seen} checked since {str(act.get('first_seen') or '')[:10]})")
+        elif not _wdef:
+            log = (f"every MCP call checked against your baseline "
+                   f"({_wk} in the last {_wd} days on this machine)")
+        else:
+            # ONE LINE PER SERVER, each with the cause the hook RECORDED for its calls
+            # (not_checked.py). This tab used to work a cause out from the server's
+            # name and today's configs: "no config on this machine declares it, so
+            # nothing can measure it" for calls the hook had passed by name (W6).
+            _bits = not_checked.server_lines(nc.get("window_by_server"), top=3)
+            log = (f"in the last {_wd} days {_wk} of {_wc} call(s) on "
+                   f"this machine were checked. {_wdef} were NOT"
+                   + (": " + "; ".join(_bits) if _bits else
+                      (f", all to {', '.join(_who)}" if _who else ""))
+                   # Said of THESE calls, never as the rule: since W1 class G a server
+                   # no person approved is blocked, so "a server with no baseline is
+                   # let through" stopped being true (status.on_words, 2026-11-27).
+                   + ". Those calls were let through unchecked.")
+    else:
+        log = (f"every MCP call checked against your baseline "
+               f"({checked} on this machine)")
+    # spool counts a BLOCKED call as checked, so where no hooked agent's hook is checking against
+    # approvals "every MCP call checked against your baseline" would be false (2026-11-27): only
+    # the count is said. The agents' rows say what their hook does (status.hook_words).
+    rt = d.get("runtime")
+    if log.startswith("every MCP call checked") and isinstance(rt, dict):
+        from . import status as _status
+        hooked = [c for c in (d.get("hooks") or {}) if (d.get("hooks") or {}).get(c)
+                  and c in (d.get("adapters") or {})]
+        _n = {c: sum(1 for e in (d.get("entries") or {}).values()
+                     if isinstance(e, dict) and c in (e.get("_clients") or [])) for c in hooked}
+        if not any(str(_status.hook_words(
+                c, servers=_n[c], facts=rt,
+                connectors=_n_conn if isinstance(_n_conn := _dict_at(d, "connectors").get(c), int) else 0) or "")
+                   .startswith("every call to an MCP server checked") for c in hooked):
+            log = f"{count_noun(int(seen), 'MCP call')} seen on this machine"
+    return log
 
 
 #: The severity vocabulary — FOUR tiers, fixed, used everywhere including the sort order and the
@@ -508,13 +573,23 @@ def _agent_rows(d: dict[str, Any]) -> list[tuple[str, str, str, int, str]]:
 #: SAFE segment. A server we convicted is not at its baseline; it is the most important thing on
 #: the page.
 TIERS = (
-    ("blocked", "Blocked", "a call was denied — the guard stopped something"),
+    # HELD, FROM THE HOLD SOURCE (hold.py), in its word. This tier was "Blocked: a call was
+    # blocked", read from the call log: it listed a server for one blocked call in its past and
+    # took a changed server out of Changed for the same reason, so neither filter showed what
+    # status prints (X5, 2026-11-27). The id stays "blocked" for the Held filter's links and the
+    # row's own chip; /api/state and status --json give such a record tier "changed" with its
+    # `hold` state (shown_tier), because Held is a count of the Changed servers.
+    ("blocked", "Held", "changed since its baseline, and every call is blocked until you "
+                        "approve it"),
     # APPEARED: in an agent config since `approve --fleet`, never approved by anyone. The scan has
     # named these since 0.1.68; the panel counted them as Unverified (or, held, nowhere) until
     # 2026-10-05, so one HOME read "1 appeared" in the terminal and nothing at all here.
     ("appeared", "Appeared", "in an agent config since your fleet approval — named, not trusted; "
                              "nothing you approved to check its calls against"),
-    ("changed", "Changed", "moved off its baseline; held where the guard hook is installed"),
+    # CHANGED COUNTS EVERY CHANGED SERVER, the held ones included (X5): status's "N server(s)
+    # changed since their baseline" is this chip's number, and Held is a count of them.
+    ("changed", "Changed", "changed since its baseline and waiting on your decision; Decisions "
+                           "says which of its calls are blocked"),
     # "With findings", not "Findings": every tier counts SERVERS, and the Findings tab's badge
     # counts FINDINGS. One page read "5 Findings" in the radar and "6" on the Findings tab —
     # the same word, two units (live 2026-09-03). The label now carries its unit.
@@ -549,17 +624,12 @@ _HELD_GONE = "appeared, then removed from every config — never approved"
 
 def _classify(name: str, key: str | None, d: dict) -> str:
     """One server's tier. Ordered worst-first: the first thing that is true wins."""
-    # BOTH universes. `denied_servers` is the full session history (added 2026-08-14 because the
-    # 40-row display window silently dropped the tier); `recent_calls` is that window, and callers
-    # that build `d` themselves may supply only it. Asking either keeps both correct — a deny is a
-    # deny whenever it happened.
-    if name in (d.get("denied_servers") or set()) or any(
-            c.get("decision") == "deny" for c in (d.get("recent_calls") or [])
-            if c.get("server") == name):
-        return "blocked"
+    # A BLOCKED CALL IN THE LOG IS NOT A TIER (X5): it is a fact about a call, which Today's row
+    # and the agent map still state (`had_blocked_call`). The tier says what is true of the
+    # server NOW, and "held" comes from the one hold source below.
     # APPEARED outranks everything a baseline answers: there is no approved surface to have
     # changed from, and a finding on a server nobody accepted is still, first, a server nobody
-    # accepted. A strict-mode deny keeps "blocked" above — and Today says "appeared" in its why.
+    # accepted.
     # DELIBERATELY ABOVE "changed", including the one case where it costs a count: a config entry
     # now pointing at a target the fleet never approved, reaching a server identity that HAS a
     # baseline and has drifted from it. That server is pending AND appeared; it shows as Appeared,
@@ -577,7 +647,14 @@ def _classify(name: str, key: str | None, d: dict) -> str:
     # browserstack, gitnexus and resend — all changed, all blocked — under the Findings chip, so
     # one page said "1 Changed" in the radar, "4 servers changed" in the ask card and "4
     # approval(s) waiting" in the strip (2026-09-03). Three numbers for one fact.
-    if key and key in (d.get("pending") or []):
+    _waiting = pending_keys_for(name, key, d)
+    if _waiting:
+        # HELD OR CHANGED: what the guard hook does to its calls, the answer status prints
+        # (hold.state_here over collect()'s `holds`). With no hook nothing is held.
+        from . import hold as _hold
+        _hl, _cover = _holds(d), _hold_cover(d)
+        if any(_hold.state_here(_hl.get(k), _cover) == _hold.HELD for k in _waiting):
+            return "blocked"
         return "changed"
     real = [f for f in (d.get("findings") or [])
             if f.get("server") == name and not f.get("first_party") and not muted_by_you(f)]
@@ -611,6 +688,83 @@ def _classify(name: str, key: str | None, d: dict) -> str:
     return "baseline"
 
 
+def pending_keys_for(name: str, key: str | None, d: dict) -> list[str]:
+    """The records waiting on a decision that one table row stands for: its own key, and any
+    other pending record answering to the same config name (two records under one alias)."""
+    pending = d.get("pending") or []
+    if not pending:
+        return []
+    servers = (d.get("store") or {}).get("servers") if isinstance(d.get("store"), dict) else None
+    servers = servers if isinstance(servers, dict) else {}
+    return [k for k in pending
+            if k == key or (isinstance(servers.get(k), dict)
+                            and name in (servers[k].get("aliases") or []))]
+
+
+def had_blocked_call(name: str, d: dict) -> bool:
+    """Did the call log record a blocked call to this server (the whole log, or the display
+    window a hand-built `d` supplies). A fact about calls, shown beside the server's state."""
+    return name in (d.get("denied_servers") or set()) or any(
+        c.get("decision") == "deny" for c in (d.get("recent_calls") or [])
+        if isinstance(c, dict) and c.get("server") == name)
+
+
+def tier_servers(rows: "Iterable[tuple[str, dict, str | None, str]]", d: dict) -> dict[str, set[str]]:
+    """{tier: the SERVERS under it}, for a chip's count: a record is counted once however many
+    config names reach it, and each record waiting on a decision is counted as status counts it.
+    The chips counted table rows, so one changed record configured as `kite` and `kite#2` was
+    two Changed servers beside status's one (X5, 2026-11-27).
+    HELD IS A COUNT OF THE CHANGED ONES, as status says it ("5 changed since their baseline: 1
+    held, …"): "changed" holds every server waiting on a decision, held ones included, and
+    "blocked" the records among them the hold source calls held. The chips read "1 Held" and
+    "4 Changed" beside status's "5 changed: 1 held" until 2026-11-29."""
+    from . import hold as _hold
+    out: dict[str, set[str]] = {t: set() for t, _, _ in TIERS}
+    _hl, _cover = _holds(d), _hold_cover(d)
+    for name, _entry, key, tier in rows:
+        if tier in ("blocked", "changed"):
+            _ks = pending_keys_for(name, key, d) or [key or name]
+            out["changed"].update(_ks)
+            out["blocked"].update(k for k in _ks
+                                  if _hold.state_here(_hl.get(k), _cover) == _hold.HELD)
+        else:
+            out.setdefault(tier, set()).add(key or name)
+    return out
+
+
+#: Held is a count of the Changed servers (X5), so wherever tiers are counted side by side it is
+#: shown after Changed and says so: "5 Changed · 1 of them Held", never "1 Held · 5 Changed".
+HELD_OF_CHANGED = "of them Held"
+
+
+def _shown_tiers(rows: "Iterable[tuple[str, str, str]]") -> list[tuple[str, str, str]]:
+    """TIERS in the order a count of them is read: Held after Changed, as a part of it."""
+    rows = list(rows)
+    held = [(t, HELD_OF_CHANGED, why) for t, _l, why in rows if t == "blocked"]
+    out: list[tuple[str, str, str]] = []
+    for row in rows:
+        if row[0] == "blocked":
+            continue
+        out.append(row)
+        if row[0] == "changed":
+            out += held
+    return out
+
+
+def shown_tier(tier: str) -> str:
+    """The tier a machine reader is given: a held server is a changed one (X5). "blocked" is the
+    Held filter's id and the row's own chip, never a tier apart from Changed."""
+    return "changed" if tier == "blocked" else tier
+
+
+def _hold_of(key: str | None, d: dict) -> str | None:
+    """hold.state_here for a record waiting on a decision; None for any other."""
+    if not key or key not in (d.get("pending") or []):
+        return None
+    from . import hold as _hold
+    return _hold.state_here(_holds(d).get(key), _hold_cover(d))
+
+
 def _has_approval(d: dict, key: str | None) -> bool:
     """`history.approved(store, key) is not None` — the rule `status` and `protect` count by —
     guarded for a key with no store entry and for a damaged entry that is not an object."""
@@ -637,58 +791,78 @@ def policy_rows(d: dict[str, Any]) -> list[tuple[str, str, str, str]]:
     agents = _agent_rows(d)
     covered = sum(1 for _k, _l, st, _n, _det in agents if st == "on")
     pending = len(d.get("pending") or [])
-    approved_n = sum(1 for e in (store.get("servers") or {}).values()
-                     if isinstance(e, dict) and isinstance(e.get("approved"), dict))
+    # ONE count carries the noun "baseline" (protect.baseline_facts). This row said "18
+    # baseline(s)" of every approved record, changed ones included, beside status's 11 (W16).
+    from .protect import baseline_facts
+    _bf = baseline_facts(store if isinstance(store.get("servers"), dict) else {"servers": {}},
+                         pending=d.get("pending"))
+    _at_n, _waiting_n = len(_bf.at_baseline), len(_bf.changed_waiting)
+    _unwatched = (f"{_at_n} server(s) {_bf.words()}, re-checked only when someone scans"
+                  + (f" · {_waiting_n} changed since their baseline and waiting on you"
+                     if _waiting_n else ""))
     rows: list[tuple[str, str, str, str]] = []
     # 1
-    _held_now = ("held now" if covered == len(agents)
-                 else "held where the guard hook is installed" if covered
-                 else "not held (no guard hook)")
-    st = (f"guard in {covered} of {len(agents)} agent(s) · {pending} changed server(s) {_held_now}"
+    # EACH STATE COUNTED APART (F1, W1): "7 changed server(s) held where the guard hook is
+    # installed" stood over two whose calls all still passed. The count is hold.count_words over
+    # the one per-server answer; with no hook it says nothing is blocked.
+    _changed = f": {_hold_counts(d)}" if pending else ""
+    st = (f"guard in {covered} of {len(agents)} agent(s) · {pending} changed server(s){_changed}"
           if agents else "no agents found on this machine")
     rows.append(("Server approval required",
-                 "a baseline is trusted only after `mcpgawk approve`; the guard hook refuses a "
-                 "server whose surface moved off it",
+                 "a baseline is trusted only after `mcpgawk approve`; the guard hook blocks "
+                 "a tool that is not in the approved baseline",
                  st, "ok" if covered and covered == len(agents) else "warn"))
     # 2
+    # ONE answer to "is a gateway running, and is it enforcing" (liveness.gateway_state), the
+    # Gateway tab's and status's. This row tested the listen address, so a stdio gateway (live,
+    # no address) read "gateway not running", and a live gateway on a lapsed licence read
+    # "allowlists enforced" under the Gateway tab's alarm (W4, 2026-11-27).
+    from .liveness import CANNOT_TELL, gateway_state, gateway_trail_words, monitor_word
     gw = d.get("gateway") or {}
-    gw_live = bool((gw.get("live") or {}).get("listen"))
+    _gs = gateway_state(gw, _hook_cover(d))
     rows.append(("Least privilege",
                  "per-principal tool allowlists at the gateway; the scan names every tool that "
                  "can write or send data and says when a read-only token would do",
-                 "gateway running — allowlists enforced" if gw_live
-                 else "gateway not running — nothing narrows what an agent may call",
-                 "ok" if gw_live else "warn"))
+                 _gs.short, _gs.chip))
     # 3
+    # ONE answer to "is the monitor running" (liveness.monitor_word). `watched` tested
+    # isinstance(dict) on a LIST, so a running monitor always read "0 server(s)"; and "cannot
+    # tell" read "NOT running" (W3).
     mon = d.get("monitor") or {}
-    mon_live = bool(mon.get("running"))
-    watched = len(mon.get("servers") or {}) if isinstance(mon.get("servers"), dict) else 0
+    _mw = monitor_word(mon)
+    watched = monitor_watched_live(mon)             # the Monitor tab's own "watched live"
     rows.append(("Continuously verify integrity",
                  "every scan compares the exact surface pin against the approved one; the "
                  "monitor re-checks on a schedule",
-                 (f"monitor running · {watched} server(s) re-checked on a schedule" if mon_live
-                  else f"monitor NOT running — {approved_n} baseline(s) re-checked only when "
-                       f"someone scans"),
-                 "ok" if mon_live else "warn"))
+                 (f"{_mw.short} · {watched} server(s) re-checked on a schedule"
+                  if _mw.running and watched is not None
+                  else f"{_mw.short} · which servers it is re-checking could not be read"
+                  if _mw.running
+                  else f"{_mw.short} (the run registry is unreadable) · {_at_n} server(s) "
+                       f"{_bf.words()}" if _mw.state == CANNOT_TELL
+                  else f"{_mw.short} — {_unwatched}"),
+                 _mw.chip))
     # 4
     moved = _h.changed_within(store, days=7)
     rows.append(("Detect and respond to change",
-                 "drift is itemised per tool and blocks the server until a person decides; "
-                 "verify reproduces behaviour in a sandbox",
+                 "drift is itemised per tool, and Decisions says which calls are blocked "
+                 "until a person decides; verify reproduces behaviour in a sandbox",
                  f"{len(moved)} server(s) moved off their baseline in the last 7 days · {pending} awaiting a "
-                 f"decision · last verify "
-                 f"{_local_stamp(d.get('verify_at')) if d.get('verify_at') else 'never'}",
+                 f"decision · {last_verify_words(d)}",
                  "warn" if pending else "ok"))
     # 5
     act = _dict_at(d, "activity")
     calls = act.get("calls") or 0
-    audit = bool(gw.get("audit_present"))
+    # An absent gateway trail is not a pass and not a fault by itself: with no gateway running
+    # there is nothing to trail; under a running gateway it is a warning. The green chip read
+    # "gateway trail absent" (W17, 2026-11-27).
+    _trail, _trail_warn = gateway_trail_words(_gs, bool(gw.get("audit_present")))
     rows.append(("Audit everything",
                  "every hooked call lands in the spool (arguments never recorded); every gateway "
                  "decision in a hash-chained trail; every run in the run registry",
-                 f"{calls} call(s) recorded · gateway trail {'present' if audit else 'absent'} · "
+                 f"{calls} call(s) recorded · {_trail} · "
                  f"{len(d.get('runs') or [])} recent run(s)",
-                 "ok" if calls else "warn"))
+                 "ok" if calls and not _trail_warn else "warn"))
     return rows
 
 
@@ -855,6 +1029,134 @@ def _esc_attr(v: object) -> str:
     return html.escape(str(v), quote=True)
 
 
+# --------------------------------------------------------------------------------------------- #
+# WHAT IS SHOWN IS NOT WHAT IS STORED (ledger X6, 0.1.95 walk). The store keeps a target's PATH on
+# purpose (`history.adhoc_target`: masking it there would re-key servers and could merge two whose
+# paths differ only by a token), so a path secret is whole in an alias, in the KEY of a server
+# that asserts no name, in the fleet's recorded targets and in an `mcp-remote <url>` argument. The
+# detail page joined the aliases straight into the markup. No second masker: every helper below
+# is `redact.redact_url_for_display`, applied where a response leaves this module.
+# --------------------------------------------------------------------------------------------- #
+
+def shown(value: object) -> str:
+    """An alias, key, target or command line as it is SHOWN: every URL in it through the display
+    masker, the host, package and flag names kept. Idempotent."""
+    from .redact import redact_urls_in_text
+    text = str(value)
+    return redact_urls_in_text(text) or text
+
+
+def resolve_shown(value: str, known: "Iterable[str]") -> str:
+    """The stored identifier a shown one stands for. A link, a form field and a printed command
+    carry the SHOWN form, so the way back is here: the value itself when it is stored as given,
+    else the ONE stored identifier that is shown as it. Two servers whose keys differ only by the
+    masked part are shown alike; then nothing is guessed and the value comes back unchanged."""
+    known = list(dict.fromkeys(str(k) for k in known))
+    if not value or value in known:
+        return value
+    hits = [k for k in known if shown(k) == value]
+    return hits[0] if len(hits) == 1 else value
+
+
+def stored_key(posted: str) -> str:
+    """The stored key or name a POSTED one stands for. A page's hidden `key` field carries the
+    shown form; it is led back to the one server shown that way before any action reads it. When
+    two are shown alike, or the store cannot be read, it stays as posted and the action finds no
+    such server, which it says."""
+    if "***" not in posted:
+        return posted
+    try:
+        from . import history as _hist
+        return resolve_shown(posted, known_idents({"store": _hist.load()}))
+    except Exception:                              # noqa: BLE001 — never a guess
+        return posted
+
+
+def known_idents(d: dict[str, Any]) -> list[str]:
+    """Every identifier a page can link to or post: store keys, aliases, config names."""
+    servers = (d.get("store") or {}).get("servers") or {}
+    out = [str(k) for k in servers]
+    for rec in servers.values():
+        out += [str(a) for a in ((rec or {}).get("aliases") or []) if a]
+    return out + [str(n) for n in (d.get("entries") or {})]
+
+
+def _path_secrets(d: dict[str, Any]) -> list[str]:
+    """The path segments the display masker would mask, in every target this machine's store and
+    agent configs carry. Longest first, so one that contains another is replaced whole."""
+    from .redact import _URL_IN_TEXT, redact_url_for_display
+    from urllib.parse import parse_qsl, urlsplit
+    store = d.get("store") or {}
+    servers = store.get("servers") or {}
+    found: set[str] = set()
+
+    def _walk(v: Any) -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                _walk(k)
+                _walk(x)
+        elif isinstance(v, (list, tuple, set, frozenset)):
+            for x in v:
+                _walk(x)
+        elif isinstance(v, str) and "://" in v:
+            for m in _URL_IN_TEXT.finditer(v):
+                try:
+                    raw = urlsplit(m.group(0)).path.split("/")
+                    kept = urlsplit(redact_url_for_display(m.group(0)) or "").path.split("/")
+                except ValueError:
+                    continue
+                if len(raw) == len(kept):
+                    found.update(a for a, b in zip(raw, kept) if a != b and a)
+                # A query value the display masker masks (`clientId=…`, W19) is replaced the same
+                # way. Eight characters at least: a shorter value is too likely to be ordinary
+                # text elsewhere on the page.
+                try:
+                    q_raw = parse_qsl(urlsplit(m.group(0)).query, keep_blank_values=True)
+                    q_kept = parse_qsl(urlsplit(redact_url_for_display(m.group(0)) or "").query,
+                                       keep_blank_values=True)
+                except ValueError:
+                    continue
+                if len(q_raw) == len(q_kept):
+                    found.update(a[1] for a, b in zip(q_raw, q_kept)
+                                 if a[1] != b[1] and len(a[1]) >= 8)
+
+    _walk(list(servers))
+    _walk([(rec or {}).get("aliases") for rec in servers.values() if isinstance(rec, dict)])
+    _walk(store.get("fleet"))
+    _walk(d.get("entries"))
+    _walk(d.get("appeared"))
+    _walk(d.get("pending"))
+    return sorted(found, key=len, reverse=True)
+
+
+def _shown_page(page: str, d: dict[str, Any]) -> str:
+    """A rendered page with every known path secret masked, wherever the markup put it: visible
+    text, a `sel=` link, a hidden form field, a title. A masked segment is `[A-Za-z0-9_-]` only,
+    so it reads the same escaped, quoted or truncated, and one replace covers all of them. The
+    page's own links then carry the shown form, which `resolve_shown` leads back from."""
+    for secret in _path_secrets(d):
+        page = page.replace(secret, "***")
+    return page
+
+
+def _shown_json(v: Any) -> Any:
+    """A JSON payload with every string and every object key as it is shown. Two keys shown alike
+    are both kept: the later one is numbered, never dropped."""
+    if isinstance(v, dict):
+        out: dict = {}
+        for k, x in v.items():
+            name = shown(k) if isinstance(k, str) else k
+            base, n = name, 1
+            while name in out:
+                n += 1
+                name = f"{base} #{n}"
+            out[name] = _shown_json(x)
+        return out
+    if isinstance(v, (list, tuple)):
+        return [_shown_json(x) for x in v]
+    return shown(v) if isinstance(v, str) else v
+
+
 def _spark(series: list[int], w: int = 120, h: int = 26) -> str:
     """A sparkline as inline SVG. No script, no library — the CSP here is `default-src 'none'`,
     and a chart that needs a CDN is a chart that does not render offline."""
@@ -869,22 +1171,10 @@ def _spark(series: list[int], w: int = 120, h: int = 26) -> str:
 
 
 #: The call log records the verdict as deny / defer / allow. A person reads ONE word per outcome,
-#: the same on every screen. `defer` is the guard DECLINING to check and letting the call through:
-#: it wears the warning style, never the quiet one an allowed call wears, because "we did not check
-#: this" must not read as "this was fine". Display only: the log, the exports and every comparison
-#: keep the recorded values.
-_OUTCOME_WORDS = {"deny": ("blocked", "bad"), "defer": ("not checked", "warn"),
-                  "allow": ("allowed", "dim"),
-                  # the gateway's audit log records its own three values (enforce/model.py)
-                  "block": ("blocked", "bad"), "redact": ("redacted", "warn")}
-
-
-def outcome_word(decision: object) -> tuple[str, str]:
-    """(the word a person reads, the chip style) for one recorded decision. An unknown value is
-    shown as recorded rather than guessed at."""
-    if not decision:
-        return ("—", "dim")
-    return _OUTCOME_WORDS.get(str(decision), (str(decision), "dim"))
+#: the same on every screen: "blocked", "not checked" or "allowed". The table and `outcome_word`
+#: live in outcome.py (imported above, and kept importable from here) so `mcpgawk status` reads the
+#: same source (release walk W8, 2026-11-27: status said "denied" where this page said "blocked").
+#: A sentence that names an outcome takes BLOCKED / NOT_CHECKED / ALLOWED, never its own literal.
 
 
 def _outcome_chip(decision: object) -> str:
@@ -954,6 +1244,48 @@ def _blocked_count_sentence(rows: list[dict], total: int | None = None) -> str:
     return f"{n} blocked: " + " · ".join(parts)
 
 
+def blocked_calls(acts: list[dict], fleet_names: set[str], first_day: str = "",
+                  chart_total: int | None = None) -> dict[str, Any]:
+    """Every blocked call the Activity page answers for, ONE list for the count, the table and
+    the all-clear (release walk W2, 2026-11-27: "17 blocked" stood directly over "No call in this
+    log was blocked", because the count read every server and the table read fleet servers only).
+
+    `acts` are the rows the page read (`activity_rows`), fleet and not. `first_day` is the first
+    day of the chart's window and `chart_total` the chart's own blocked count for it, which can
+    exceed the rows read. Returned:
+
+      rows      the table: one row per (server, tool, reason) with `repeats`, newest first, and
+                `foreign` set on a server no config in the current fleet declares;
+      in_window the individual blocked calls read, inside the chart's window (the causes);
+      window    the count the sentence leads with: the chart's, never below the rows read;
+      unread    how many of `window` are older than the rows this page read;
+      earlier   blocked calls read from BEFORE the window: listed, and said beside the count;
+      count     window + earlier. The all-clear may render only when this is 0.
+    """
+    calls = [a for a in acts if a.get("decision") == "deny"]
+    in_window = [a for a in calls if str(a.get("when") or "")[:10] >= first_day]
+    seen: dict[tuple, dict] = {}
+    for a in calls:
+        k = (a.get("server"), a.get("tool"), a.get("why"))
+        if k in seen:
+            seen[k]["repeats"] += 1
+        else:
+            seen[k] = dict(a, repeats=1, foreign=a.get("server") not in fleet_names)
+    window = max(len(in_window), chart_total or 0)
+    earlier = len(calls) - len(in_window)
+    return {"rows": list(seen.values()), "in_window": in_window, "window": window,
+            "unread": window - len(in_window), "earlier": earlier, "count": window + earlier,
+            "first_day": first_day}
+
+
+def blocked_sentence(b: dict[str, Any]) -> str:
+    """The Activity count sentence for one `blocked_calls` answer."""
+    out = _blocked_count_sentence(b["in_window"], b["window"])
+    if b["earlier"]:
+        out += f" · {b['earlier']} more before {b['first_day']}, listed below"
+    return out
+
+
 def _hook_watch_notes(d: dict[str, Any], cls: str = "note warn") -> str:
     """What hook_watch has to say this refresh: a hook that was removed (not by the person) and
     put back, or one that could not be. Empty when there is nothing."""
@@ -963,17 +1295,22 @@ def _hook_watch_notes(d: dict[str, Any], cls: str = "note warn") -> str:
 
 def regime_facts(d: dict[str, Any]) -> dict[str, int]:
     """The numbers behind `regime_sentence`, from the same rows the Agents and Servers tabs draw:
-    agents found and how many have the guard hook on; servers in the fleet and how many have a
-    baseline; calls in this log the guard let through unchecked."""
-    from . import history as _h
+    agents found and how many have the guard hook on; configured servers and how many have a
+    record the hook can compare a call against (`baselined`: protect.baseline_facts'
+    `configured_with_record`, changed servers included, which is NOT the count "at a baseline");
+    calls in this log the guard let through unchecked."""
+    from .protect import baseline_facts
     agents = _agent_rows(d)
     fleet = [r for r in classified_servers(d) if not (r[1] or {}).get("_baseline_only")]
     store = d.get("store") or {}
     act = _dict_at(d, "activity")
     return {"agents": len(agents), "hooked": sum(1 for r in agents if r[2] == "on"),
             "servers": len(fleet),
-            "baselined": sum(1 for _n, _e, k, _t in fleet if k and _h.approved(store, k)),
-            "not_checked": int(act.get("deferred") or 0), "locked": _machine_locked()}
+            "baselined": baseline_facts(store if isinstance(store.get("servers"), dict)
+                                        else {"servers": {}}, [k for _n, _e, k, _t in fleet],
+                                        d.get("pending")).configured_with_record or 0,
+            "not_checked": int(act.get("deferred") or 0), "locked": _machine_locked(),
+            "not_checked_why": _not_checked_summary(d).get("all_words") or ""}
 
 
 def _machine_locked() -> bool:
@@ -984,35 +1321,45 @@ def _machine_locked() -> bool:
         return False
 
 
-def regime_sentence(f: dict[str, int]) -> str:
+def regime_sentence(f: dict[str, Any]) -> str:
     """What is actually enforced on this machine, in one sentence built from the numbers (panel idea 3).
 
-    A changed tool is HELD only where the calling agent has the guard hook AND the server has a
+    A tool is BLOCKED only where the calling agent has the guard hook AND the server has a
     baseline. A hook alone is not protection (2026-08-18: the hook ran while most calls were let
     through for want of a baseline), so both facts are always stated and a gap is never worded
-    as cover. "Held" is used only for the case status.py also calls held: a hook that holds."""
+    as cover. The rule is the founder's standing line (hold.STANDING_LINE); no server is called
+    "held" here, because the hook blocks per tool (F1) and each changed server says its own state.
+
+    The server number here is configured servers with a record to compare against, changed ones
+    included, so it is worded as that and never as "N servers have a baseline": that noun with a
+    count is `protect.baseline_facts().at_baseline`, a different number (W16, 2026-11-27)."""
     agents, hooked = f.get("agents", 0), f.get("hooked", 0)
     servers, baselined = f.get("servers", 0), f.get("baselined", 0)
+    from .hold import STANDING_LINE
     if not agents:
-        return "No agent with MCP servers was found on this machine, so there is nothing to hold."
-    counts = (f"the guard hook is on {hooked} of {agents} agents and {baselined} of {servers} "
-              f"servers have a baseline")
+        return "No agent with MCP servers was found on this machine, so there is no call to check."
+    recorded = (f"{baselined} of {servers} configured servers have a record to compare a call "
+                f"against")
+    counts = f"the guard hook is on {hooked} of {agents} agents and {recorded}"
     if not hooked:
-        out = (f"No agent here has the guard hook now, so nothing is held: a changed tool is only "
-               f"reported ({baselined} of {servers} servers have a baseline).")
+        out = (f"No agent here has the guard hook now, so no call is blocked: a changed tool is "
+               f"only reported ({recorded}).")
     elif not baselined:
-        out = (f"No server here has a baseline, so nothing is held: the guard hook is on {hooked} "
-               f"of {agents} agents but has nothing to compare a call against.")
+        out = (f"No configured server here has a record to compare a call against, so no changed "
+               f"tool is blocked: the guard hook is on {hooked} of {agents} agents.")
     elif hooked == agents and baselined == servers:
-        out = (f"A tool that changed since its baseline is held until you decide: {counts}.")
+        out = f"{STANDING_LINE} {counts[:1].upper()}{counts[1:]}."
     else:
-        out = (f"A tool that changed since its baseline is held only where both are true: {counts}. "
-               f"Anywhere else a change is reported, not held.")
+        out = (f"{STANDING_LINE[:-1]} only where both are true: {counts}. "
+               f"Anywhere else a change is reported, and no call is blocked.")
     if f.get("locked") and hooked:
-        out += " This machine is locked: a server with no signed approval is refused entirely."
+        out += (" This machine is locked: every call to a server with no signed approval is "
+                "blocked.")
     if f.get("not_checked"):
-        out += (f" {f['not_checked']} call(s) in this log were not checked: the guard declined and "
-                f"let them through.")
+        # WHY comes from the causes recorded on those rows (not_checked.py), never from here.
+        out += (f" {f['not_checked']} call(s) {f.get('window') or 'in this log'} were {NOT_CHECKED}"
+                + (f": {f['not_checked_why']}" if f.get("not_checked_why") else "")
+                + ". They went through.")
     return out
 
 
@@ -1081,6 +1428,11 @@ def activity_rows(limit: int = 2000) -> list[dict]:
                     code = _dec.reason_code(str(why))
             except Exception:                      # noqa: BLE001
                 why = why or None
+        elif decision == "defer":
+            # The one cause (not_checked.py), from the row's own code. Never the stored text: an
+            # older row's says "not held" of a call.
+            why, recorded = not_checked.row_words(r), False
+            code = not_checked.cause_code(r)
         out.append({
             "when": r.get("ts"), "server": r.get("server"), "tool": r.get("tool"),
             "decision": decision, "basis": r.get("basis"),
@@ -1162,8 +1514,10 @@ def export_servers_csv() -> bytes:
 
     def rows():
         for name, entry, key, tier in classified_servers(d):
-            detail = server_detail(store, key, d.get("recent_calls") or []) if key else None
-            yield [name, key or "", tier, "local" if entry.get("command") else "remote",
+            detail = (server_detail(store, key, d.get("fleet_calls") or [], names=[name])
+                      if key else None)
+            yield [shown(name), shown(key or ""), tier,
+                   "local" if entry.get("command") else "remote",
                    ", ".join(entry.get("_clients") or []),
                    len(detail["current_tools"]) if detail else "",
                    detail["calls_seen"] if detail else 0]
@@ -1182,6 +1536,8 @@ def declared_vs_observed(detail: dict, observed: dict | None) -> list[dict]:
     obs = observed if isinstance(observed, dict) else {}
     current = detail.get("current_tools") or []
     approved = set(detail.get("approved_tools") or [])
+    changed = set(detail.get("changed_tools") or [])
+    by_person = detail.get("by_person", True)       # a caller's own detail with no origin: as before
     raw_ann = detail.get("annotations")
     annotations = raw_ann if isinstance(raw_ann, dict) else {}
 
@@ -1216,10 +1572,26 @@ def declared_vs_observed(detail: dict, observed: dict | None) -> list[dict]:
         seen = [k for k in ("source", "sink") if sig.get(k) is True]
         rows.append({
             "tool": name,
-            "baseline": "approved" if tool in approved else "added",
+            # "approved" only when a person approved the baseline; a changed tool says so, as
+            # /next counts it (X12).
+            "baseline": ("changed" if tool in changed else
+                         ("approved" if by_person else "in baseline") if tool in approved else
+                         "added"),
             "declared": declared,
             "observed": "+".join(seen) if seen else None,
         })
+    # A tool in the baseline the server no longer lists is a row too: "removed" (X12, the walk:
+    # removed tools were not listed).
+    for tool in sorted(approved - set(current)):
+        name = bare(tool)
+        if name in joined:
+            continue
+        joined.add(name)
+        _sig = obs.get(name)
+        sig = _sig if isinstance(_sig, dict) else {}
+        seen = [k for k in ("source", "sink") if sig.get(k) is True]
+        rows.append({"tool": name, "baseline": "removed", "declared": "no longer exposed",
+                     "observed": "+".join(seen) if seen else None})
     for tool, sig in obs.items():
         if bare(tool) in joined or not isinstance(sig, dict):
             continue
@@ -1276,15 +1648,12 @@ def agent_server_tree(d: dict[str, Any], rows: list[dict] | None = None) -> list
     # undistinguished it renders exactly like a server that is configured and ignored, so the one
     # server asking for a human action looks like the one that needs none.
     entries = d.get("entries") or {}
-    signin: set[str] = set()
-    for _n, _e in entries.items():
-        if not isinstance(_e, dict):
-            continue
-        try:
-            if _login_button_applicable(_e, _n):
-                signin.add(str(_n))
-        except Exception:                          # noqa: BLE001 - a fleet view must still render
-            pass
+    # "Awaiting sign-in" is the servers a person here CAN sign in to (signin_partition, X8): a
+    # vendor's wall or a server set aside is not waiting on anybody.
+    try:
+        signin: set[str] = {str(n) for n in signin_partition(d)["yours"]}
+    except Exception:                              # noqa: BLE001 - a fleet view must still render
+        signin = set()
 
     appeared = d.get("appeared") or {}
 
@@ -1301,10 +1670,12 @@ def agent_server_tree(d: dict[str, Any], rows: list[dict] | None = None) -> list
             _pair(str(client), str(name))["declared"] = True
 
     for r in rows:
-        if not isinstance(r, dict) or not r.get("server"):
+        # The name the call was made under, by the one rule `calls_to` counts with (W15).
+        called = _called_as(r)
+        if not called:
             continue
         agent = r.get("adapter") or "?"
-        p = _pair(str(agent), str(r["server"]))
+        p = _pair(str(agent), called)
         p["observed"] = True
         p["calls"] += 1
         if r.get("decision") == "deny":
@@ -1459,7 +1830,12 @@ def pair_calls(rows: list[dict], agent: str, server: str, tool: str,
             continue
         decision = r.get("decision") or "?"
         why = r.get("reason")
-        if not why and decision == "deny":
+        if why and decision == "deny":
+            # A RECORD, said as one: what the agent was told when the call was blocked. Older
+            # rows carry words a call is no longer described with ("refuses every call", "held"),
+            # and unlabelled they read as this page's own (walk 2, W8).
+            why = f"Told the agent: {why}"
+        elif decision == "deny":
             # The spool does not always carry the text — the same reconstruction `activity_rows`
             # uses. A refusal drawn without its reason is the bare counter this panel's own
             # interaction contract forbids.
@@ -1468,6 +1844,8 @@ def pair_calls(rows: list[dict], agent: str, server: str, tool: str,
                 why = _dec.deny_reason(str(server), str(tool))
             except Exception:                          # noqa: BLE001 - a drawing must still draw
                 why = None
+        if decision == "defer":
+            why = not_checked.row_words(r)             # the one cause, as every tab says it
         out.append({"ts": r.get("ts"), "decision": decision,
                     "basis": r.get("basis") or "", "reason": why or "",
                     "adapter": r.get("adapter") or ""})
@@ -1549,10 +1927,15 @@ def render_fleet_tree(tree: list[dict], rowurl, window: int, expanded: str | Non
         is_open = node["agent"] == open_agent
         ay = y
         # Line one is the shape of the fleet, line two is what asks for a decision.
-        reach = [f'{len(node["servers"])} server{"" if len(node["servers"]) == 1 else "s"}']
+        # CONFIGURED AND CALLED-ONLY ARE TWO COUNTS. One figure summed them: "claude-code, 25
+        # servers" on a machine whose every other line said 20, the other five being names the
+        # agent called that no config here declares (X17, 2026-11-27).
+        _declared = sum(1 for p in node["servers"] if p.get("declared"))
+        _called_only = len(node["servers"]) - _declared
+        reach = [count_noun(_declared, "server")]
         if node["calls"]:
-            reach.append(f'{node["calls"]} calls')
-        asks = []
+            reach.append(count_noun(node["calls"], "call"))
+        asks = [f'{_called_only} called, in no config'] if _called_only else []
         if node.get("awaiting_signin"):
             asks.append(f'{node["awaiting_signin"]} awaiting sign-in')
         if node["denied"]:
@@ -1588,7 +1971,7 @@ def render_fleet_tree(tree: list[dict], rowurl, window: int, expanded: str | Non
                 state = "used, not in this config"
             nums = []
             if pair["calls"]:
-                nums.append(f'{pair["calls"]} calls')
+                nums.append(count_noun(pair["calls"], "call"))
             if pair["denied"]:
                 nums.append(f'{pair["denied"]} blocked')
             if pair["last"]:
@@ -1639,7 +2022,7 @@ def render_fleet_tree(tree: list[dict], rowurl, window: int, expanded: str | Non
             tcursor = sy
             for tool in shown:
                 ty = tcursor
-                tnums = [f'{tool["calls"]} calls']
+                tnums = [count_noun(tool["calls"], "call")]
                 if tool["denied"]:
                     tnums.append(f'{tool["denied"]} blocked')
                 tool_open = tool["tool"] == open_tool
@@ -1675,10 +2058,16 @@ def render_fleet_tree(tree: list[dict], rowurl, window: int, expanded: str | Non
                                               + (f' — {why}' if why else ""))))
                 widest = max(widest, cx + cw)
                 if chid:
+                    # THE REST CAN BE REACHED (X18, 2026-11-27): the box led to the server's
+                    # detail, which lists no rulings, so an older blocked call was out of reach.
+                    # It leads to the call log, which holds every one.
                     parts.append(_tnode(cx, ty + len(calls) * pitch, cw,
                                         f'+{chid} more ruling{"" if chid == 1 else "s"}',
-                                        ["older than the eight shown", ""], detail_url,
-                                        aria=f'{chid} further rulings, not drawn'))
+                                        ["older than the newest 8 shown;",
+                                         "every one is in the call log (.csv)"],
+                                        "/export/calls.csv",
+                                        aria=f'{chid} older rulings, not drawn here: open the '
+                                             f'call log, which holds every one'))
                 tcursor = ty + max(1, len(calls) + (1 if chid else 0)) * pitch
             widest = max(widest, tx + tw)
             if hidden:
@@ -1843,7 +2232,7 @@ def observed_hosts_index(max_runs: int = 20) -> dict[str, dict[str, list[dict[st
 
 
 def finding_timeline(server: str, tool: str, code: str = "") -> dict[str, Any]:
-    """Every reproduction ATTEMPT behind one finding, newest run, in order.
+    """Every reproduction ATTEMPT behind one finding, from the newest kept run that recorded any, in order.
 
     The engine emits one `raw-observation` per attempt — including the attempts that found
     nothing — precisely so a human can audit the verdict instead of trusting it. Until this view
@@ -1866,49 +2255,67 @@ def finding_timeline(server: str, tool: str, code: str = "") -> dict[str, Any]:
         out["why"] = (f"no evidence archive yet ({runs}). Verify again and every attempt behind "
                       f"this finding will be recorded here.")
         return out
-    newest = dirs[-1]
-    out["run"] = newest.name
-    audit = newest / "audit.jsonl"
-    attempts: list[dict[str, Any]] = []
-    try:
-        with audit.open(encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue        # one corrupt line must not blank the whole trail
-                if ev.get("type") != "raw-observation":
-                    continue
-                if str(ev.get("server")) != server or str(ev.get("tool")) != tool:
-                    continue
-                if code and str(ev.get("code")) != code:
-                    continue
-                attempts.append(ev)
-    except OSError as exc:
-        out["why"] = f"the evidence archive for run {newest.name} could not be read: {exc}"
-        return out
-    if not attempts:
-        out["why"] = (f"the newest run ({newest.name}) recorded no attempts for this tool — the "
-                      f"finding is from an EARLIER run, so its own trail is not this one. "
-                      f"Verify this server again to record a current trail.")
-        return out
-    out["found"] = True
-    out["attempts"] = attempts
+    # THE RUN THAT PRODUCED THE FINDING, not the newest run. The trail read only the newest
+    # archive, and a later verify of other servers (or one that did not reach this tool) left
+    # every "see every attempt" link empty, all 29 on the walk's machine (X15, 2026-11-27). The
+    # archives are searched newest first; the first that recorded this tool's attempts is the
+    # trail, and the page names that run.
+    unreadable: list[str] = []
+    for run in reversed(dirs):
+        attempts: list[dict[str, Any]] = []
+        try:
+            with (run / "audit.jsonl").open(encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue        # one corrupt line must not blank the whole trail
+                    if ev.get("type") != "raw-observation":
+                        continue
+                    if str(ev.get("server")) != server or str(ev.get("tool")) != tool:
+                        continue
+                    if code and str(ev.get("code")) != code:
+                        continue
+                    attempts.append(ev)
+        except FileNotFoundError:
+            continue                    # a run directory with no audit log kept no attempts
+        except OSError as exc:
+            unreadable.append(f"{run.name} ({exc})")
+            continue
+        if attempts:
+            out.update(found=True, run=run.name, attempts=attempts)
+            return out
+    out["run"] = dirs[-1].name
+    kept = (f"{len(dirs)} verify run(s) are kept on this machine, {dirs[0].name} to "
+            f"{dirs[-1].name}" if len(dirs) > 1 else f"one verify run is kept on this machine, "
+            f"{dirs[-1].name}")
+    out["why"] = (f"no kept run recorded an attempt for this tool: {kept}. The finding is from a "
+                  f"verify whose attempts were not kept. Verify this server again to record its "
+                  f"trail.")
+    if unreadable:
+        out["why"] += f" Could not read: {', '.join(unreadable)}."
     return out
 
 
-def _clip(text: str, limit: int = 160) -> str:
+def _clip(text: str, limit: int = 160, *, paths: bool = False) -> str:
     """Cut long evidence at a WORD boundary with an ellipsis — never mid-word. The Findings table
     showed "then v1.0" and "then v1.0.16 exfiltrated —" as two different endings of one sentence
-    (2026-09-03), which reads as two different facts."""
+    (2026-09-03), which reads as two different facts.
+
+    `paths`: the text carries file paths or URLs, so a `/` is a boundary too and a path is cut
+    after a whole segment ("…/bin/…"), never inside one ("…/bin/pyt", W19/W20 2026-11-27)."""
     text = str(text or "")
     if len(text) <= limit:
         return text
-    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:—-(")
-    return cut + "…"
+    head = text[:limit]
+    cut = head.rsplit(" ", 1)[0]
+    if paths and "/" in head and head.rfind("/") > head.rfind(" "):
+        cut = head[:head.rfind("/") + 1]
+        return cut + "…"
+    return cut.rstrip(" ,;:—-(") + "…"
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -1978,19 +2385,22 @@ def journey_steps(d: dict[str, Any]) -> list[dict[str, Any]]:
     calls = d.get("recent_calls") or []
     gw = d.get("gateway") or {}
     live = gw.get("live") or {}
+    from .liveness import CANNOT_TELL as _CANNOT_TELL, gateway_state as _gateway_state
     rows = _agent_rows(d)
     protected = sum(1 for _, _, st, _, _ in rows if st == "on")
     # The rule `status` and the bare run count by: approved AND not pending. Counting every
     # approved record said "1 at an approved baseline" during drift, beside their 0 (2026-10-05).
-    from .protect import at_approved_baseline
+    from .protect import baseline_facts
     # The WHOLE store, not `{"servers": store}`: the origin rule reads the fleet record too, and
     # a fleet-approved baseline wrapped without it reads as a first sighting (one-rule test).
     _whole_store = d.get("store") or {"servers": store}
-    _covered = at_approved_baseline(_whole_store, d.get("pending") or [])
-    approved = len(_covered)
+    _bf = baseline_facts(_whole_store, pending=d.get("pending") or [])
+    approved = len(_bf.at_baseline)
     clients = sorted({c for e in entries.values() if isinstance(e, dict)
                       for c in (e.get("_clients") or [])})
-    signins = signin_asks(entries)      # ONE source — the briefing strip reads the same list
+    # ONE source — the briefing strip, the cards and the filter read the same parts (X8).
+    _sp = signin_partition(d)
+    signins = _sp["yours"]
     # An audit row whose principal is not the process-wide declared name is a call the gateway
     # attributed to a KEY — the end state this whole journey exists to reach.
     attributed = [p for p in (gw.get("by_principal") or [])
@@ -2007,8 +2417,15 @@ def journey_steps(d: dict[str, Any]) -> list[dict[str, Any]]:
     cannot_n = len(d.get("unscannable") or [])
     # A capability that CANNOT be signed into is not a pending sign-in. Counting them together
     # would either overstate the work left or, worse, imply they are one click from covered.
-    cannot_note = (f" · {cannot_n} capability(ies) cannot be signed into from here"
-                   if cannot_n else "")
+    # EACH COUNT UNDER ITS UNIT (X8): servers a vendor walls off, servers the person set aside,
+    # and capabilities (an account's connectors, not servers) are three different things.
+    cannot_note = "".join(
+        f" · {n} {one if n == 1 else many}" for n, one, many in (
+            (len(_sp["walled"]), "server cannot be signed into from here",
+             "servers cannot be signed into from here"),
+            (len(_sp["aside"]), "server set aside by you", "servers set aside by you"),
+            (cannot_n, "capability cannot be signed into from here",
+             "capabilities cannot be signed into from here")) if n)
     # "Nothing is waiting" needs a scan that LOOKED (review Q11, 2026-11-12): an empty list also
     # means no scan has run, or its record cannot be read, and both rendered as done.
     try:
@@ -2017,7 +2434,9 @@ def journey_steps(d: dict[str, Any]) -> list[dict[str, Any]]:
     except Exception:                              # noqa: BLE001
         _signin_record = "unreadable"
     if signins:
-        _cstate, _cfact = "now", f"{len(signins)} server(s) need your browser sign-in before they will speak"
+        _cstate, _cfact = "now", (
+            f"{len(signins)} server{'s need' if len(signins) != 1 else ' needs'} your browser "
+            f"sign-in before {'they' if len(signins) != 1 else 'it'} will speak")
     elif _signin_record == "ok":
         _cstate, _cfact = "done", "nothing is waiting on a sign-in"
     elif _signin_record == "absent":
@@ -2052,6 +2471,7 @@ def journey_steps(d: dict[str, Any]) -> list[dict[str, Any]]:
         "key": "gateway", "title": "Put the gateway in the path",
         "state": "done" if live else "now",
         "fact": (f"running at {live.get('listen') or 'stdio'}" if live else
+                 _gateway_state(gw).short if _gateway_state(gw).running == _CANNOT_TELL else
                  "no gateway running — one endpoint in front of the fleet is the point"),
         "where": "Gateway"})
     steps.append({
@@ -2068,8 +2488,7 @@ def journey_steps(d: dict[str, Any]) -> list[dict[str, Any]]:
         # The words follow the records' origins (history's one rule): "approved" only when a
         # person stands behind every one. Said "at an approved baseline" of first sightings
         # (walk, 2026-10-09), beside /next's "nobody has approved this server yet".
-        from .history import at_baseline_words_for as _abw
-        steps[0]["fact"] += f" · {approved} {_abw(_whole_store, _covered)}"
+        steps[0]["fact"] += f" · {approved} {_bf.words()}"
     if calls:
         # SEEN, not "checked" — same defect as the Activity headline, second surface. `calls` here
         # is the raw recent-call list; whether the guard actually checked any of them is a
@@ -2098,8 +2517,15 @@ def next_best_action(d: dict[str, Any]) -> tuple[str, str]:
         # "since you approved them" only when a person approved every one (history's one rule).
         from .history import changed_since
         since = changed_since(d.get("store") or {}, list(d.get("pending") or []), plural=True)
-        return (f"{pending} server(s) changed {since} — your agents cannot call "
-                f"them right now. Open Decisions, or filter Servers by Changed.", "bad")
+        # EACH STATE COUNTED APART (F1, W1): "your agents cannot call them right now" stood over
+        # servers whose calls all still passed, and on machines with no guard hook.
+        from . import hold as _hold
+        _cover, _hl = _hold_cover(d), _holds(d)
+        _states = _hold.count_states([_hl.get(k) for k in (d.get("pending") or [])], _cover)
+        return (f"{pending} server(s) changed {since}: {_hold_counts(d)}. "
+                f"Open Decisions, or filter Servers by Changed.",
+                # the alarm colour, unless every one of them is known to block nothing
+                "warn" if set(_states) <= {_hold.PASSING, _hold.NO_HOOK} else "bad")
     appeared = d.get("appeared") or {}
     if appeared:
         return (f"{len(appeared)} server(s) appeared in an agent config since your fleet approval "
@@ -2167,6 +2593,14 @@ def _local_stamp(stamp: object) -> str:
     return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def zone_words() -> str:
+    """The label for a page whose times are `_local_stamp`'s: which clock they are on (W19,
+    2026-11-27: one event read in two unlabelled zones on the Monitor tab)."""
+    from datetime import datetime
+    z = datetime.now().astimezone().strftime("%z") or "+0000"
+    return f"Times on this tab are this machine's local time, UTC{z[:3]}:{z[3:5]}."
+
+
 def _local_hms(stamp: object) -> str:
     """A spool timestamp (UTC, `Z`) as this machine's wall-clock HH:MM:SS. The call table showed
     05:07:57 under a header saying 10:37 (2026-09-03): UTC in one column, local in the other,
@@ -2180,9 +2614,19 @@ def _local_hms(stamp: object) -> str:
     return dt.astimezone().strftime("%H:%M:%S")
 
 
-def _ago(stamp: object) -> str:
-    """"2m ago" for an ISO-8601 Z timestamp; "just now" under a minute; the raw value if unparseable
-    (never an empty string — a result with no time is exactly what this is fixing)."""
+def count_noun(n: int, one: str, many: str | None = None) -> str:
+    """THE ONE PLURALISER: "1 call", "2 calls", "1,400 calls". The pages printed "1 calls" and
+    "call(s)" (W12, 2026-11-27)."""
+    return f"{n:,} {one if n == 1 else (many or one + 's')}"
+
+
+def _ago(stamp: object, now: "datetime | None" = None) -> str:
+    """THE ONE RELATIVE TIME on the panel: "just now" under a minute, then "2 min ago", "3 h ago",
+    "17 days ago, 2026-11-12". The unit is a word, because "2m ago" was read as minutes or
+    months, and a time that is not today carries its date (this machine's local date), because
+    "17d ago" leaves the reader to count back (W12, 2026-11-27). The raw value if unparseable
+    (never an empty string — a result with no time is exactly what this is fixing). `now` is for
+    tests; it defaults to the clock."""
     from datetime import datetime, timezone
     if not isinstance(stamp, str) or not stamp:
         return "at an unrecorded time"
@@ -2196,14 +2640,18 @@ def _ago(stamp: object) -> str:
                 when = when.replace(tzinfo=timezone.utc)
         except ValueError:
             return stamp
-    secs = max(0, int((datetime.now(timezone.utc) - when).total_seconds()))
+    now = now or datetime.now(timezone.utc)
+    secs = max(0, int((now - when).total_seconds()))
     if secs < 60:
         return "just now"
     if secs < 3600:
-        return f"{secs // 60}m ago"
-    if secs < 86400:
-        return f"{secs // 3600}h ago"
-    return f"{secs // 86400}d ago"
+        words = f"{secs // 60} min ago"
+    elif secs < 86400:
+        words = f"{secs // 3600} h ago"
+    else:
+        words = f"{count_noun(secs // 86400, 'day')} ago"
+    local = when.astimezone().strftime("%Y-%m-%d")
+    return words if local == now.astimezone().strftime("%Y-%m-%d") else f"{words}, {local}"
 
 
 def _banner_is_stale(action: dict | None, max_age_s: int = _BANNER_MAX_AGE_S) -> bool:
@@ -2278,7 +2726,7 @@ def _calls_chart(series: list[dict]) -> str:
             + "".join(parts) + '</svg><figcaption>'
             f'<span><i class="ok"></i>Checked and allowed ({tot["allowed"]:,})</span>'
             f'<span><i class="bad"></i>Blocked ({tot["blocked"]:,})</span>'
-            f'<span><i class="warn"></i>Not checked — no baseline ({tot["not_checked"]:,})</span>'
+            f'<span><i class="warn"></i>Not checked ({tot["not_checked"]:,})</span>'
             f'<span class="dim">{_esc(first)} → {_esc(last)}, per UTC day</span></figcaption></figure>')
 
 
@@ -2299,61 +2747,50 @@ def _native_path(p: object, path_type: type | None = None) -> str:
 CLAUDE_AI_CONNECTOR_PREFIX = "claude_ai_"
 
 
-def uncovered_remedy(name: str, d: dict[str, Any]) -> str:
-    """What the person can do about calls to `name` that the guard could not check — from the
-    server's STATE, in order, never from a name mapping. The spool names claude-in-chrome one
-    way and native-host discovery names it another, so the "browser host" branch never matched
-    and 3,216 calls were told "run a scan to cover them" right after a scan said that host
-    cannot be scanned (2026-10-09). The same else-branch sent a pending server to a scan when
-    it needed a decision, and a signed-out one when it needed a sign-in."""
-    store = d.get("store") or {}
-    servers = store.get("servers") or {}
-    keys = [k for k, e in servers.items()
-            if k == name or name in ((e or {}).get("aliases") or [])]
-    if any(k in set(d.get("pending") or []) for k in keys):
-        return "waiting on your decision — approve it or keep it blocked"
+def _not_checked_summary(d: dict[str, Any]) -> dict[str, Any]:
+    """The causes beside the activity counts (`collect` tallies them from the rows it read). A
+    `d` built without them is tallied from the rows it carries; never raises."""
+    act = d.get("activity") if isinstance(d.get("activity"), dict) else {}
+    nc = act.get("not_checked")
+    if isinstance(nc, dict):
+        return nc
     try:
-        from . import remote_login as _rl
-        needs = _rl.auth_needed()
-    except Exception:                              # noqa: BLE001 — a note is never a blocker
-        needs = {}
-    if name in needs:
-        return "waiting on your sign-in — its tools cannot be measured until then"
-    if name in (d.get("entries") or {}) or keys:
-        return "run a scan to cover them"
-    if name.startswith(CLAUDE_AI_CONNECTOR_PREFIX):
-        # W30 (Windows laptop, 2026-11-21): `claude_ai_Google_Calendar` was called "a browser
-        # capability, or a server since removed". It is neither: it lives in the Anthropic account.
-        return ("a claude.ai connector: it runs in your Anthropic account, so it can be named "
-                "but no scan can check it")
-    return ("not an MCP server entry on this machine (a browser capability, or a server since "
-            "removed) — no scan can baseline it")
+        return not_checked.summary(d.get("fleet_calls") or [], act.get("window_days") or 7)
+    except Exception:                              # noqa: BLE001 - no causes, never a guess
+        return {}
 
 
-def _today_tiles(series: list[dict], unscannable: object, changed: int = 0,
-                 since: str = "since their baseline", remedy: Any = None) -> str:
+def _not_checked_rows(first_day: str) -> list[dict]:
+    """The rows not checked on or after `first_day`, over the chart's own read
+    (spool.calls_by_day), so a breakdown sums to the chart's number."""
+    try:
+        from . import spool as _sp
+        return [r for r in not_checked.since(_sp.read(limit=200_000), first_day)
+                if not_checked.is_not_checked(r)]
+    except Exception:                              # noqa: BLE001 - a view must not crash on its data
+        return []
+
+
+def _today_tiles(series: list[dict], unscannable: object = None, changed: int = 0,
+                 since: str = "since their baseline", remedy: Any = None,
+                 rows: list[dict] | None = None) -> str:
     """Today's at-a-glance tiles (FOUNDER 2026-09-28, adopting Opik's Insights tiles).
 
     The chart's own series and window, so tiles, chart and Activity headline agree. Colour only for
-    status and only when non-zero. "Not checked" carries its remedy split the way the Activity
-    headline splits it: a browser host no scan can baseline is never told to "run a scan"."""
+    status and only when non-zero. "Not checked" names its largest servers, each with the cause
+    the hook RECORDED for its calls (not_checked.py): this tile used to work out a remedy from the
+    server's name, and said "no scan can baseline it" of calls the hook had passed by name (W6).
+    `rows`: the not-checked rows of the series' window (read here when not given). `unscannable`
+    and `remedy` are no longer read."""
     if not series:
         return ""
     tot = {k: sum(d[k] for d in series) for k in ("total", "checked", "blocked", "not_checked")}
-    unsc = {str(u.get("name")) for u in (unscannable or []) if isinstance(u, dict)}
-    by_server: dict[str, int] = {}
-    if tot["not_checked"]:
-        from . import spool as _sp
-        first = series[0]["day"]
-        for r in _sp.read(limit=200_000):
-            if r.get("decision") == "defer" and str(r.get("ts") or "")[:10] >= first:
-                k = str(r.get("server") or "?")
-                by_server[k] = by_server.get(k, 0) + 1
     notes = []
-    for name, n in sorted(by_server.items(), key=lambda kv: -kv[1])[:3]:
-        why = ("a browser host no scan can baseline" if name in unsc
-               else remedy(name) if remedy else "run a scan to cover them")
-        notes.append(f"{n:,} to {_esc(name)} — {why}")
+    if tot["not_checked"]:
+        if rows is None:
+            rows = _not_checked_rows(series[0]["day"])
+        notes = [_esc(ln) for ln in
+                 not_checked.server_lines(not_checked.tally_by_server(rows), top=3)]
 
     def tile(label: str, value: int, cls: str = "", note: str = "", wide: bool = False) -> str:
         c = (f" {cls}" if cls and value else "") + (" wide" if wide else "")
@@ -2365,7 +2802,9 @@ def _today_tiles(series: list[dict], unscannable: object, changed: int = 0,
             + tile("Calls seen", tot["total"], note="last 14 days")
             + tile("Checked against your baseline", tot["checked"], "ok", pct)
             + tile("Not checked", tot["not_checked"], "warn", " · ".join(notes), wide=bool(notes))
-            + tile("Blocked", tot["blocked"], "bad")
+            # THE UNIT IS IN THE LABEL: this tile counts CALLS, and sat as "Blocked 17" beside
+            # a chip counting servers, "2 Blocked" (W9, 2026-11-27).
+            + tile("Calls blocked", tot["blocked"], "bad")
             # `since` comes from the one origin rule (history.since_words): "since you approved
             # them" only when a person approved every pending baseline (2026-10-09: this label
             # said "you approved" over two first-sighting fallbacks).
@@ -2412,16 +2851,11 @@ def _activity_headline(summary: object) -> str:
                 f"recorded in this log</span>")
     out = f"<b>{seen}</b> seen · <b>{checked}</b> checked against a baseline"
     if deferred:
-        unsc = summary.get("deferred_unscannable") or 0
-        scannable = max(deferred - unsc, 0)
-        out += (f" · <span class=\"warn\"><b>{deferred}</b> NOT checked — the guard declined "
-                f"(no or stale baseline) and let them through")
-        if unsc:
-            out += (f"; {unsc} of those went to a browser host no scan can baseline"
-                    + (f", run a scan for the other {scannable}" if scannable else ""))
-        else:
-            out += "; run a scan"
-        out += "</span>"
+        # WHY, from the causes recorded on those rows (not_checked.py). This line used to say
+        # "the guard had no baseline, or a stale one" and "run a scan" of every one of them (W6).
+        why = summary.get("not_checked_words") or ""
+        out += (f" · <span class=\"warn\"><b>{deferred}</b> NOT checked"
+                + (f": {_esc(why)}" if why else "") + ". They went through.</span>")
     return out
 
 
@@ -2753,7 +3187,7 @@ def monitor_gap_note(d: dict[str, Any]) -> str:
 #: added to `collect()` without a decision. Reading is open (the page and the exports are too);
 #: the session token buys the buttons, not the state — do not "fix" that in the route.
 API_SCHEMA = 1
-API_ALLOWED = ("errors", "discovery_problems", "unscannable", "pending", "activity",
+API_ALLOWED = ("errors", "discovery_problems", "unscannable", "pending", "activity", "connectors",
                "denied_servers", "hooks", "hook_health", "hook_watch", "adapters", "no_hook", "runs",
                "observed", "verified_runs", "findings", "verify_at", "verify_blocked",
                "monitor", "gateway", "recent_calls", "verified",
@@ -2768,11 +3202,16 @@ API_ALLOWED = ("errors", "discovery_problems", "unscannable", "pending", "activi
                # what the hook will do with a call, by its own rules (status.runtime_facts): the
                # machine's mode, the approvals the hook accepts, the name-only count, a stale-copy
                # or untrusted-anchor cause. Counts and fixed words only; the rows are worded from it.
-               "runtime")
+               "runtime",
+               # the newest verify run in the registry `runs` lists, as `runs` serves a row
+               "last_verify_run")
 #: Present in `collect()`, deliberately NOT in the API as-is: the two wide call windows are
 #: thousands of rows (a consumer wants the agent→server tree, served as `tree` instead); `entries`
 #: and `store` are PROJECTED below rather than copied.
-API_WITHHELD = ("session_calls", "fleet_calls", "entries", "store")
+API_WITHHELD = ("session_calls", "fleet_calls", "entries", "store",
+                # where the store file is (a path under the home), and the hook's answers read
+                # from its copy: each server's state and words are served in `store.servers`
+                "store_path", "holds")
 #: Entry fields a consumer may see. `headers`/`env` become NAME lists; `_meta` (a plugin's icon
 #: paths and tool titles) is dropped.
 _API_ENTRY_FIELDS = ("url", "command", "args", "type", "_clients", "_names", "_aliases")
@@ -2842,6 +3281,9 @@ def _api_store(store: dict, d: dict | None = None) -> dict:
             hosts_index = {}
     pending = set((d or {}).get("pending") or [])
     calls = (d or {}).get("fleet_calls") or (d or {}).get("recent_calls") or []
+    from . import hold as _hold
+    _hl = _holds(d) if d is not None else {}
+    _cover = _hold_cover(d) if d is not None else _hold.COVER_SOME
     for key, se in ((store or {}).get("servers") or {}).items():
         if not isinstance(se, dict):
             continue
@@ -2872,11 +3314,18 @@ def _api_store(store: dict, d: dict | None = None) -> dict:
             # the bare identity (`fixture` for `mcp:fixture`) for one scanned from the CLI.
             bare = str(key).split(":", 1)[-1]
             names = [n for n in entries if n in aliases] or [bare]
-            row["tier"] = _classify(names[0], str(key), d)
+            # A held record is a CHANGED one (X5): its tier is the filter its row is under, and
+            # `hold` below says what the hook does to it.
+            row["tier"] = shown_tier(_classify(names[0], str(key), d))
             row["pending"] = str(key) in pending
+            # What the guard hook does to a changed server's calls (hold.py, F1): the state every
+            # tab shows, and its sentence. Null for a server that has not changed.
+            row["hold"] = (_hold.state_here(_hl.get(str(key)), _cover)
+                           if row["pending"] else None)
+            row["hold_words"] = (_hold.words_here(_hl.get(str(key)), _cover)
+                                 if row["pending"] else None)
             seen_by = set(names) | set(aliases) | {str(key), bare}
-            row["calls_seen"] = sum(1 for c in calls if isinstance(c, dict)
-                                    and str(c.get("server")) in seen_by)
+            row["calls_seen"] = len(calls_to(seen_by, calls))
             ver = next((verified_by_name[n] for n in names if n in verified_by_name), None)
             row["verified"] = ver
             # What each tool was OBSERVED contacting, from the evidence archive; None when this
@@ -2919,6 +3368,10 @@ def api_state(d: dict[str, Any]) -> dict[str, Any]:
     for k in API_ALLOWED:
         if k in d:
             out[k] = _api_jsonable(d[k])
+    # Why a listed call was not checked, in the words every tab uses (not_checked.py).
+    for _r in out.get("recent_calls") or []:
+        if not_checked.is_not_checked(_r):
+            _r["cause"] = not_checked.row_words(_r)
     out["entries"] = {str(n): _api_entry(e) for n, e in (d.get("entries") or {}).items()
                       if isinstance(e, dict)}
     out["store"] = _api_jsonable(_api_store(d.get("store") or {}, d))
@@ -2927,13 +3380,30 @@ def api_state(d: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:                       # noqa: BLE001 — the rest of the state still ships
         out["tree"] = None
         out.setdefault("errors", {})["tree"] = f"{type(exc).__name__}: {exc}"
-    return out
+    # Shown, not stored (X6): aliases, store keys, `appeared` targets and a URL argument keep
+    # their path in the store; this route needs no token.
+    return _shown_json(out)
 
 
 def render(d: dict[str, Any], token: str = "", action: dict | None = None,
            q: str = "", tier_filter: str = "", sel: str = "", tl: str = "", tab: str = "",
            ag: str = "", br: str = "", tc: str = "", stale_token: bool = False,
            fresh_action: bool = False) -> str:
+    """The panel, as it is SHOWN (X6): `_render_stored` builds the page from the stored
+    identifiers, and no path secret in one of them leaves here. A row's link carries the shown
+    form, so `sel` and `br` are led back to the stored name first."""
+    known = known_idents(d)
+    return _shown_page(
+        _render_stored(d, token=token, action=action, q=q, tier_filter=tier_filter,
+                       sel=resolve_shown(sel, known), tl=tl, tab=tab, ag=ag,
+                       br=resolve_shown(br, known), tc=tc, stale_token=stale_token,
+                       fresh_action=fresh_action), d)
+
+
+def _render_stored(d: dict[str, Any], token: str = "", action: dict | None = None,
+                   q: str = "", tier_filter: str = "", sel: str = "", tl: str = "", tab: str = "",
+                   ag: str = "", br: str = "", tc: str = "", stale_token: bool = False,
+                   fresh_action: bool = False) -> str:
     """The panel.
 
     Built against how LiteLLM, OpenRouter, Snyk and Stainless actually present this, not invented:
@@ -2947,15 +3417,18 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     since last week" badge on three findings is not information.
     """
     from . import history as _h
-    from .status import HOLD_WORDS as _HOLD_WORDS
-    # Whether a changed server is HELD here: the hook's hold, so the words follow the hook.
-    _held = _hold_state(d)
-    _hold_words = _HOLD_WORDS[_held]
-    _blk = {"all": "Blocked", "some": "Blocked where the guard hook is installed",
-            "none": "NOT held — no guard hook is installed here"}[_held]
-    _hold_look = {"all": "your agents cannot call it until you look",
-                  "some": "agents with the guard hook cannot call it until you look",
-                  "none": "no guard hook is installed here to hold it"}[_held]
+    from . import hold as _hold
+    # WHAT THE HOOK DOES TO EACH CHANGED SERVER (F1; W1, X1): one answer per server, from the
+    # hook's own predicates (hold.py), worded in the founder's three states and gated on whether
+    # a guard hook is installed here. No tab words a changed server any other way.
+    _cover = _hold_cover(d)
+    _holds_by_key = _holds(d)
+
+    def _hold_state_of(k: "str | None") -> str:
+        return _hold.state_here(_holds_by_key.get(str(k)), _cover)
+
+    def _hold_say(k: "str | None") -> str:
+        return _hold.words_here(_holds_by_key.get(str(k)), _cover)
 
     def _origin_of(keys: "list[str]") -> "list[str | None]":
         """Each key's baseline origin — history's one rule — for the "since you approved" words."""
@@ -2999,8 +3472,13 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     act = d.get("activity") or {}
     calls = d.get("recent_calls") or []
     rows = _agent_rows(d)
-    covered = sum(n for _, _, s, n, _ in rows if s == "on")
-    uncovered = sum(n for _, _, s, n, _ in rows if s != "on")
+    # SERVERS, each once (W14): "18 covered · 2 not" summed each agent's server count, so a server
+    # in two agents' configs was two, and the header did not say what it counted.
+    _hooked = {c for c, _, s, _, _ in rows if s == "on"}
+    _cfg = [e for e in (d.get("entries") or {}).values()
+            if isinstance(e, dict) and e.get("_clients") and not e.get("_baseline_only")]
+    covered = sum(1 for e in _cfg if _hooked & {str(c) for c in e["_clients"]})
+    uncovered = len(_cfg) - covered
 
     # --- the session record: one row per agent run, newest first -------------------------------
     # ONE folding rule, shared by sessions / activity / evidence / Trust: rows about servers
@@ -3026,7 +3504,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     all_sessions = sessions_summary(_sess_calls)
     for s in all_sessions[:10]:
         sid = s["session"]
-        shown = _esc(sid[:12] + ("…" if len(sid) > 12 else ""))
+        sid_shown = _esc(sid[:12] + ("…" if len(sid) > 12 else ""))
         denied = (f'<span class="chip bad">{s["denied"]}</span>' if s["denied"] else "0")
         # The bare time-of-day slice interleaved sessions from different DAYS as apparently
         # unsorted times ([FOUNDER] 2026-08-15: "the session information is not correct" — it
@@ -3051,7 +3529,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                  f'<table class="mini"><thead><tr><th>when</th><th>verdict</th><th>tool</th>'
                  f'<th>server</th></tr></thead><tbody>{drill_rows}</tbody></table></details>')
         sess_parts.append(
-            f'<tr><td class="nm" title="{_esc(sid)}">{shown}<br>{drill}</td>'
+            f'<tr><td class="nm" title="{_esc(sid)}">{sid_shown}<br>{drill}</td>'
             f'<td>{_esc(s["agent"])}</td>'
             f'<td class="num">{s["calls"]}</td><td class="num">{denied}</td>'
             f'<td class="num">{s["servers"]}</td><td class="dim">{last}</td></tr>')
@@ -3061,7 +3539,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     if _foreign_sessions:
         sess_parts.append(
             f'<tr><td colspan="6" class="dim">{len(_foreign_sessions)} session(s) touched only '
-            f'servers not in your current fleet (removed servers and old test fixtures) — '
+            f'servers not in any agent config mcpgawk read on this machine — '
             f'folded, kept in the exports.</td></tr>')
     sess = "".join(sess_parts) or \
         '<tr><td colspan="6" class="dim">Nothing recorded yet — use your agent once.</td></tr>'
@@ -3074,23 +3552,34 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     # 2 At baseline" (16) under a headline saying "12 servers · 4 remembered, configured nowhere
     # now" (walk, 2026-09-05). The rail badge already excluded them; these did not.
     _fleet = [r for r in classified if not (r[1] or {}).get("_baseline_only")]
-    counts = {t: sum(1 for r in _fleet if r[3] == t) for t, _, _ in TIERS}
-    total = max(len(_fleet), 1)
+    # A chip counts SERVERS (tier_servers), not table rows: a record reached under two config
+    # names is one server, as status counts it (X5).
+    _tier_servers = tier_servers(_fleet, d)
+    counts = {t: len(_tier_servers[t]) for t, _, _ in TIERS}
+    # The bar's segments do not overlap: Held is a part of Changed (X5), so the Changed segment
+    # is the changed servers that are not held.
+    _seg_n = {**counts, "changed": counts["changed"] - counts["blocked"]}
+    total = max(sum(_seg_n.values()), 1)
 
     # Metric cards were removed with the 2026-07-31 redesign: the approved mockup carries these
     # numbers in the pill rail counts and the filter-row count instead of a card strip.
 
     # --- coverage bar. The unverified segment is the point --------------------------------------
     segs = "".join(
-        f'<span class="seg {t}" style="width:{counts[t] / total * 100:.1f}%" '
+        f'<span class="seg {t}" style="width:{_seg_n[t] / total * 100:.1f}%" '
         f'title="{_esc_attr(label)}: {counts[t]}"></span>'
-        for t, label, _ in TIERS if counts[t])
+        for t, label, _ in _shown_tiers(TIERS) if _seg_n[t])
     # The tier DESCRIPTIONS existed since the TIERS table was written and were discarded by every
     # renderer (24 Aug audit) — they surface here as tooltips, so the legend explains itself.
+    # WITH NO GUARD HOOK NOTHING IS HELD, and no hold word is printed (F1): the Held tier is
+    # left out of the legend and the filter's list rather than shown as "Held 0".
+    from . import hold as _hold_t
+    _tiers_here = [row for row in TIERS
+                   if row[0] != "blocked" or _hold_cover(d) != _hold_t.COVER_NONE]
     legend = "".join(
         f'<span class="lg" title="{_esc_attr(why)}"><i class="sw {t}"></i>'
         f'{_esc(label)} <b>{counts[t]}</b></span>'
-        for t, label, why in TIERS)
+        for t, label, why in _shown_tiers(_tiers_here))
     coverage = f'<div class="bar">{segs}</div><div class="legend">{legend}</div>'
 
     # --- servers (the landing view) -------------------------------------------------------------
@@ -3180,6 +3669,11 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                                    known={n for n, _e, _k, _t in classified})
 
     sel_active = bool(sel) and any(n == sel for n, _, _, _ in classified)
+    # A LINK TO NO SERVER SAYS SO. An unknown `sel=` rendered the whole page with nothing open and
+    # no word about it (X18, 2026-11-27).
+    _sel_notice = ("" if not sel or sel_active else
+                   f'<div class="note warn">No server named {_esc(shown(sel))} is on this '
+                   f'machine, so no detail is open. Every server is listed below.</div>')
     drawer = ""
     srows: list[str] = []
     #: Baseline-only servers render grouped under ONE band that states their shared fact once,
@@ -3190,6 +3684,8 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     #: in the store, `approve` would still adopt it, and the scan and status still name it — so
     #: they get their own band stating what is true of them (follow-up walk, 2026-10-05).
     hg_rows: list[str] = []
+    #: The fleet rows this render shows, for the filter's own count of servers (X5, X9).
+    _shown_fleet: list[tuple[str, dict, str | None, str]] = []
     _held_keys = set(_h.held(store)) if isinstance(store, dict) else set()
     #: Servers whose ONLY blocker is a browser sign-in — the one ask a machine cannot do for the
     #: operator, so the briefing strip names them (founder, 24 Aug: "the only time it should ask
@@ -3213,15 +3709,16 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
             except Exception:                      # noqa: BLE001 — a state is never a blocker
                 pass
     _auth_all: list[str] = list(_auth_asks)
-    _auth_blocked: list[str] = [n for n in _auth_all
-                                if (_signin_by_name.get(n) or {}).get("terminal")]
-    _auth_asks = [n for n in _auth_all if n not in set(_auth_blocked)]
+    #: The one partition (X8): the strip, the cards and the `tier=signin*` filters read it.
+    _signin_parts = signin_partition(d)
+    _auth_blocked: list[str] = _signin_parts["walled"] + _signin_parts["aside"]
+    _auth_asks = list(_signin_parts["yours"])
     #: name -> measured tool count, so the sign-in card can say whether the server has been
     #: measured at all (kite: 22 tools signed out) or genuinely stays unmeasured (notion: 401).
     _tools_by_name: dict[str, int] = {}
     _ghosts = 0                      # remembered in the trust store, configured nowhere now
     for name, entry, key, tier in classified:
-        detail = server_detail(store, key, calls) if key else None
+        detail = server_detail(store, key, _fleet_rows, names=[name]) if key else None
         local = "local" if entry.get("command") else "remote"
         # A server present in the trust store but in nobody's config right now. It is shown (its
         # absence from this page was the defect) but must not be presented as something an agent
@@ -3248,15 +3745,25 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         # notice — hiding it inside a bare count is the worst place to lose it.
         tools_approved = len(detail["approved_tools"]) if detail else 0
         drift_note = ""
-        if detail and isinstance(tools, int) and tools_approved and tools != tools_approved:
-            more = tools - tools_approved
+        _added, _removed = tool_delta(detail) if detail else ([], [])
+        if detail and isinstance(tools, int) and tools_approved and (_added or _removed):
             # A NUMERIC COLUMN CARRIES NUMBERS; the annotation gets its own non-breaking line
             # under the number. The old inline parenthetical ("(92 approved, 3 added since)")
             # wrapped across four lines inside the narrow tools column (founder, 24 Aug); the
             # full sentence survives in the tooltip.
-            drift_note = (f'<span class="dt" title="{tools_approved} approved, '
-                          f'{abs(more)} {"added" if more > 0 else "removed"} since">'
-                          f'{"+" if more > 0 else "−"}{abs(more)} since approval</span>')
+            # ADDS AND REMOVES, EACH UNDER ITS OWN WORD (tool_delta). This printed the net of the
+            # two counts as one figure: 22 approved, all 22 gone and 8 new read "14 removed
+            # since" beside /next's "8 added · 22 removed", and a server that lost eight tools
+            # and gained eight showed no note at all (X10, 2026-11-27).
+            _since = " and ".join(([f"{len(_added)} added"] if _added else [])
+                                  + ([f"{len(_removed)} removed"] if _removed else []))
+            _signed = " ".join(([f"+{len(_added)}"] if _added else [])
+                               + ([f"−{len(_removed)}"] if _removed else []))
+            # "approved" only for a baseline a person approved (X12), as the detail page says.
+            _by_person = detail.get("by_person", True)
+            drift_note = (f'<span class="dt" title="{tools_approved} '
+                          f'{"approved" if _by_person else "in its baseline"}, {_since} since">'
+                          f'{_signed} since {"approval" if _by_person else "its baseline"}</span>')
         checked = min(((d.get("verified_runs") or {}).get(name) or {}).get("toolsChecked") or 0,
                       tools if isinstance(tools, int) else 0)
         # Two row actions. `approve` is offered only when this server is actually waiting on a
@@ -3325,7 +3832,21 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
             # server) never can be here. The founder pointed at the wall of repeats twice.
             none_observed = bool(dvo_rows) and not any(r["observed"] for r in dvo_rows)
             unobservable = none_observed and _auth_shaped(entry)
-            if unobservable:
+            # WRAP SAW IT RUN. "OBSERVED via wrap … N calls seen" above "Nothing here was
+            # observed, and cannot be" (X14, 2026-11-27): the verify sentence must not deny what
+            # wrap recorded. The record is looked up by its STORE KEY first, so two records under
+            # one config name (kite, kite#2) each read their own, never the other's.
+            _wo_all = d.get("wrap_observed") or {}
+            _wo_here = _wo_all.get(str(key or "")) if key else None
+            _wo_here = _wo_here if isinstance(_wo_here, dict) else _wo_all.get(name)
+            _wrap_calls = int((_wo_here or {}).get("calls_seen") or 0) \
+                if isinstance(_wo_here, dict) else 0
+            if none_observed and _wrap_calls:
+                why = (f"No verify run recorded behaviour for these tools, so every row below is "
+                       f"DECLARED only: the server's own word, unchecked. wrap saw "
+                       f"{count_noun(_wrap_calls, 'call')} to it (above); wrap watches calls, it "
+                       f"does not verify behaviour.")
+            elif unobservable:
                 why = ("Nothing here was observed, and cannot be: this server signs in through a "
                        "browser (mcp-remote) before it lists tools, and a verify run has no browser. "
                        "Every row below is DECLARED only — the server's own word, unchecked.")
@@ -3337,10 +3858,11 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                 why = ""
             dvo_parts = []
             for r in dvo_rows:
-                base = {"approved": "ok", "added": "warn", "gone": "bad"}[r["baseline"]]
+                base = {"approved": "ok", "in baseline": "", "changed": "warn", "added": "warn",
+                        "removed": "bad", "gone": "bad"}[r["baseline"]]
                 if r["observed"]:
                     obs_cell = f'<span class="chip warn">{_esc(r["observed"])}</span>'
-                elif r["baseline"] == "gone":
+                elif r["baseline"] in ("gone", "removed"):
                     obs_cell = '<span class="dim">—</span>'
                 elif none_observed:
                     obs_cell = '<span class="dim">—</span>'   # stated once above, not 22 times
@@ -3370,8 +3892,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                 # as a quieter kind of verified. `not_tested` is printed in full: those checks need
                 # verify's sandbox, and absence of a signal from a check never run is not a clean
                 # result.
-                _ob = (d.get("wrap_observed") or {}).get(name) \
-                    or (d.get("wrap_observed") or {}).get(str(key or ""))
+                _ob = _wo_here                     # by store key first (X14)
                 _ob_block = ""
                 if isinstance(_ob, dict):
                     _ex = ", ".join(str(t) for t in (_ob.get("tools_exercised") or [])[:8]) or "none"
@@ -3393,7 +3914,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
   <header class="mhead">
     <span class="mmark {_tag[tier]}">{_esc(_dmark)}</span>
     <div class="mtitle"><h3>{_esc(name)}</h3>
-      <span class="id">{_esc(key if key else "mcp:" + name)}</span></div>
+      <span class="id">store key {_esc(key if key else "mcp:" + name)}</span></div>
     <span class="chip {_tag[tier]}"><i></i>{_esc(_tlabel[tier])}</span>
     <a class="mclose" href="{_rowurl(None)}" aria-label="Close" title="Close">&times;</a>
   </header>
@@ -3403,15 +3924,20 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     <div class="stat"><span class="sl">Transport</span><span class="sv">{_esc(detail['transport'] or local)}</span></div>
     <div class="stat"><span class="sl">Protocol</span><span class="sv">{_esc(detail['protocol'] or '—')}</span></div>
     <div class="stat"><span class="sl">Tools now</span><span class="sv">{len(detail['current_tools'])}</span></div>
-    <div class="stat"><span class="sl">Approved</span><span class="sv">{len(detail['approved_tools'])}</span></div>
+    <div class="stat"><span class="sl">{_esc(_baseline_label(detail, entry))}</span><span class="sv">{len(detail['approved_tools'])}</span></div>
     <div class="stat"><span class="sl">Watched</span><span class="sv">{checked}</span></div>
     <div class="stat"><span class="sl">Isolation</span><span class="sv">{_esc(backend or 'none')}</span></div>
     <div class="stat"><span class="sl">Context cost</span><span class="sv">{_cost:,} tok</span></div>
     <div class="stat"><span class="sl">Snapshots</span><span class="sv">{detail['snapshots']}</span></div>
     <div class="stat"><span class="sl">Measured</span><span class="sv">{_esc(detail['measured_at'][:10] or '—')}</span></div>
-    <div class="stat"><span class="sl">Also known as</span><span class="sv">{_esc(', '.join(detail['aliases']) or '—')}</span></div>
+    <div class="stat"><span class="sl">Also known as</span><span class="sv">{_esc(', '.join(a for a in detail['aliases'] if a != name) or '—')}</span></div>
   </div>
   {callout}
+  {(f'<div class="unobs">{_esc(_hold_say(key))}.'
+    + (f' ({_esc(_hold.why_words(_holds_by_key.get(key), _cover))}.)'
+       if _hold.why_words(_holds_by_key.get(key), _cover) else '')
+    + ('' if _cover == _hold.COVER_NONE else ' ' + _esc(_hold.STANDING_LINE))
+    + '</div>') if key and key in (d.get("pending") or []) else ''}
   {_ob_block}
   <div class="ddh">what the guard has seen</div>
   <div class="tscroll"><table class="mini"><tbody>{tool_lines}</tbody></table></div>
@@ -3429,14 +3955,13 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
             drawer = f"""<aside class="side">
   <header class="mhead">
     <span class="mmark {_tag[tier]}">{_esc(_dmark)}</span>
-    <div class="mtitle"><h3>{_esc(name)}</h3><span class="id">mcp:{_esc(name)}</span></div>
+    <div class="mtitle"><h3>{_esc(name)}</h3><span class="id">no record in the store yet</span></div>
     <span class="chip {_tag[tier]}"><i></i>{_esc(_tlabel[tier])}</span>
     <a class="mclose" href="{_rowurl(None)}" aria-label="Close" title="Close">&times;</a>
   </header>
   {f'<div class="mactions">{act_cell}</div>' if act_cell else ''}
   <div class="mbody">
-  <div class="unobs">Never measured — nothing is recorded for this server yet. Re-scan records
-    its declared surface; verify watches it run.</div>
+  {_unmeasured_words(_signin_by_name.get(name) or {})}
   </div>
 </aside>"""
         # SERVER-SIDE FILTERING. The CSP here is `default-src 'none'` — no script — so a filter is a
@@ -3446,10 +3971,15 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         # wrong before: a server waiting on a person can sit in any tier. The briefing strip links
         # here, so the control lands on exactly the servers it just counted instead of on a tier
         # list that does not contain them.
-        if tier_filter == "signin":
-            if not _login_button_applicable(entry, name):
+        if tier_filter in SIGNIN_FILTERS:
+            # The rows ONE sentence counted (signin_partition): "signin" is the servers a person
+            # here can sign in to. It showed every server with a sign-in flow, so "1 sign-in(s)"
+            # and "2 server(s) cannot be signed into" both landed on four rows (X8).
+            if name not in _signin_parts[SIGNIN_FILTERS[tier_filter]]:
                 continue
-        elif tier_filter and tier != tier_filter:
+        elif tier_filter and tier != tier_filter and not (
+                tier_filter == "changed" and tier == "blocked"):
+            # Changed lists every changed server, the held ones too (X5).
             continue
         # Search the names each CLIENT uses too, not only the display name. One server can be
         # configured under a different name in every tool, so a reader typing the name their own
@@ -3505,6 +4035,8 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
             watched_s = (f'<span class="wt" title="{checked} of {tools} tools watched by a '
                          f'verify run">{checked}/{tools} watched</span>'
                          if checked and isinstance(tools, int) and checked < tools else '')
+            if not _baseline_only:
+                _shown_fleet.append((name, entry, key, tier))
             (hg_rows if (_baseline_only and key in _held_keys)
              else bo_rows if _baseline_only else srows).append(f"""<div class="row{' sel' if _is_sel else ''}">
   {who}
@@ -3517,6 +4049,42 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
 </div>""")
 
     _shown = len(srows) + len(bo_rows) + len(hg_rows)   # the filter count counts ROWS, never a band
+    # Leaving a filter keeps the person on this tab: the link dropped `tab=n0` and landed them on
+    # Today (X9, 2026-11-27).
+    _clearurl = "/?" + "&amp;".join(([f"t={_urlq(token)}"] if token else []) + ["tab=n0"])
+    # WHAT THE ROWS ARE, WHERE A ROW IS NOT ONE SERVER (X5, X9). The chip that led here counts
+    # servers; a server configured under two names is two rows, two records answering to one
+    # name are one row, and a record in no config sits under its own band.
+    _shown_servers = len(set().union(*tier_servers(_shown_fleet, d).values())) if _shown_fleet else 0
+    _rows_note = ""
+    if _shown_servers != len(srows):
+        # The reason is the one for THIS direction: more servers than rows is two records
+        # answering to one config name; fewer is one server configured under several names.
+        _why_rows = ("two records can answer to one config name" if _shown_servers > len(srows)
+                     else "a server configured under several names has a row for each")
+        _rows_note += (f' · {_shown_servers} server{"s" if _shown_servers != 1 else ""} in '
+                       f'{len(srows)} row{"s" if len(srows) != 1 else ""}: {_why_rows}')
+    if bo_rows or hg_rows:
+        _n_out = len(bo_rows) + len(hg_rows)
+        _rows_note += (f' · and {_n_out} record{"s" if _n_out != 1 else ""} in no agent’s '
+                       f'config, under {"their" if _n_out != 1 else "its"} own heading')
+    if tier_filter == "findings":
+        # The chip counts servers whose WORST state is a finding. One that is also held, changed
+        # or appeared is under that tier, and is said here: `tier=findings` read 0 beside a
+        # Findings tab listing 29 (X9).
+        _f_names = {str(f.get("server") or "") for f in (d.get("findings") or [])
+                    if isinstance(f, dict) and not f.get("first_party") and not muted_by_you(f)}
+        _f_else: dict[str, int] = {}
+        for _fn_, _fe_, _fk_, _ft_ in _fleet:
+            if _fn_ in _f_names and _ft_ != "findings":
+                # A held server is under Changed, the chip that counts it (X5).
+                _fl_ = _tlabel[shown_tier(_ft_)]
+                _f_else[_fl_] = _f_else.get(_fl_, 0) + 1
+        if _f_else:
+            _fe_n = sum(_f_else.values())
+            _rows_note += (f' · {_fe_n} more server{"s" if _fe_n != 1 else ""} with findings '
+                           f'{"are" if _fe_n != 1 else "is"} under '
+                           + ", ".join(_l for _t, _l, _w in TIERS if _l in _f_else))
     _band = (f'<div class="grpband">Approved but in no agent’s config ({len(bo_rows)}) '
              f'— nothing can call these right now</div>' if bo_rows else '')
     _hg_band = (f'<div class="grpband">Appeared, then removed from every config — never approved '
@@ -3524,7 +4092,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     _rows_html = ("".join(srows) + _hg_band + "".join(hg_rows) + _band
                   + "".join(bo_rows)) or (
         '<div class="note" style="margin-top:13px">Nothing matches. '
-        f'<a href="/?t={_esc(token)}">Clear the filter.</a></div>')
+        f'<a href="{_clearurl}">Clear the filter.</a></div>')
     servers_table = (
         '<div class="thead"><span>server</span><span>transport</span>'
         '<span class="cl-agents">agents</span><span class="n cl-num">tools</span>'
@@ -3550,7 +4118,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     cov_bars = "".join(
         f'<div class="cbar"><span class="lb">{_esc(n)}</span>'
         f'<div class="track"><div class="fill" style="width:{(c / t * 100) if t else 0:.0f}%">'
-        f'</div></div><span class="vl">{c} / {t}</span></div>'
+        f'</div></div><span class="vl">{_watched_words((c, t), None)}</span></div>'
         for n, (c, t) in sorted(_cov.items(), key=lambda kv: (kv[1][0] - kv[1][1], kv[0]))) or \
         ('<div class="unobs">No server has been measured yet — nothing to draw a bar from. '
          'An empty chart here is not coverage.</div>')
@@ -3566,7 +4134,10 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                                 + [f"tier={_urlq(t)}", "tab=n0"]))
     _radar = "".join(
         f'<a class="chip {_tag[t]} bchip" href="{_tierurl(t)}"><i></i>{counts[t]} {_esc(lbl)}</a>'
-        for t, lbl, _why in TIERS if counts[t])
+        for t, lbl, _why in _shown_tiers(TIERS) if counts[t])
+    if _radar:
+        # The chips count SERVERS, and say so where they stand beside counts of calls (W9).
+        _radar = '<small class="dim blead">Servers by state:</small> ' + _radar
     # THE CHANGE WINDOW ("Changes (7d)"): how many servers first moved off their approved pin
     # this week — the fleet's change rate, from sightings already in the store. Distinct from
     # the Changed tier, which is what is STILL pending; a server changed and approved on
@@ -3576,17 +4147,19 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     if _moved_7d:
         # "first seen changed in 7d" collided with "first seen", the product's own term for a
         # sighting baseline (2026-10-09). Say what it counts and how it differs from Changed.
-        _radar += (f'<a class="chip warn bchip" href="{_tierurl("changed")}" title="'
+        # NOT A LINK: no filter shows this set. It linked to `tier=changed`, whose rows are what
+        # is still waiting, so a chip saying 5 landed on a different number of rows (X9).
+        _radar += (f'<span class="chip warn bchip" title="'
                    f'moved off their approved pin in the last 7 days, pending or since approved '
-                   f'(Changed counts only what is still pending): '
+                   f'(the tier chips count only what is still pending): '
                    f'{_esc(", ".join(_h.display_name(store, k) for k, _ in _moved_7d[:8]))}">'
-                   f'<i></i>{len(_moved_7d)} changed this week</a>')
+                   f'<i></i>{len(_moved_7d)} changed this week</span>')
     _asks = []
     if _auth_asks:
         _who = ", ".join(_esc(n) for n in _auth_asks[:2]) + \
                (f" +{len(_auth_asks) - 2} more" if len(_auth_asks) > 2 else "")
         _asks.append(f'<a class="bask" href="{_tierurl("signin")}">'
-                     f'{len(_auth_asks)} sign-in(s) — {_who}</a>')
+                     f'{len(_auth_asks)} sign-in{"s" if len(_auth_asks) != 1 else ""} — {_who}</a>')
     if pending:
         _asks.append(f'<label class="bask" for="n3">{len(pending)} approval(s) waiting</label>')
     # ONE FLEET, ONE NUMBER. This screen and /next are rendered from the same collect(), and
@@ -3606,9 +4179,11 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     # do yourself". Four items: a LOW finding and monitoring off (live), two observed claude.ai
     # connectors (terminal). Wherever both sets are non-empty the terminals are "another N", so
     # nobody reads them as the same N, and the body names them too.
-    _term_words = ((f"another {_queue_term}" if _queue_live else f"{_queue_term}")
-                   + " cannot be finished from here") if _queue_term else ""
-    _queue_rest = len(_queue_live) - len(_auth_asks) - (1 if pending else 0)
+    _term_words = terminal_words(_queue_all, len(_queue_live))
+    # THE REST IS WHAT THE STRIP HAS NOT NAMED: the live items that are neither a sign-in nor an
+    # approval. It subtracted 1 when anything was pending, not the number pending, so seven
+    # approvals left "14 more to review" where eight were left (X7, 2026-11-27).
+    _queue_rest = sum(1 for it in _queue_live if it.get("kind") not in ("signin", "decision"))
     if _queue_rest > 0:
         # "MORE" ONLY WHEN THERE IS SOMETHING TO BE MORE THAN. On a fleet with no sign-in and no
         # pending approval this chip is the ONLY thing in the line, and it read "Needs you: 5 more
@@ -3660,7 +4235,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         # "Its tools stay unmeasured" was printed for kite and Revolut X, both measured (22 and
         # 21 tools) minutes earlier by a scan. Say what is true for THIS server.
         _until = (f"Measured signed out: {_nt} tool{'s' if _nt != 1 else ''}. Sign in to "
-                  f"measure what it shows a signed-in session." if _nt
+                  f"measure what it shows to a signed-in session." if _nt
                   else "Until then its tools stay unmeasured.")
         _cards.append(f'<div class="ask"><span class="ak">sign in — only you can</span>'
                       f'<h5>{_esc(_n)} is waiting on a browser sign-in</h5>'
@@ -3677,25 +4252,25 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     # a single line said "their vendor does not let mcpgawk sign in yet" about a server the PERSON
     # had set aside, which is false about the vendor and would be the first thing the founder read
     # after pressing the button built for them.
-    _walled = [n for n in _auth_blocked
-               if (_signin_by_name.get(n) or {}).get("state") == "blocked_vendor"]
-    _aside = [n for n in _auth_blocked
-              if (_signin_by_name.get(n) or {}).get("state") == "set_aside"]
+    _walled = list(_signin_parts["walled"])
+    _aside = list(_signin_parts["aside"])
     if _walled:
         _vendors = sorted({(_signin_by_name.get(n) or {}).get("vendor") or "their vendor"
                            for n in _walled})
         _bw = ", ".join(_vendors)
-        _calm_cards.append(f'<div class="ask calm">{len(_walled)} server(s) cannot be signed into '
+        _calm_cards.append(f'<div class="ask calm">{len(_walled)} '
+                      f'server{"s" if len(_walled) != 1 else ""} cannot be signed into '
                       f'from here — {_esc(", ".join(_walled))}: {_esc(_bw)} '
                       f'{"do" if len(_vendors) > 1 else "does"} not let mcpgawk sign in yet. '
-                      f'Not yours to finish — <a href="{_tierurl("signin")}">show them in the '
-                      f'fleet</a></div>')
+                      f'Not yours to finish — <a href="{_tierurl("signin_walled")}">show '
+                      f'{"them" if len(_walled) > 1 else "it"} in the fleet</a></div>')
     if _aside:
-        _calm_cards.append(f'<div class="ask calm"><span>{len(_aside)} server(s) set aside by you — '
+        _calm_cards.append(f'<div class="ask calm"><span>{len(_aside)} '
+                      f'server{"s" if len(_aside) != 1 else ""} set aside by you — '
                       f'{_esc(", ".join(_aside))}: you recorded that {"they are" if len(_aside) > 1 else "it is"} '
                       f'not available to you, so mcpgawk stops asking. Still listed, and you can '
                       f'put {"them" if len(_aside) > 1 else "it"} back — '
-                      f'<a href="{_tierurl("signin")}">show {"them" if len(_aside) > 1 else "it"} in '
+                      f'<a href="{_tierurl("signin_aside")}">show {"them" if len(_aside) > 1 else "it"} in '
                       f'the fleet</a></span></div>')
     _appeared_d = d.get("appeared") or {}
     if _appeared_d:
@@ -3712,12 +4287,9 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                       + (f'after you approved {"them" if len(pending) != 1 else "it"}'
                          if _h.vouched(_origin_of(pending)) else
                          _h.since_words(_origin_of(pending))) + '</h5>'
-                      + {"all": '<p>Held by the guard hook meanwhile — the rug-pull shape is '
-                                'exactly this.</p>',
-                         "some": '<p>Held meanwhile where the guard hook is installed — the '
-                                 'rug-pull shape is exactly this.</p>',
-                         "none": '<p>Not held by a guard hook: none is installed here. Run '
-                                 '<code>mcpgawk</code> to add it.</p>'}[_held]
+                      + f'<p>{_esc(_hold_counts(d)[:1].upper() + _hold_counts(d)[1:])}.'
+                      + (' Run <code>mcpgawk</code> to add it.</p>' if _cover == _hold.COVER_NONE
+                         else f' {_esc(_hold.STANDING_LINE)}</p>')
                       + 
                       '<label class="act-btn albl" for="n3">Review &amp; decide</label></div>')
     # THE SAME CONTRADICTION, ONE ELEMENT DOWN. These cards are built from sign-ins and pending
@@ -3744,18 +4316,30 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     _app_why = (f"appeared after your fleet approval on {d.get('appeared_since') or 'an earlier date'}"
                 f" — named, not trusted")
     _trows = []
+    #: The rows given a line of their own above the folded groups: a group line counts only the
+    #: rows left, so a server is on Today once (X5: an unverified server with a blocked call had
+    #: its own row and was counted again in "unverified (N)").
+    _named_rows: set[tuple[str, str | None]] = set()
     for _n2, _e2, _k2, _t2 in classified:
         _is_auth = _n2 in _auth_all
         _st2 = _signin_by_name.get(_n2) or {}
-        if _t2 not in _PROBLEM and not _is_auth:
+        # A BLOCKED CALL IN THE LOG keeps the server on this list, whatever its tier: the tier
+        # no longer says it (X5), and "the guard stopped something" is worth a row.
+        _blk2 = had_blocked_call(_n2, d)
+        if _t2 not in _PROBLEM and not _is_auth and not _blk2:
             continue
-        if _t2 == "blocked" and _e2.get("_baseline_only") and _k2 not in _held_keys:
+        if ((_blk2 and _t2 not in ("appeared", "findings")) and _e2.get("_baseline_only")
+                and _k2 not in _held_keys):
             continue                                   # folded to one group line below
         # THE PROBLEM KEEPS ITS NAME. A sign-in is an ask, not a state: kite (findings) and
         # Revolut X (measured, at baseline) both rendered as "waiting on your browser sign-in"
         # here, hiding the finding and contradicting the Servers table one click away.
-        if _t2 == "changed":
-            _why2 = f"changed {_since_approval(_k2)} — {_hold_words}"
+        if _t2 in ("changed", "blocked"):
+            # Held is a changed server too: one sentence, with the hold source's own words.
+            # After a blocked call the row keeps the order it always had ("a call was blocked ·
+            # also changed …"): the drift is as pending either way (2026-10-05).
+            _why2 = (f"a call was {BLOCKED} · also changed {_since_approval(_k2)} — {_hold_say(_k2)}"
+                     if _blk2 else f"changed {_since_approval(_k2)} — {_hold_say(_k2)}")
             # A changed server with findings says BOTH: the reorder that made the counts agree
             # must not hide the conviction ("a server we convicted is not at its baseline").
             _nf2 = _f_by_srv.get(_n2, 0)
@@ -3765,41 +4349,42 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
             _nf = _f_by_srv.get(_n2, 0)
             _why2 = (f"{_nf} finding{'s' if _nf != 1 else ''} to review" if _nf
                      else "has findings on record")
+            if _blk2:
+                _why2 = f"a call was {BLOCKED} · {_why2}"
         elif _t2 == "appeared":
             _why2 = (f"{_HELD_GONE} — its sighting is kept" if _e2.get("_baseline_only")
                      else _app_why)
+            if _blk2:
+                # A strict-mode block of an appeared server is BOTH; the reason it was blocked
+                # is that nobody approved it, so the row must not shrink to a bare "blocked".
+                _why2 += f" · a call was {BLOCKED}"
             # APPEARED OUTRANKS CHANGED (the pinned order), but the drift is still pending: the
             # tile, the ask card and the strip all count it. A row saying only "appeared" left
             # Today counting one changed server and naming none (2026-10-05).
             if _k2 and _k2 in (pending or []):
-                _why2 += f" · also changed {_since_approval(_k2)} — {_hold_words}"
+                _why2 += f" · also changed {_since_approval(_k2)} — {_hold_say(_k2)}"
             _nf2 = _f_by_srv.get(_n2, 0)
             if _nf2:
                 _why2 += f" · {_nf2} finding{'s' if _nf2 != 1 else ''} to review"
-        elif _t2 == "blocked":
-            # A strict-mode deny of an appeared server is BOTH; the reason it was refused is that
-            # nobody approved it, so the row must not shrink to a bare "blocked".
-            _why2 = (f"{_app_why} · a call was denied" if _n2 in _appeared_d
-                     else "a call was denied")
-            # BLOCKED OUTRANKS CHANGED too, and the drift is just as pending: the same suffixes
-            # as the appeared branch, or Today counts a changed server it never names
-            # (2026-10-05). "a call was denied", not "blocked": the chip already says Blocked.
-            if _k2 and _k2 in (pending or []):
-                _why2 += f" · also changed {_since_approval(_k2)} — {_hold_words}"
-            _nf2 = _f_by_srv.get(_n2, 0)
-            if _nf2:
-                _why2 += f" · {_nf2} finding{'s' if _nf2 != 1 else ''} to review"
+        elif _blk2 and not _is_auth:
+            # No tier of its own (X5): the row said "a call was denied" beside a chip saying
+            # Blocked until 2026-11-27; one outcome, one word (FOUNDER, W8). The chip beside it
+            # is the server's own state.
+            _why2 = f"a call was {BLOCKED}"
         else:
             _why2 = _st2.get("row") or "waiting on your browser sign-in"
             if _st2.get("state") == "blocked_vendor" and _st2.get("vendor"):
                 _why2 = f"{_st2['vendor']} does not let mcpgawk sign in — {_why2}"
         if _is_auth and _t2 in _PROBLEM:
             _why2 += f" · also {_st2.get('row') or 'waiting on your sign-in'}"
+        elif _is_auth and _blk2:
+            _why2 += f" · a call was {BLOCKED}"
         _w2 = [w for w in re.split(r"[^0-9A-Za-z]+", _n2) if w]
         _mk2 = ((_w2[0][0] + (_w2[1][0] if len(_w2) > 1 else (_w2[0][1:2] or ""))).upper()
                 if _w2 else "?")
-        _lbl2, _tg2 = ((_tlabel[_t2], _tag[_t2]) if _t2 in _PROBLEM
+        _lbl2, _tg2 = ((_tlabel[_t2], _tag[_t2]) if _t2 in _PROBLEM or not _is_auth
                        else (_st2.get("chip") or "Needs sign-in", _st2.get("tag") or ""))
+        _named_rows.add((_n2, _k2))
         _trows.append(
             f'<tr><td class="tmk"><span class="mmark {_tg2}" style="width:26px;height:26px;'
             f'font-size:11px;border-radius:7px">{_esc(_mk2)}</span></td>'
@@ -3811,13 +4396,20 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     # Every remembered-only record, whatever tier it would sort into — four of them read as
     # "unverified (4)" on Today while the headline called them "remembered, configured nowhere".
     _bo_n = sum(1 for _n2, _e2, _k2, _t2 in classified
-                if _e2.get("_baseline_only") and _k2 not in _held_keys)
-    # Subtract EVERY sign-in-state server that already has its own row above, not just the
-    # actionable one: the vendor-blocked and set-aside rows were also inside "unverified (N)",
-    # so the list said 5 where the chip said 6 and the page summed to 21 rows for 17 servers
-    # (2026-10-09). One server, one row or one group.
-    _quiet_unv = counts.get("unverified", 0) - sum(
-        1 for _n3, _e3, _k3, _t3 in classified if _n3 in _auth_all and _t3 == "unverified")
+                if _e2.get("_baseline_only") and _k2 not in _held_keys
+                and (_n2, _k2) not in _named_rows)
+    # Subtract EVERY server that already has its own row above, not just the sign-in ones: the
+    # vendor-blocked and set-aside rows were also inside "unverified (N)", so the list said 5
+    # where the chip said 6 and the page summed to 21 rows for 17 servers (2026-10-09), and a
+    # server with a blocked call was counted twice the same way (X5). One server, one row or
+    # one group.
+    def _left(tier: str) -> int:
+        return sum(1 for _n3, _e3, _k3, _t3 in classified
+                   if _t3 == tier and not _e3.get("_baseline_only")
+                   and (_n3, _k3) not in _named_rows)
+    _quiet_unv = _left("unverified")
+    _quiet_obs = _left("observed")
+    _quiet_ok = _left("baseline")
     _grp_lines = ""
     if _bo_n:
         _bo_url = "/?" + "&".join(([f"t={_urlq(token)}"] if token else []) + ["tab=n0"])
@@ -3827,20 +4419,26 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     if _quiet_unv > 0:
         _grp_lines += (f'<tr class="tgrp"><td colspan="5">unverified ({_quiet_unv}) '
                        f'<a href="{_tierurl("unverified")}">show</a></td></tr>')
-    if counts.get("observed"):
+    if _quiet_obs:
         # The tier had a chip and no line: two observed servers vanished from the list.
         _grp_lines += (f'<tr class="tgrp"><td colspan="5">observed in your client\'s traffic, not '
-                       f'verified ({counts["observed"]}) <a href="{_tierurl("observed")}">show</a></td></tr>')
-    if counts.get("baseline"):
+                       f'verified ({_quiet_obs}) <a href="{_tierurl("observed")}">show</a></td></tr>')
+    if _quiet_ok:
         _grp_lines += (f'<tr class="tgrp"><td colspan="5">verified, quiet '
-                       f'({counts["baseline"]}) <a href="{_tierurl("baseline")}">show</a></td></tr>')
+                       f'({_quiet_ok}) <a href="{_tierurl("baseline")}">show</a></td></tr>')
     # The calls-per-day series, shared by Today and Activity (FOUNDER 2026-09-28: the chart matters most).
     try:
         from . import spool as _spool_mod
         _calls_series = _spool_mod.calls_by_day(14)
     except Exception:                              # noqa: BLE001 — a view must not crash on its data
         _calls_series = []
-    _mon_live = bool((d.get("monitor") or {}).get("running") or (d.get("monitor") or {}).get("servers"))
+    # The not-checked rows of that window: Today's tile and Activity's headline break the chart's
+    # number down by the cause recorded on each (not_checked.py).
+    _nc_rows = _not_checked_rows(_calls_series[0]["day"]) if _calls_series else []
+    # ONE answer (liveness.monitor_word), always said. This was `running OR servers`: a stopped
+    # monitor's old snapshot rows read "monitor live" beside /next's "monitor not running" (W3).
+    from .liveness import monitor_word as _monitor_word
+    _mon_word = _monitor_word(d.get("monitor") or {}).short
     today_pane = f"""<section class="pane" id="p9">
     <div class="card">
       <div class="chead"><h1>Today</h1><div class="tools">
@@ -3848,11 +4446,11 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
       <div class="mbody" style="padding:16px 18px 20px">
         <div class="tverdict"><span class="th1">{_esc(_t_head)}</span>
           <span class="tsub">{len(classified) - _ghosts} servers{_ghost_note} · {_watched_sum} of {_tools_sum} exposed
-          tools exercised{' · monitor live' if _mon_live else ''}{f' · {_term_words}' if _term_words else ''}</span>
+          tools watched · {_esc(_mon_word)}{f' · {_term_words}' if _term_words else ''}</span>
           <span class="bradar">{_radar}</span></div>
         {_today_tiles(_calls_series, d.get("unscannable"), len(pending or []),
                       _h.since_words(_origin_of(list(pending or [])), plural=True),
-                      remedy=lambda _nm: uncovered_remedy(_nm, d))}
+                      rows=_nc_rows)}
         <div class="asks">{_asks_html}</div>
         {_calls_chart(_calls_series)}
         <div class="fhead2">Fleet · worst first</div>
@@ -3866,7 +4464,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     # --- runtime: agents, then the call log with one Group by ----------------------------------
     _tiers = "".join(
         f'<option value="{k}"{" selected" if tier_filter == k else ""}>{_esc(lbl)}</option>'
-        for k, lbl, _ in TIERS)
+        for k, lbl, _ in _tiers_here)
     filterbar = (
         '<form method="GET" action="/" class="filters">'
         + '<input type="hidden" name="tab" value="n0">'
@@ -3875,14 +4473,17 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
           'placeholder="search server, key or agent">'
         + f'<select name="tier"><option value="">every tier</option>{_tiers}</select>'
         + '<button class="filter-btn" type="submit">filter</button>'
-        + (f'<a class="clearf" href="/?t={_esc(token)}">clear</a>' if (q or tier_filter) else "")
+        + (f'<a class="clearf" href="{_clearurl}">clear</a>' if (q or tier_filter) else "")
         # `len(classified)`, NOT `len(entries)`. `entries` is discovery only, while the rows now
         # fall back to the approved baseline (queue #12) — so a machine whose configs had gone
         # rendered "2 of 0 server(s)": a denominator smaller than its own numerator. The counter
         # has to describe the same universe the rows come from, or the fix for #12 just moves the
         # wrong number somewhere else.
-        + f'<span class="count rowcount">{_shown} of {len(classified)} server(s)'
-        + (' matching this filter' if (q or tier_filter) else "") + '</span>'
+        # THE FLEET'S ROWS, the universe the chips count: the records in no config are said
+        # apart. "11 of 23" stood under a chip reading "8 Unverified" (X9, 2026-11-27).
+        + f'<span class="count rowcount">{len(srows)} of {len(_fleet)} '
+        + f'row{"s" if len(_fleet) != 1 else ""}'
+        + (' matching this filter' if (q or tier_filter) else "") + _rows_note + '</span>'
         + '</form>')
 
     def _timeline_row(f: dict) -> str:
@@ -3956,6 +4557,11 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
 
     _f_all = d.get("findings") or []
     _f_real = [f for f in _f_all if not f.get("first_party") and not muted_by_you(f)]
+    # THIS machine's number, never another fleet's: the note read "42 of 42 findings on a real
+    # fleet were that" on every fleet's page (W21, 2026-11-27).
+    _fp_n = sum(1 for f in _f_all if f.get("first_party"))
+    _fp_note = (f". Here, {_fp_n} of {count_noun(len(_f_all), 'finding')} "
+                f"{'is' if _fp_n == 1 else 'are'} that" if _f_all else "")
     fcount = (f"{len(_f_real)} needing a decision · {len(_f_all) - len(_f_real)} folded"
               if _f_all else "nothing recorded yet")
     _sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -4000,7 +4606,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         # which rode in the "what it contacted" column — off-screen at 1402px in a 1014px pane,
         # so the visible row read "config · medium" and nothing else (walk, 2026-09-05). The
         # sentence sits under its class, where the loopback note already sits for egress rows.
-        return (f'<div class="fdetail">{_esc(f.get("evidence") or "")}</div>'
+        return (f'<div class="fdetail">{_code_ticks(f.get("evidence") or "")}</div>'
                 if _is_cfg(f) else "")
 
     def _frow(f: dict) -> str:
@@ -4106,7 +4712,10 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         f'<tr><td class="nm">{_esc(n)}</td>'
         f'<td><span class="chip {"ok" if str(o.get("backend")) in ("proxied-container", "docker") else "warn"}">'
         f'{_esc(o.get("backend") or "?")}</span></td>'
-        f'<td class="num dim">{o.get("toolsChecked", "?")}</td>'
+        # THE SERVERS TAB'S NUMBER (W17): the run's raw count read "kite 15 checked" beside the
+        # coverage bar's "8 / 8" for the same server. Both read `_cov`: tools watched, of the
+        # tools exposed now. A server with no record to count against keeps the run's own count.
+        f'<td class="num dim">{_watched_words(_cov.get(n), o.get("toolsChecked"))}</td>'
         f'<td class="num dim">{len(o.get("skipped") or [])}</td></tr>'
         for n, o in sorted(_ran.items())
         if isinstance(o, dict) and n in _fleet_names) or \
@@ -4115,11 +4724,11 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     if _ran_gone:
         _gone_shown = ", ".join(_ran_gone[:12]) + (", …" if len(_ran_gone) > 12 else "")
         isorows += (f'<tr><td colspan="4" class="dim">{len(_ran_gone)} record(s) from servers '
-                    f'not in your current fleet (removed servers and old test fixtures) — kept '
+                    f'not in any agent config mcpgawk read on this machine — kept '
                     f'in the store, folded here: {_esc(_gone_shown)}</td></tr>')
     policyrows = "".join(
-        f'<tr><td class="nm">{_esc(p_)}</td><td class="dim">{_esc(m_)}</td>'
-        f'<td><span class="chip {c_}"><i></i>{_esc(s_)}</span></td></tr>'
+        f'<tr><td class="nm">{_esc(p_)}</td><td class="dim">{_code_ticks(m_)}</td>'
+        f'<td><span class="chip {c_}"><i></i>{_code_ticks(s_)}</span></td></tr>'
         for p_, m_, s_, c_ in policy_rows(d))
     from .history import default_path as _history_path
     pathrows = "".join(
@@ -4175,9 +4784,19 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         f'<td>{_outcome_chip(c.get("decision"))}</td>'
         f'<td class="nm">{_esc(c.get("server", ""))}.{_esc(c.get("tool", ""))}</td>'
         f'<td class="dim">{_esc(c.get("adapter", ""))}</td>'
-        f'<td class="dim">{_esc(c.get("basis", ""))}</td></tr>'
-        for c in calls[:30]) or \
-        '<tr><td colspan="5" class="dim">No calls recorded yet — use your agent once.</td></tr>'
+        f'<td class="dim">{_esc(c.get("basis", ""))}</td>'
+        # Why a call was not checked, from the row's own code (not_checked.py): this table gave
+        # none, beside three tabs that each gave a different one (walk 2, W6).
+        f'<td class="dim">{_esc(not_checked.row_words(c)) if not_checked.is_not_checked(c) else ""}'
+        f'</td></tr>'
+        for c in calls) or \
+        '<tr><td colspan="6" class="dim">No calls recorded yet — use your agent once.</td></tr>'
+    # ONE WINDOW for "group by" and the list under it, and it is said (W14): the groups counted
+    # the newest 40 calls and the list showed 30 of them, under no count.
+    _stamps = sorted(str(c.get("ts") or "")[:10] for c in calls if c.get("ts"))
+    calls_window = (f"the newest {count_noun(len(calls), 'call')} in the log"
+                    + (f", {_stamps[0]} → {_stamps[-1]}" if _stamps else ""))
+    _agents_log = agents_call_words(d) if _hooked else ""
 
     # --- evidence -------------------------------------------------------------------------------
     # A "running" row whose recording process is GONE renders as interrupted, not running —
@@ -4197,12 +4816,22 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         return status, ("bad" if status == "error"
                 else "warn" if status in ("findings", "incomplete") else "ok")
 
-    runs = "".join(
-        f'<tr><td class="dim">{_esc(_local_stamp(getattr(r, "started_at", "")))}</td>'
-        f'<td class="nm">{_esc(_run_kind(r))}</td>'
-        f'<td><span class="chip {_run_status(r)[1]}">{_esc(_run_status(r)[0])}</span></td>'
-        f'<td class="dim">{_esc(str(getattr(r, "target", "") or "fleet-wide")[:56])}</td></tr>'
-        for r in (d.get("runs") or [])) or \
+    from .runlog import HELP_WORDS as _HELP_WORDS, is_help_run as _is_help
+
+    def _run_row(r) -> str:
+        # A `scan --help` row stays (D18) and says it scanned nothing: no "ok", no "fleet-wide"
+        # (W20). A target is shown as typed, masked, and cut only between path segments.
+        if _is_help(r):
+            chip, target = f'<span class="chip">{_esc(_HELP_WORDS)}</span>', "no target"
+        else:
+            word, cls = _run_status(r)
+            chip = f'<span class="chip {cls}">{_esc(word)}</span>'
+            target = _clip(run_target_words(getattr(r, "target", "")), 56, paths=True)
+        return (f'<tr><td class="dim">{_esc(_local_stamp(getattr(r, "started_at", "")))}</td>'
+                f'<td class="nm">{_esc(_run_kind(r))}</td><td>{chip}</td>'
+                f'<td class="dim">{_esc(target)}</td></tr>')
+
+    runs = "".join(_run_row(r) for r in (d.get("runs") or [])) or \
         '<tr><td colspan="4" class="dim">Nothing recorded yet.</td></tr>'
 
     # THE FINDINGS THEMSELVES. Until 2026-07-30 a verify's convictions lived only in a subprocess
@@ -4232,21 +4861,17 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     # Activity, STRUCTURED — summary, then what needs your eyes, then the full record. A flat log
     # buries the one deny that matters under a thousand identical allows; a security view leads
     # with the exception.
-    all_acts = activity_rows(limit=2000)
-    _foreign_acts = [a for a in all_acts if a.get("server") not in _fleet_names]
-    all_acts = [a for a in all_acts if a.get("server") in _fleet_names]
-    # Identical denials collapse into one row with a count — the founder scrolled the same
-    # verbatim reason five times ([FOUNDER] 2026-08-15); repetition hides the second problem.
-    _seen_deny: dict[tuple, dict] = {}
-    for a in all_acts:
-        if a.get("decision") != "deny":
-            continue
-        k = (a.get("server"), a.get("tool"), a.get("why"))
-        if k in _seen_deny:
-            _seen_deny[k]["repeats"] += 1
-        else:
-            _seen_deny[k] = dict(a, repeats=1)
-    notable = list(_seen_deny.values())
+    _every_act = activity_rows(limit=2000)
+    _foreign_acts = [a for a in _every_act if a.get("server") not in _fleet_names]
+    all_acts = [a for a in _every_act if a.get("server") in _fleet_names]
+    # THE BLOCKED CALLS: one answer (`blocked_calls`) for the count sentence, the table under it
+    # and the all-clear. Every server's, in the fleet or not: a block is a block wherever it went.
+    # Identical ones collapse into one row with a count — the founder scrolled the same verbatim
+    # reason five times ([FOUNDER] 2026-08-15); repetition hides the second problem.
+    _first_day = str(_calls_series[0]["day"]) if _calls_series else ""
+    _blocked = blocked_calls(
+        _every_act, _fleet_names, _first_day,
+        sum(int(x.get("blocked") or 0) for x in _calls_series) if _calls_series else None)
 
     def _act_row(a: dict, expand_why: bool = False) -> str:
         deny = a.get("decision") == "deny"
@@ -4261,8 +4886,10 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         rep_note = (f' <span class="dim">×{reps} identical</span>' if reps > 1 else "")
         return (f'<tr><td class="dim">{_esc(_local_stamp(a.get("when") or ""))}</td>'
                 f'<td class="dim">{_esc(a.get("agent") or "—")}</td>'
-                f'<td class="nm">{_esc(a.get("server") or "")}.{_esc(a.get("tool") or "")}</td>'
-                f'<td>{_outcome_chip(a.get("decision"))}{rep_note}</td>'
+                f'<td class="nm">{_esc(a.get("server") or "")}.{_esc(a.get("tool") or "")}'
+                + (' <span class="dim">· a server not in your current fleet</span>'
+                   if a.get("foreign") else "")
+                + f'</td><td>{_outcome_chip(a.get("decision"))}{rep_note}</td>'
                 f'<td class="dim">{_esc(a.get("basis") or "")}</td><td>{why_cell}</td></tr>')
 
     act_summary = act if isinstance(act, dict) else {}
@@ -4273,21 +4900,27 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     # chart's series, so the three cannot disagree; the one key the series lacks (which of the
     # declined went to a browser host) is kept from summarise.
     act_summary = _summary_from_series(_calls_series, act_summary)
+    act_summary["not_checked_words"] = (
+        not_checked.breakdown(not_checked.tally(_nc_rows)) if _calls_series
+        else _not_checked_summary(d).get("all_words") or "")
     # The blocked count and its causes use the chart's window and the chart's count: every
     # blocked call, repeats and servers outside the fleet included (browser walk 2026-11-20: the
-    # header read "2 blocked" beside "Blocked (3)").
-    _first_day = str(_calls_series[0]["day"]) if _calls_series else ""
-    _blocked_in_window = [a for a in all_acts + _foreign_acts if a.get("decision") == "deny"
-                          and str(a.get("when") or "")[:10] >= _first_day]
-    _blocked_total = (sum(int(x.get("blocked") or 0) for x in _calls_series)
-                      if _calls_series else None)
+    # header read "2 blocked" beside "Blocked (3)"). It is `_blocked`, computed above.
     span_first = (_calls_series[0]["day"] if _calls_series else
                   (all_acts[-1].get("when") if all_acts else None))
     span_last = (_calls_series[-1]["day"] if _calls_series else
                  (all_acts[0].get("when") if all_acts else None))
-    acts_notable = "".join(_act_row(a, expand_why=True) for a in notable) or \
-        ('<tr><td colspan="6" class="dim">No call in this log was blocked, and nothing it '
-         'covers overstepped its baseline.' + monitor_gap_note(d) + '</td></tr>')
+    acts_notable = "".join(_act_row(a, expand_why=True) for a in _blocked["rows"])
+    if _blocked["unread"]:
+        # Counted by the chart, older than the rows read: said, never left as an empty table.
+        acts_notable += (f'<tr><td colspan="6" class="dim">{_blocked["unread"]} {BLOCKED} call(s) '
+                         f'are older than the rows this page reads, so they are not listed '
+                         f'here.</td></tr>')
+    if not _blocked["count"]:
+        # THE ALL-CLEAR, only when the count above it is 0 (W2): same answer, same rows.
+        acts_notable = ('<tr><td colspan="6" class="dim">No call in this log was blocked, and '
+                        'nothing it covers overstepped its baseline.' + monitor_gap_note(d)
+                        + '</td></tr>')
     acts_full = "".join(_act_row(a) for a in all_acts[:500]) or \
         '<tr><td colspan="6" class="dim">Nothing recorded yet — use your agent once.</td></tr>'
     if _foreign_acts:
@@ -4300,9 +4933,15 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         _top = ", ".join(f"{_esc(n)} ({c})" for n, c in
                          sorted(_fc.items(), key=lambda kv: -kv[1])[:4])
         _more = f", +{len(_fc) - 4} more" if len(_fc) > 4 else ""
-        acts_full += (f'<tr><td colspan="6" class="dim">{len(_foreign_acts)} call(s) from '
-                      f'{len(_fc)} server(s) not in your current fleet — {_top}{_more} — '
-                      f'used but configured nowhere now, or old test fixtures. Folded here, '
+        # WHAT THE LOG SAYS of them, never a reason worked out here: this row called 1,226 live
+        # calls "used but configured nowhere now, or old test fixtures" (W6).
+        _fnc = not_checked.tally([{"decision": _a.get("decision"), "basis": _a.get("basis"),
+                                   "reason_code": _a.get("code")} for _a in _foreign_acts])
+        _fwhy = (f' {not_checked.total(_fnc)} of them {NOT_CHECKED}: '
+                 f'{_esc(not_checked.breakdown(_fnc))}.' if _fnc else '')
+        acts_full += (f'<tr><td colspan="6" class="dim">{len(_foreign_acts)} call(s) to '
+                      f'{len(_fc)} server(s) not in any agent config mcpgawk read on this '
+                      f'machine — {_top}{_more}.{_fwhy} Folded here, '
                       f'kept in the exports.</td></tr>')
 
     def _dec_action(k: str) -> str:
@@ -4314,7 +4953,7 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                 f'{_review_pin_field(store, k)}'
                 f'<input type="hidden" name="tab" value="n3">'
                 f'<button class="act-sm" name="act" value="keep">'
-                f'{"Keep blocked" if _held == "all" else "Not yet"}</button>'
+                f'{"Keep blocked" if _hold_state_of(k) == _hold.HELD and _cover == _hold.COVER_ALL else "Not yet"}</button>'
                 f'<button class="act-sm warn" name="act" value="approve">Approve</button>'
                 f'</form>')
 
@@ -4328,14 +4967,19 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
     def _dec_what(k: str) -> str:
         it = _dec_items.get(k)
         if not it and not _h.vouched(_origin_of([k])):
-            return (f'<span class="dim">Moved {_h.since_words(_origin_of([k]))}; {_hold_look}. '
+            return (f'<span class="dim">Moved {_h.since_words(_origin_of([k]))}. '
                     'Review it in Servers.</span>')
         if not it:
-            return (f'<span class="dim">Moved since you approved it; {_hold_look}. '
+            return ('<span class="dim">Moved since you approved it. '
                     'Review it in Servers.</span>')
         rep = it["report"]
         plain_changed = [t for t in rep.changed if t not in rep.hostile]
         bits = []
+        #: Every key a sentence below names. The "…and N more" line counts the keys NOT in it, over
+        #: the same distinct keys: it used to add up list lengths (a hostile key counted twice, a
+        #: schema change counted and never listed), so browserstack and zoho-mail-hello read only
+        #: "…and 2 more change(s)" with nothing before it (W18, 2026-11-27).
+        named: set[str] = set()
         # Two hostile kinds, two sentences. "rewrote its own description" for a tool whose only
         # change was declaring itself destructive (browserstack, 2026-09-03) sends the reader to
         # compare text that did not change.
@@ -4344,38 +4988,65 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
         if _inj is None and _esc_ is None:
             _inj = list(rep.hostile)
         for t in (_inj or [])[:2]:
+            named.add(t)
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">rewrote its own '
                         'description since its baseline — the rug-pull signature.</span>')
         for t in [x for x in (_esc_ or []) if x not in (_inj or [])][:2]:
+            named.add(t)
             _what = ", ".join(rep.escalations(t)) or "a safety annotation widened"
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">now declares more '
                         f'power than its baseline — {_esc(_what)}.</span>')
         for t in rep.added[:2]:
+            named.add(t)
             # "after you approved this server" under a row whose baseline nobody approved
             # (Decisions tab, walk of 0.1.77): the anchor is the baseline, whoever set it.
+            # A prompt or a resource is not a tool (W18): its kind is the key's own prefix.
+            _kind = _item_kind(t)
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">was not in the '
-                        'baseline and appeared since. A tool that shows up later is how a '
-                        'malicious update arrives.</span>')
+                        'baseline and appeared since.'
+                        + (' A tool that shows up later is how a malicious update arrives.'
+                           if _kind == "tool" else f' It is a {_kind}, not a tool.')
+                        + '</span>')
         for t in rep.removed[:1]:
+            named.add(t)
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">was removed.</span>')
         # A server-level change (files-extension item 1); else an extensions-only change read
         # "the record predates detailed diffs".
         for words in (rep.extension_words() if hasattr(rep, "extension_words") else []):
             bits.append(f'<span class="dim">The server {_esc(words)} (an MCP extension: an ability '
                         'no tool definition shows).</span>')
-        for t in plain_changed[:1]:
+        for t in [x for x in plain_changed if x not in named][:1]:
+            named.add(t)
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">changed its '
                         'description.</span>')
-        for t in [x for x in rep.annotation_changed if x not in (_esc_ or [])][:1]:
+        for t in [x for x in rep.schema_changed if x not in named][:2]:
+            # A schema change had no sentence at all: it was only ever counted (W18).
+            named.add(t)
+            _was, _now = (rep.props or {}).get(t, ([], []))
+            _new = [p for p in _now if p not in _was]
+            _gone = [p for p in _was if p not in _now]
+            _pl = lambda xs: "parameter" if len(xs) == 1 else "parameters"  # noqa: E731
+            _how = "; ".join(([f"new {_pl(_new)}: {', '.join(_new)}"] if _new else [])
+                             + ([f"{_pl(_gone)} removed: {', '.join(_gone)}"] if _gone else []))
+            bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">changed its input '
+                        f'schema{(" — " + _esc(_how)) if _how else ""}.</span>')
+        for t in [x for x in rep.annotation_changed
+                  if x not in (_esc_ or []) and x not in named][:1]:
+            named.add(t)
             # An escalated key already has its sentence above; this is for a plain relabel.
             _moves = "; ".join(f"{n}: {w} → {v}" for n, w, v in rep.hint_moves(t))
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">changed its safety '
                         f'hints, nothing widened{(" — " + _esc(_moves)) if _moves else ""}.</span>')
-        total = (len(rep.hostile) + len(rep.added) + len(rep.removed) + len(plain_changed)
-                 + len(rep.annotation_changed) + len(rep.schema_changed))
-        if total > len(bits):
-            bits.append(f'<span class="dim">…and {total - len(bits)} more change(s) — the full '
-                        'diff is in <code>mcpgawk decide</code>.</span>')
+        _all = set(rep.hostile) | set(_inj or []) | set(_esc_ or []) | set(rep.added) \
+            | set(rep.removed) | set(rep.changed) | set(rep.annotation_changed) \
+            | set(rep.schema_changed)
+        _rest = len(_all - named)
+        if _rest:
+            bits.append(f'<span class="dim">…and {_rest} more change{"" if _rest == 1 else "s"}'
+                        ' — the full diff is in <code>mcpgawk decide</code>.</span>'
+                        if named else
+                        f'<span class="dim">{_rest} change{"" if _rest == 1 else "s"} — the '
+                        'full diff is in <code>mcpgawk decide</code>.</span>')
         # The latch's other changes, which this diff does not show (review I6 follow-up): trusting
         # adopts the sighting above and answers them too.
         for u in it.get("unshown") or []:
@@ -4388,43 +5059,36 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                                      'detailed diffs.</span>')
 
     def _dec_chip(k: str) -> str:
-        """What enforcement is ACTUALLY doing about this pending drift — the guard's own rules,
-        never a guess. A description change or a new tool is blocked; PERMISSION GROWTH (an
-        annotation escalation or a new destination parameter) is blocked by the same projection
-        rule the hook reads (FOUNDER 2026-10-06); any other schema change waits for a decision and
-        calls still pass (FOUNDER 2026-08-15). A flat "Blocked" for that last case claimed
-        enforcement that was not happening, the worst lie a security product can render."""
-        base, latest = _h.approved(store, k), _h.last(store, k)
-        # THE LATCH: back to the approved form now, but changed since approval. The guard holds
-        # exactly `reverted_tools` (the projection reads the same helper); say which.
-        held = _h.reverted_tools(store, k)
-        if held:
-            # EACH TOOL ITS OWN DAY (review I6, 2026-11-12): the latch now holds every tool's first
-            # change, so one date for all of them would misdate the second window.
-            days = {t: str(v.get("at") or "")[:10] for t, v in held.items()}
+        """What the guard hook is doing about this pending change: the ONE answer (hold.py),
+        in the founder's words. This chip had its own rule, and it parted from the hook four
+        ways (X1, measured 2026-11-27): an extension-only change and a later scan listing no
+        tools read "Blocked" while every call passed; a benign change on a baseline nobody
+        approved read "NOT blocked" while every call was blocked. A flat "Blocked" where
+        nothing is blocked claims enforcement that is not happening; so does "held" with no
+        guard hook installed. The cause follows the state, from the same answer."""
+        state = _hold_state_of(k)
+        result = _holds_by_key.get(k)
+        cls = "bad" if state in (_hold.HELD, _hold.PARTLY) else "warn"
+        why = _hold.why_words(result, _cover)
+        # THE LATCH: back to the approved form now, but changed since approval. EACH TOOL ITS OWN
+        # DAY (review I6, 2026-11-12): the latch holds every tool's first change, so one date for
+        # all of them would misdate the second window. Said only where the hook's answer blocks.
+        latch = _h.reverted_tools(store, k) if why and result is not None \
+            and not result.whole_server else {}
+        if latch:
+            days = {t: str(v.get("at") or "")[:10] for t, v in latch.items()}
             if len(set(days.values())) == 1:
                 when = next(iter(days.values()))
-                what = (f'{", ".join(sorted(held))} changed'
+                what = (f'{", ".join(sorted(latch))} changed'
                         f'{(" on " + when) if when else ""} and changed back')
             else:
-                what = (", ".join(f'{t} ({days[t] or "date not recorded"})' for t in sorted(held))
+                what = (", ".join(f'{t} ({days[t] or "date not recorded"})' for t in sorted(latch))
                         + " changed and changed back")
-            return f'<span class="chip bad"><i></i>{_blk} — {_esc(what)}</span>'
-        if base and latest and base.get("items") != latest.get("items"):
-            return f'<span class="chip bad"><i></i>{_blk}</span>'
-        _rep = (_dec_items.get(k) or {}).get("report")
-        _ext = _rep.extension_words() if _rep is not None and hasattr(_rep, "extension_words") else []
-        if _ext and not (_rep.added or _rep.removed or _rep.changed or _rep.schema_changed
-                         or _rep.annotation_changed):
-            # The guard holds per tool; a server-level extension change blocks no call.
-            return ('<span class="chip warn say"><i></i>NOT blocked — the server '
-                    f'{_esc("; ".join(_ext))}; calls still go through until you decide</span>')
-        grown = _h._permission_growth(base, latest) if base and latest else {}
-        if grown:
-            what = "; ".join(f"{t}: {', '.join(v)}" for t, v in sorted(grown.items()))
-            return f'<span class="chip bad say"><i></i>{_blk} — {_esc(what)}</span>'
-        return ('<span class="chip warn say"><i></i>NOT blocked — an ordinary schema change, '
-                'calls still pass until you decide</span>')
+            rest = "; ".join(f"{t}: {_hold.TOOL_WHY.get(c, _hold.TOOL_WHY[_hold.UNATTRIBUTED])}"
+                             for t, c in sorted(result.blocked.items()) if t not in latch)
+            why = what + (f"; {rest}" if rest else "")
+        return (f'<span class="chip {cls} say"><i></i>{_esc(_hold_say(k))}'
+                f'{" — " + _esc(why) if why else ""}</span>')
 
     def _dec_who(k: str) -> str:
         at, by = _h.approval_provenance(store, k)
@@ -4490,8 +5154,8 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
   <p>None has been watched running, so nothing here is a verdict yet.{_destr_line}</p>
   <ol>
     <li><b>Approve what you already trust</b><span>Records today's tool surface as the baseline.
-      After that, where the guard hook is installed, a server that changes is held until you
-      look at it. Approval is human-only —
+      After that, where the guard hook is installed, a tool that is not in the approved
+      baseline is blocked. Approval is human-only —
       it happens in Decisions or <code>mcpgawk decide</code>, never from an agent
       session.</span></li>
     <li><b>Watch one server run</b><span>Verify runs its tools and records every host it
@@ -4543,8 +5207,35 @@ def render(d: dict[str, Any], token: str = "", action: dict | None = None,
                if _f_real else "")
     _ct_dec = f'<span class="ct alert">{len(pending)}</span>' if pending else ""
     _ct_agt = f'<span class="ct">{agent_gaps} gap(s)</span>' if agent_gaps else ""
-    _span = (f'{str(span_first or "")[:10]} → {str(span_last or "")[:10]}'
+    _span = ((f'last {len(_calls_series)} days, ' if _calls_series else '')
+             + f'{str(span_first or "")[:10]} → {str(span_last or "")[:10]}'
              if span_first else "nothing recorded yet")
+    # ONE NOT-CHECKED NUMBER ON ACTIVITY (W13): the enforcement sentence counted the whole log
+    # ("4766 call(s) in this log were not checked") beside the headline's 14-day "2856 NOT
+    # checked". On this page both read the chart's window, and the sentence says which.
+    _act_regime: dict[str, Any] = dict(regime_facts(d))
+    if _calls_series:
+        _act_regime["not_checked"] = int(act_summary.get("deferred") or 0)
+        _act_regime["not_checked_why"] = act_summary.get("not_checked_words") or ""
+        _act_regime["window"] = f"in the last {len(_calls_series)} days"
+    # WHAT THE LIST HOLDS, AND ITS WINDOW (W13): "The full record — every checked call" listed 86
+    # rows, all allowed, from 18 Nov, under the chart's 142 allowed, and said neither.
+    _shown_acts = all_acts[:500]
+    _log_total = int(_dict_at(d, "activity").get("calls") or 0)
+    _log_first = str(_dict_at(d, "activity").get("first_seen") or "")[:10]
+    _record_head = (f"The full record — the newest {count_noun(len(_shown_acts), 'call')}, every "
+                    f"outcome, newest first"
+                    + (f", {str(_shown_acts[-1].get('when') or '')[:10]} → "
+                       f"{str(_shown_acts[0].get('when') or '')[:10]}" if _shown_acts else ""))
+    _record_note = (
+        (f"The log holds {count_noun(_log_total, 'call')}"
+         + (f" since {_log_first}" if _log_first else "") + ". " if _log_total else "")
+        + f"This list reads its newest {count_noun(len(_every_act), 'row')}"
+        + (f", and folds the {count_noun(len(_foreign_acts), 'call')} to servers in no agent "
+           f"config at the end" if _foreign_acts else "")
+        + (f"; it shows the newest {len(_shown_acts):,} of the {len(all_acts):,} left"
+           if len(all_acts) > len(_shown_acts) else "")
+        + ". The exports hold every row.")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">{refresh}<script src="/panel.js" defer></script>
 <title>mcpgawk</title><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -4925,6 +5616,8 @@ background:var(--card)}}
 .tlnote{{margin-top:10px;padding:8px 10px;border-radius:8px;font-size:12px;
 color:var(--warn);background:var(--warn-bg)}}
 .mono{{font-family:var(--mono,ui-monospace,SFMono-Regular,Menlo,monospace)}}
+code .nobr{{white-space:nowrap;overflow-wrap:normal;word-break:keep-all}}
+code{{font-variant-ligatures:none}}
 .chip.ok{{color:var(--ok);background:var(--ok-bg)}}
 .chip.warn{{color:var(--warn);background:var(--warn-bg)}}
 .chip.bad{{color:var(--bad);background:var(--bad-bg)}}
@@ -4994,6 +5687,12 @@ table.fx td{{white-space:normal;overflow-wrap:anywhere;vertical-align:top}}
 table.fx .chip{{white-space:normal;overflow-wrap:normal}}
 table.fx .tll{{white-space:normal;margin-left:0}}
 table.fx td.nm{{overflow-wrap:normal}}
+/* Decisions (W18): at 1920px the auto-layout table ran 1036px in a 978px card and Approve was
+   cut to "Ap". Fixed layout by the colgroup; a long server name breaks, and the two buttons wrap
+   onto a second line inside their column instead of running past it. */
+table.dec td.nm{{overflow-wrap:anywhere}}
+table.dec .rowact{{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:6px}}
+table.dec .act-sm{{white-space:normal;margin-left:0}}
 .tscroll thead th{{background:var(--rail)}}
 .tscroll::-webkit-scrollbar{{height:8px}}
 .tscroll::-webkit-scrollbar-track{{background:var(--rail);border-radius:999px}}
@@ -5158,7 +5857,7 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
    'That is deliberate: a bookmark or restored tab must not be able to drive this machine.</div>'}</div>
   <div class="rail">
     <label class="pill" for="n9"><span class="dot"></span><span class="pw"><span class="prow">Today{f'<span class="ct{" alert" if _asks_alarm else ""}">{_asks_n}</span>' if _asks_n else ''}</span><span class="pdesc">what needs you, and the fleet worst first</span></span></label>
-    <label class="pill" for="n4"><span class="dot"></span><span class="pw"><span class="prow">History</span><span class="pdesc">every call, run and decision, newest first</span></span></label>
+    <label class="pill" for="n4"><span class="dot"></span><span class="pw"><span class="prow">History</span><span class="pdesc">the calls your agents made, newest first</span></span></label>
     <span class="ngrp">Detail <i>go deeper on demand</i></span>
     <label class="pill pc" for="n0"><span class="dot"></span>Servers <span class="ct">{len(classified) - sum(1 for _c in classified if (_c[1] or {}).get("_baseline_only"))}</span></label>
     <label class="pill pc" for="n6"><span class="dot"></span>Findings {_ct_fnd}</label>
@@ -5177,6 +5876,7 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
   {errs}
   {today_pane}
   <section class="pane" id="p0">
+    {_sel_notice}
     {journey}
     {firstrun}
     <div class="card">
@@ -5226,8 +5926,8 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
         <div class="tools"><a class="gbtn" href="/export/findings.csv">Export .csv</a></div></div>
       <div class="filters"><span class="count" style="margin-left:0">{fcount}{_issue_note}</span></div>
       <div class="note">First-party egress — a server reaching its own vendor API — is listed and
-        folded, not hidden. 42 of 42 findings on a real fleet were that; a detector that fires on
-        normal traffic teaches you to ignore it.</div>
+        folded, not hidden{_fp_note}; a detector that fires on normal traffic teaches you to ignore
+        it.</div>
       <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table class="fx"><colgroup><col style="width:14%"><col style="width:14%"><col style="width:30%"><col style="width:10%"><col style="width:18%"><col style="width:14%"></colgroup><thead><tr><th>server</th><th>tool</th><th>finding</th>
       <th>severity</th><th>what it contacted</th><th>reproduced</th></tr></thead>
       <tbody>{frows}</tbody></table></div>
@@ -5237,17 +5937,18 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
   <section class="pane" id="p1">
     <div class="card">
       <div class="chead"><h1>Agents</h1>
-        <div class="tools"><span class="count">{covered} covered · {uncovered} not</span></div></div>
+        <div class="tools"><span class="count">{covered} of {count_noun(covered + uncovered, "server")} on an agent with the guard hook</span></div></div>
+      {f'<div class="note">Every agent on this machine together, from the call log: {_esc(_agents_log.rstrip("."))}.</div>' if _agents_log else ''}
       <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>agent</th><th>coverage</th><th>servers</th><th>detail</th><th></th></tr>
       </thead><tbody>{arows}</tbody></table></div>
       <h2>sessions · one row per agent run</h2>
       <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>session</th><th>agent</th><th class="num">calls</th>
-      <th class="num">denied</th><th class="num">servers</th><th>last</th></tr></thead>
+      <th class="num">{BLOCKED}</th><th class="num">servers</th><th>last</th></tr></thead>
       <tbody>{sess}</tbody></table></div>
-      <h2>group by</h2>
+      <h2>group by · {_esc(calls_window)}</h2>
       <div class="gwrap">{groups}</div>
-      <h2>recent calls · arguments are never recorded</h2>
-      <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>time</th><th>verdict</th><th>tool</th><th>agent</th><th>basis</th></tr>
+      <h2>recent calls · the same {count_noun(len(calls), "call")} · arguments are never recorded</h2>
+      <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>time</th><th>verdict</th><th>tool</th><th>agent</th><th>basis</th><th>why not checked</th></tr>
       </thead><tbody>{log}</tbody></table></div>
     </div>
   </section>
@@ -5255,7 +5956,7 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
   <section class="pane" id="p2">
     <div class="card">
       <div class="chead"><div><h1>Evidence</h1><p class="csub">The receipts of every run: what was
-        scanned or verified, when, and how it went — this is provenance, not findings.</p></div>{f'<div class="tools"><span class="count">verified {_esc(_local_stamp(d.get("verify_at")))}</span></div>' if d.get("verify_at") else ''}</div>
+        scanned or verified, when, and how it went — this is provenance, not findings.</p></div>{f'<div class="tools"><span class="count">{_esc(last_verify_words(d))}</span></div>' if d.get("verify_at") or d.get("last_verify_run") else ''}</div>
       <!-- Findings moved to their own screen (2026-07-31). Evidence keeps PROVENANCE — what ran,
            when, and how it went. Rendering the same findings in two places is two answers. -->
       <div class="note">Findings live on their own screen. This page is provenance: what ran, when,
@@ -5276,7 +5977,8 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
       <div class="note">Approving moves trust, so it is gated: the button below carries this
       session's token (in your terminal), which an agent that opened this page cannot supply. Review
       the change in Servers first — approval here is the same act as <code>mcpgawk decide</code>.</div>
-      <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th style="width:18%">server</th><th>what changed</th><th>severity</th>
+      {f'<div class="note">{_esc(_hold.STANDING_LINE)}</div>' if pending and _cover != _hold.COVER_NONE else ''}
+      <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table class="fx dec"><colgroup><col style="width:18%"><col style="width:44%"><col style="width:22%"><col style="width:16%"></colgroup><thead><tr><th>server</th><th>what changed</th><th>what the guard hook does</th>
       <th></th></tr></thead><tbody>{dec}</tbody></table></div>
     </div>
   </section>
@@ -5296,7 +5998,7 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
         (<b>proxied-container</b> = full OS isolation · <b>proxy</b> = HTTP-only, weaker ·
         <b>none</b> = remote, cannot be sandboxed), how many tools were genuinely exercised, and
         how many were deliberately not invoked — an untested tool is never a clean one.</div>
-      <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>server</th><th>isolation used</th><th>tools checked</th>
+      <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>server</th><th>isolation used</th><th>tools watched</th>
       <th>not invoked</th></tr></thead><tbody>{isorows}</tbody></table></div>
       <h2>policy — what is enforced here, and its state on this machine now</h2>
       <div class="note">Five statements a security review maps to controls. Each names the
@@ -5312,9 +6014,10 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
         <tr><td class="nm">code last modified</td><td class="dim">{_esc(_CODE_AT)}</td></tr>
         <tr><td class="nm">panel started</td><td class="dim">{_esc(_STARTED)}</td></tr>
       </tbody></table>
-      <div class="note" style="margin-top:13px">Every table on this page is downloadable:
-        <a href="/export/calls.jsonl">calls.jsonl</a> · <a href="/export/calls.csv">calls.csv</a>.
-        An empty table here is not a clean bill of health.</div>
+      <div class="note" style="margin-top:13px">The call log downloads as
+        <a href="/export/calls.jsonl">calls.jsonl</a> · <a href="/export/calls.csv">calls.csv</a>
+        (saved as mcpgawk-log.jsonl and mcpgawk-log.csv): every call your agents made, not the
+        tables on this page. An empty table here is not a clean bill of health.</div>
     </div>
   </section>
 
@@ -5323,14 +6026,15 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
       <div class="chead"><h1>Activity</h1>
         <div class="tools"><a class="gbtn" href="/export/calls.jsonl">Export .jsonl</a>
           <a class="gbtn" href="/export/calls.csv">Export .csv</a></div></div>
-      {_hook_watch_notes(d)}<div class="note regime">{_esc(regime_sentence(regime_facts(d)))}</div>
+      {_hook_watch_notes(d)}<div class="note regime">{_esc(regime_sentence(_act_regime))}</div>
       <div class="filters"><span class="count" style="margin-left:0">{_activity_headline(act_summary)}
-        · {_esc(_blocked_count_sentence(_blocked_in_window, _blocked_total))}</span> <span class="count">{_esc(_span)}</span></div>
+        · {_esc(blocked_sentence(_blocked))}</span> <span class="count">{_esc(_span)}</span></div>
       {_calls_chart(_calls_series)}
       <h2>Needs your attention — blocked calls, with the full reason</h2>
       <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>when</th><th>agent</th><th>server.tool</th><th>decision</th>
       <th>basis</th><th>what happened</th></tr></thead><tbody>{acts_notable}</tbody></table></div>
-      <h2>The full record — every checked call, newest first</h2>
+      <h2>{_esc(_record_head)}</h2>
+      <div class="note">{_esc(_record_note)}</div>
       <div class="note">Tool arguments are never recorded — the log is metadata, so it can never
       become the richest secret on your disk. <b>When</b> · <b>agent</b> (how &amp; who) ·
       <b>server.tool</b> (what &amp; where) · <b>decision</b> &amp; <b>basis</b> (why).</div>
@@ -5393,13 +6097,18 @@ def state(d: dict[str, Any] | None = None) -> dict[str, Any]:
             continue
         key = next((k for k, v in servers.items()
                     if name in ((v or {}).get("aliases") or [])), None)
-        det = server_detail(store, key, calls) if key else None
+        det = server_detail(store, key, d.get("fleet_calls") or [], names=[name]) if key else None
         items.append({
-            "name": name, "key": key, "tier": _classify(name, key, d),
+            "name": name, "key": key, "tier": shown_tier(_classify(name, key, d)),
+            # The hold source's state for a changed server (hold.py), as /api/state gives it.
+            "hold": _hold_of(key, d),
             "kind": "local" if entry.get("command") else "remote",
             "clients": list(entry.get("_clients") or []),
             "tools": len(det["current_tools"]) if det else None,
             "approved_tools": len(det["approved_tools"]) if det else None,
+            # The same adds and removes the Servers row prints (tool_delta), never their net.
+            "tools_added": len(tool_delta(det)[0]) if det else None,
+            "tools_removed": len(tool_delta(det)[1]) if det else None,
             "calls_seen": det["calls_seen"] if det else 0,
             "calls_by_tool": det["calls_by_tool"][:8] if det else [],
             "cost_index": det["cost_index"] if det else None,
@@ -5422,7 +6131,9 @@ def state(d: dict[str, Any] | None = None) -> dict[str, Any]:
         "generated_at": _now(),
         "servers": items,
         "tiers": [{"id": t, "label": lbl, "why": why} for t, lbl, why in TIERS],
-        "counts": {t: sum(1 for i in items if i["tier"] == t) for t, _, _ in TIERS},
+        # Servers, not config names: the chips' own counts (tier_servers, X5).
+        "counts": {t: len(v) for t, v in tier_servers(
+            [(i["name"], {}, i["key"], i["tier"]) for i in items], d).items()},
         # FIVE values: `_agent_rows` yields (client_key, label, state, count, detail). Unpacking
         # four raised ValueError on any machine that has an agent at all — which is every machine
         # this payload is for. The client key is carried rather than dropped: it is what a Protect
@@ -5603,7 +6314,8 @@ def _build_identity() -> tuple[str, str]:
         code_at = datetime.fromtimestamp(Path(__file__).stat().st_mtime).strftime("%d %b %H:%M")
     except OSError:                                 # noqa: BLE001 - identity must never break the page
         code_at = "?"
-    return code_at, datetime.now().strftime("%H:%M:%S")
+    # With its date: a panel left running reads "started 16:06:15" on another day (W12).
+    return code_at, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 _CODE_AT, _STARTED = _build_identity()
@@ -5891,18 +6603,34 @@ def gateway_tools(live: dict[str, Any] | None, key: str = "") -> dict[str, Any]:
         return {"ok": False, "tools": [], "error": "no gateway with an HTTP endpoint is running"}
     import urllib.error
     import urllib.request
+
+    from .safe_http import RedirectRefused, open_within_origin
     url = listen.rsplit("/mcp", 1)[0] + "/api/tools"
     req = urllib.request.Request(url)
     if key:
         req.add_header("Authorization", f"Bearer {key}")
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        # S3: the agent key goes to this gateway's own origin and nowhere a redirect points.
+        with open_within_origin(req, timeout=10, what="the gateway") as r:
             doc = json.loads(r.read().decode("utf-8", "replace"))
         return {"ok": True, "tools": [t.get("name") for t in (doc.get("tools") or [])]}
     except urllib.error.HTTPError as exc:
         return {"ok": False, "tools": [], "error": f"gateway answered {exc.code}"}
+    except RedirectRefused as exc:
+        return {"ok": False, "tools": [], "error": _gateway_redirect_words(exc)}
     except Exception as exc:                      # noqa: BLE001 — the reason goes on the page
         return {"ok": False, "tools": [], "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _gateway_redirect_words(exc: Exception) -> str:
+    """A redirect from the gateway that was not followed, said as what it is: the gateway
+    answered, so it is not "could not reach", and the request never got a verdict. The other
+    origin is named by its origin only (safe_http.RedirectRefused.origin)."""
+    origin = getattr(exc, "origin", "")
+    if origin:
+        return (f"the gateway answered with a redirect to another origin ({origin}), so the "
+                f"request was not sent there")
+    return str(exc)
 
 
 #: How the gateway words a refusal by its own policy (enforce/gateway.py block_response), as an
@@ -5943,6 +6671,8 @@ def run_playground_call(tool: str | None, key: str | None,
                                         "as that agent (that is also what the audit will record)"}
     import urllib.error
     import urllib.request
+
+    from .safe_http import RedirectRefused, open_within_origin
     url = listen.rsplit("/mcp", 1)[0] + "/api/tools/call"
     body = json.dumps({"name": tool, "arguments": args}).encode()
     req = urllib.request.Request(url, data=body, method="POST")
@@ -5956,7 +6686,9 @@ def run_playground_call(tool: str | None, key: str | None,
                 "message": f"{tool}: BLOCKED by the gateway — {detail}"}
 
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        # S3: the agent key and the call go to this gateway's own origin and nowhere a redirect
+        # points; a 302 within it is not turned into a GET that drops the call.
+        with open_within_origin(req, timeout=30, what="the gateway") as r:
             doc = json.loads(r.read().decode("utf-8", "replace"))
         text = str(doc.get("content") or "")[:400]
         if _GATEWAY_BLOCK_MARK in text:
@@ -5991,6 +6723,9 @@ def run_playground_call(tool: str | None, key: str | None,
                 "message": f"{tool}: the gateway answered HTTP {exc.code}"
                            + (f" ({detail})" if detail else "")
                            + ", so the call was never judged. This is not a block."}
+    except RedirectRefused as exc:
+        # Before the catch-all, which would have said "could not reach": the gateway answered.
+        return {"ok": False, "level": "bad", "message": f"{tool}: {_gateway_redirect_words(exc)}"}
     except Exception as exc:                      # noqa: BLE001
         return {"ok": False, "level": "bad",
                 "message": f"could not reach the gateway: {type(exc).__name__}: {exc}"}
@@ -6388,9 +7123,6 @@ def monitor_status(home: Path | str | None = None) -> dict[str, Any]:
     (a live heartbeat), never inferred from the database merely existing.
     """
     import importlib.util
-    import socket
-
-    from . import runlog
 
     db = ((Path(home) / ".gawk") if home else behaviour_profile_path().parent) / "monitor.db"
     out: dict[str, Any] = {
@@ -6398,16 +7130,12 @@ def monitor_status(home: Path | str | None = None) -> dict[str, Any]:
         "db_present": db.is_file(), "servers": [], "running": None, "since": None,
     }
     runs_db = str(Path(home) / ".mcpgawk" / "runs.db") if home else None
-    try:
-        out["running"] = False
-        for r in runlog.list_runs(kind="monitor", limit=25, path=runs_db):
-            if (r.status == runlog.RUNNING and r.host == socket.gethostname()
-                    and runlog._pid_alive(r.pid)):
-                out["running"], out["since"] = True, r.started_at
-                break
-    except Exception as exc:                      # noqa: BLE001 — recorded, never disguised
-        out["running"] = None                     # None = "cannot tell", not "no"
-        out["runs_error"] = str(exc)
+    # ONE read of "is it running" (liveness.monitor_running), shared with `mcpgawk status`. None =
+    # "cannot tell", not "no": this loop read `runlog.list_runs`, which hands back [] for a
+    # registry it cannot read, so an unreadable registry was "not running" and the None branch
+    # below it never ran (W3, 2026-11-27).
+    from .liveness import monitor_running
+    out.update(monitor_running(runs_db))
     if not db.is_file():
         return out
     try:
@@ -6418,17 +7146,28 @@ def monitor_status(home: Path | str | None = None) -> dict[str, Any]:
             out["servers"] = status_rows(store)
             # The tab said "7 unresolved alert(s)" and rendered none of them ([FOUNDER]
             # 2026-08-15: logs should be captured and made VISIBLE here). Newest first.
+            # `open`: whether the alert is still unresolved, by the store's own record of open
+            # alerts (the `open_alerts` table, the same one each row's count reads). The tab
+            # listed 18 alerts under "9 unresolved" with nothing saying which (W19, 2026-11-27).
+            _open: dict[str, set[str]] = {}
+
+            def _is_open(server: str, key: str) -> bool:
+                if server not in _open:
+                    _open[server] = store.load_open_alerts(server)
+                return key in _open[server]
             out["alerts"] = [
                 {"server": a.server_id, "kind": a.kind.value, "detail": a.detail,
-                 "raised_at": a.raised_at, "state": a.state}
+                 "raised_at": a.raised_at, "state": a.state,
+                 "open": _is_open(a.server_id, a.dedup_key)}
                 for a in store.pending_alerts() + store.dead_lettered_alerts()][:20]
             if not out["alerts"]:
                 try:
                     rows = store._conn.execute(
-                        "select server_id, kind, detail, raised_at, state from alerts "
+                        "select server_id, kind, detail, raised_at, state, dedup_key from alerts "
                         "order by id desc limit 20").fetchall()
                     out["alerts"] = [{"server": r[0], "kind": r[1], "detail": r[2],
-                                      "raised_at": r[3], "state": r[4]} for r in rows]
+                                      "raised_at": r[3], "state": r[4],
+                                      "open": _is_open(r[0], r[5])} for r in rows]
                 except Exception:                  # noqa: BLE001 — the count still renders
                     pass
         finally:
@@ -6461,8 +7200,9 @@ def session_log_lines(limit: int = 30) -> list[dict[str, str]]:
         if Path(runlog.default_path()).is_file():
             import socket as _sock
             for r in runlog.list_runs(limit=15):
-                what = " ".join(x for x in (runlog.display_kind(r), getattr(r, "target", ""))
-                                if x)
+                _tg = getattr(r, "target", "")
+                what = " ".join(x for x in (runlog.display_kind(r),
+                                            run_target_words(_tg) if _tg else "") if x)
                 status = getattr(r, "status", "")
                 # The same liveness rule as the Evidence table: dead recorder ≠ running.
                 if status == "running" and not (getattr(r, "host", "") == _sock.gethostname()
@@ -6477,7 +7217,17 @@ def session_log_lines(limit: int = 30) -> list[dict[str, str]]:
                     _sm = str(_sm.get("message") or _sm.get("error")
                               or (f"exit {_sm['exit_code']}" if "exit_code" in _sm else ""))
                 summary = str(_sm).strip()
-                text = f"{what} · {status}" + (f" — {summary[:90]}" if summary else "")
+                # The summary of an incomplete verify opens with its own status word, so the line
+                # read "incomplete — incomplete — …" (W19, 2026-11-27): said once. Cut at a word or
+                # a path segment, never inside one.
+                for _lead in (f"{status} — ", f"{status} - ", f"{status}: "):
+                    if status and summary.lower().startswith(_lead):
+                        summary = summary[len(_lead):]
+                        break
+                summary = _clip(shown(summary), 160, paths=True)
+                text = f"{what} · {status}" + (f" — {summary}" if summary else "")
+                if runlog.is_help_run(r):
+                    text = f"{runlog.display_kind(r)} · {runlog.HELP_WORDS}"
                 lines.append({"when": getattr(r, "started_at", "") or "", "text": text,
                               "level": {"ok": "ok", "findings": "warn", "error": "bad",
                                         "incomplete": "warn",
@@ -6542,6 +7292,57 @@ def session_log_lines(limit: int = 30) -> list[dict[str, str]]:
     return lines[:limit]
 
 
+#: How `cli._scan_target` records a run's target, and the flag a person typed for it. The record
+#: is `http:https://…`, which the Session log and Evidence printed as written (W19, 2026-11-27).
+_TARGET_FLAGS = {"http": "--http", "sse": "--sse", "stdio": "--stdio", "only": "--only"}
+
+
+def run_target_words(target: object) -> str:
+    """A run's recorded target as a person reads it: "fleet-wide" for none, "--http <url>" for an
+    ad-hoc one (the command they typed), the config path for `config:<path>`. Shown, so masked."""
+    t = str(target or "").strip()
+    if not t or t == "fleet":
+        return "fleet-wide"
+    kind, sep, rest = t.partition(":")
+    if sep and kind in _TARGET_FLAGS and rest:
+        return shown(f"{_TARGET_FLAGS[kind]} {rest}")
+    if sep and kind == "config" and rest:
+        return shown(rest)
+    return shown(t)
+
+
+#: How a verify run ended, as the words after "last verify <time>".
+_VERIFY_ENDED = {"ok": "", "findings": ", with findings", "error": ", which failed",
+                 "incomplete": ", which did not finish: not every server was verified",
+                 "running": ", still running", "interrupted": ", which was interrupted"}
+
+
+def last_verify_words(d: dict[str, Any]) -> str:
+    """"last verify <local time>[, how it ended]" from the newest verify run in the run registry
+    (the run Evidence lists), for Evidence's header, Trust and /next. The header used the verify
+    report's own stamp, which matched no listed run, and never said both runs were incomplete
+    (W20, 2026-11-27). With no run on record, the report's stamp, said as such; else "never"."""
+    r = d.get("last_verify_run")
+    if r is not None and getattr(r, "started_at", ""):
+        status = getattr(r, "status", "") or ""
+        if status == "running":
+            import socket as _sock
+
+            from . import runlog as _rl
+            if not (getattr(r, "host", "") == _sock.gethostname()
+                    and _rl._pid_alive(getattr(r, "pid", None))):
+                status = "interrupted"
+        listed = d.get("runs") or []
+        older = bool(listed) and all(getattr(x, "run_id", None) != getattr(r, "run_id", None)
+                                     for x in listed)
+        return (f"last verify {_local_stamp(r.started_at)}{_VERIFY_ENDED.get(status, f', {status}')}"
+                + (f" (older than the {len(listed)} runs listed)" if older else ""))
+    if d.get("verify_at"):
+        return (f"last verify {_local_stamp(d.get('verify_at'))} (from its report; the run "
+                f"registry holds no verify run)")
+    return "last verify never"
+
+
 def _session_log_html(lines: list[dict[str, str]]) -> str:
     """The log as a token-free fragment — same rows for the seeded page and the /events stream,
     so what you see live is exactly what a reload would show."""
@@ -6555,7 +7356,7 @@ def _session_log_html(lines: list[dict[str, str]]) -> str:
         when = _esc(_local_stamp(ln.get("when") or ""))
         cls = {"ok": "slok", "warn": "slwarn", "bad": "slbad"}.get(ln.get("level") or "", "")
         rows.append(f'<div class="slrow {cls}"><span class="slwhen">{when}</span>'
-                    f'<span>{_esc(ln.get("text") or "")}</span></div>')
+                    f'<span>{_esc(shown(ln.get("text") or ""))}</span></div>')
     return "".join(rows)
 
 
@@ -6580,21 +7381,55 @@ def _monitor_start_button(mon: dict[str, Any], token: str = "") -> str:
             f'</button></form>')
 
 
+def _monitor_row_state(r: dict[str, Any], age_seconds: Any, stale_after: float,
+                       never_succeeded: Any) -> str:
+    """One monitor row's state: "retired", "never checked", "never succeeded", "stale" or "live",
+    ranked as the Monitor tab's chips rank them. Only "live" is a server being re-checked now. The
+    three engine rules are passed in (the tab imports them from the paid package, never restates
+    them); the ranking lives here so the tab's count and Trust's are one count."""
+    retired = r.get("retired") if isinstance(r.get("retired"), dict) else None
+    if retired and retired.get("retired_at"):
+        return "retired"
+    if r.get("last_ok") is None:
+        return "never checked"
+    if never_succeeded(r):
+        return "never succeeded"
+    age = age_seconds(r.get("last_check"))
+    if age is None or age >= stale_after:           # None = unparseable: UNKNOWN, never a pass
+        return "stale"
+    return "live"
+
+
+def monitor_watched_live(mon: dict[str, Any]) -> int | None:
+    """How many servers the monitor is re-checking now: the Monitor tab's "N server(s) watched
+    live". None when the engine that classifies the rows cannot be loaded (a missing answer)."""
+    try:
+        from gawk_platform.monitor.status import STALE_AFTER_S, age_seconds, never_succeeded
+    except Exception:  # noqa: BLE001 - an absent or broken paid engine costs the count, not the page
+        return None
+    return sum(1 for r in (mon.get("servers") or []) if isinstance(r, dict)
+               and _monitor_row_state(r, age_seconds, STALE_AFTER_S, never_succeeded) == "live")
+
+
 def _monitor_pane(mon: dict[str, Any], token: str = "") -> str:
     """The Monitor tab. What is watched, when it was last checked, and what is unresolved."""
     frame = ('<div class="note">Monitoring re-checks the servers it holds a baseline for on a '
              'schedule and raises an alert when a surface moves — the rug-pull case, where a server '
              'you already trusted changes after you approved it. A server that needs a sign-in '
-             'before it can be scanned is listed as pending, not raised as an alert.</div>')
+             'before it can be scanned is listed as pending, not raised as an alert.</div>'
+             f'<div class="note">{_esc(zone_words())}</div>')
     if not mon.get("installed"):
         return frame + ('<div class="note">Continuous monitoring ships with mcpgawk Platform — not '
                         'installed in this environment.</div>')
-    if mon.get("running") is True:
+    # The same answer every other surface gives (liveness.monitor_word), in this tab's words.
+    from .liveness import CANNOT_TELL, monitor_word
+    _mw = monitor_word(mon)
+    if _mw.running:
         state = (f'<div class="note ok">Monitoring RUNNING since '
-                 f'{_esc(str(mon.get("since") or "")[:19])}.</div>')
-    elif mon.get("running") is None:
+                 f'{_esc(_local_stamp(mon.get("since") or ""))}.</div>')
+    elif _mw.state == CANNOT_TELL:
         state = ('<div class="note warn">Cannot tell whether monitoring is running — the run '
-                 f'registry is unreadable: {_esc(str(mon.get("runs_error") or ""))}</div>')
+                 f'registry is unreadable: {_esc(_mw.why)}</div>')
     else:
         state = ('<div class="note warn">Monitoring is NOT running. Nothing is re-checking these '
                  'servers, so a server that changes after you approved it will not raise an '
@@ -6650,27 +7485,28 @@ def _monitor_pane(mon: dict[str, Any], token: str = "") -> str:
             # coverage — and its alerts were closed by that decision, on record (who, when).
             retired_n += 1
             parts.append(
-                f'<tr><td class="nm">{_esc(str(r.get("server_id") or ""))}</td>'
+                f'<tr><td class="nm">{_esc(shown(r.get("server_id") or ""))}</td>'
                 f'<td><span class="chip unv" title="{_esc(str(retired.get("reason") or ""))}">'
-                f'retired {_esc(str(retired.get("retired_at") or "")[:10])} · by '
+                f'retired {_esc(_local_stamp(retired.get("retired_at") or "")[:10])} · by '
                 f'{_esc(str(retired.get("retired_by") or "?"))}</span></td>'
                 f'<td>{"yes" if r.get("has_baseline") else "<b>no</b>"}</td>'
                 f'<td class="num">{r.get("open_alerts") or 0}</td>'
-                f'<td class="dim">{_esc(str(r.get("last_check") or "never"))[:19]}</td></tr>')
+                f'<td class="dim">{_esc(_local_stamp(r.get("last_check")) if r.get("last_check") else "never")}</td></tr>')
             continue
         # A green "checked" with a 13-day-old timestamp read as coverage (founder's tab audit,
         # 2026-08-15: 8 local servers, last checked 1 Aug, under "11 watched" and RUNNING).
         # Local servers are excluded from polling BY DEFAULT — polling one spawns it with the
         # credentials in its config — and the tab must say which rows are history, not coverage.
-        age = age_seconds(r.get("last_check"))
-        is_stale = age is None or age >= STALE_AFTER_S     # None = never-run OR unparseable: UNKNOWN
+        # ONE ranking (_monitor_row_state), Trust's count too: None age = never-run OR
+        # unparseable: UNKNOWN, never a pass.
+        _row_state = _monitor_row_state(r, age_seconds, STALE_AFTER_S, never_succeeded)
         # NEVER SUCCEEDED outranks stale, and is asked BEFORE it: a server that has failed every
         # check is not a fresh chip gone cold, it has no baseline and never had one. This chip
         # used to be derived from `last_ok` alone, so the CLI read "NEVER SUCCEEDED · 2,010 checks"
         # while this tab — the one actually reviewed — read "stale — not being re-checked" about
         # the same server. The predicate is imported, never restated, for the same reason
         # STALE_AFTER_S is.
-        if ok is None:
+        if _row_state == "never checked":
             # NEVER CHECKED outranks the rest, exactly as `describe_state` ranks it: a server
             # with no outcome at all cannot be stale about one. The chip was already right
             # here — but it was reached through the `else`, so the row was COUNTED AS LIVE
@@ -6678,16 +7514,19 @@ def _monitor_pane(mon: dict[str, Any], token: str = "") -> str:
             # row-state over, and the reason this bucket is explicit rather than a fallthrough.
             chip = '<span class="chip unv">never checked</span>'
             never_checked_n += 1
-        elif never_succeeded(r):
+        elif _row_state == "never succeeded":
             n = r.get("checks")
-            since = str(r.get("first_check") or "")[:10]
-            chip = ('<span class="chip bad" title="no baseline was ever taken, so nothing here '
-                    'is being watched">never succeeded — '
+            since = _local_stamp(r.get("first_check"))[:10] if r.get("first_check") else ""
+            # "no monitor snapshot", not "no baseline": a count beside that noun is the number
+            # of servers AT a baseline (protect.baseline_facts), and a server the monitor never
+            # measured can be one of them (W16, 2026-11-27).
+            chip = ('<span class="chip bad" title="no monitor snapshot was ever taken, so nothing '
+                    'here is being watched">never succeeded — '
                     f'{_esc(str(n))} checks'
                     + (f', since {_esc(since)}' if since else '') + '</span>')
             never_n += 1
         # never checked != checked and failed. An unknown must never render as a pass.
-        elif is_stale and ok is not None:
+        elif _row_state == "stale":
             chip = '<span class="chip unv">stale — not being re-checked</span>'
             stale += 1
         else:
@@ -6697,11 +7536,11 @@ def _monitor_pane(mon: dict[str, Any], token: str = "") -> str:
         alerts = (f'<span class="chip bad">{r["open_alerts"]}</span>' if r.get("open_alerts")
                   else "0")
         parts.append(
-            f'<tr><td class="nm">{_esc(str(r.get("server_id") or ""))}</td>'
+            f'<tr><td class="nm">{_esc(shown(r.get("server_id") or ""))}</td>'
             f'<td>{chip}</td>'
             f'<td>{"yes" if r.get("has_baseline") else "<b>no</b>"}</td>'
             f'<td class="num">{alerts}</td>'
-            f'<td class="dim">{_esc(str(r.get("last_check") or "never"))[:19]}</td></tr>')
+            f'<td class="dim">{_esc(_local_stamp(r.get("last_check")) if r.get("last_check") else "never")}</td></tr>')
     open_total = sum(int(r.get("open_alerts") or 0) for r in rows)
     # A server that was never measured is NOT live coverage. Two row-states reached this line and
     # neither was subtracted: never-succeeded rows had just left the stale bucket when the chip
@@ -6712,7 +7551,7 @@ def _monitor_pane(mon: dict[str, Any], token: str = "") -> str:
     live = len(rows) - stale - retired_n - never_n - never_checked_n
     head = (f'<div class="filters"><span class="count" style="margin-left:0">{live} '
             f'server(s) watched live'
-            + (f' · {never_n} never succeeded (no baseline was EVER taken)' if never_n else '')
+            + (f' · {never_n} never succeeded (no monitor snapshot was EVER taken)' if never_n else '')
             + (f' · {never_checked_n} never checked (no check has EVER run against it)'
                if never_checked_n else '')
             + (f' · {stale} stale (in the store, NOT being re-checked)' if stale else '')
@@ -6727,23 +7566,38 @@ def _monitor_pane(mon: dict[str, Any], token: str = "") -> str:
                       'deliberately.</div>')
     alert_rows = ""
     for a in (mon.get("alerts") or [])[:20]:
-        detail = str(a.get("detail") or "")
-        shown = _esc(detail[:140]) + ("…" if len(detail) > 140 else "")
-        full = (f'<details class="sessdrill"><summary class="whysum">{shown}</summary>'
+        # SHOWN, before any cut (W19): the detail is a probe's own text and can carry the vendor
+        # URL it called, `clientId` and all; a cut taken first can leave half an id unmasked.
+        detail = shown(str(a.get("detail") or ""))
+        brief = _esc(detail[:140]) + ("…" if len(detail) > 140 else "")
+        full = (f'<details class="sessdrill"><summary class="whysum">{brief}</summary>'
                 f'<div class="whyfull">{_esc(detail)}</div></details>'
                 if len(detail) > 140 else _esc(detail))
+        # ONE clock on this tab: this machine's local time, as the Session log and Evidence
+        # print it. The row showed a raw UTC stamp in its title beside a local one (W19).
+        _raised = a.get("raised_at")
+        # Unresolved is the store's open-alert record, not the delivery state beside it.
+        _open = a.get("open")
+        _mark = ('<span class="chip bad">unresolved</span>' if _open is True else
+                 '<span class="chip">resolved</span>' if _open is False else "")
         alert_rows += (
-            f'<tr><td class="dim"><span title="{_esc(str(a.get("raised_at") or ""))}">'
-            f'{_esc(_ago(str(a.get("raised_at") or "")))}</span></td>'
-            f'<td class="nm">{_esc(str(a.get("server") or ""))}</td>'
+            f'<tr><td class="dim">{_esc(_local_stamp(_raised)) if _raised else "at an unrecorded time"}</td>'
+            f'<td class="nm">{_esc(shown(a.get("server") or ""))}</td>'
             f'<td><span class="chip warn">{_esc(str(a.get("kind") or ""))}</span></td>'
             f'<td>{full}</td>'
+            f'<td>{_mark}</td>'
             f'<td class="dim">{_esc(str(a.get("state") or ""))}</td></tr>')
     alerts_tbl = ""
     if alert_rows:
-        alerts_tbl = ('<h2>alerts · what monitoring raised, in its own words</h2>'
+        _listed = (mon.get("alerts") or [])[:20]
+        _known = [a for a in _listed if isinstance(a.get("open"), bool)]
+        _count = (f'<div class="note">{count_noun(len(_listed), "alert")} listed, newest first'
+                  + (f'; {sum(1 for a in _known if a["open"])} of them unresolved'
+                     if len(_known) == len(_listed) else '')
+                  + f'. Unresolved across every server: {open_total}.</div>')
+        alerts_tbl = ('<h2>alerts · what monitoring raised, in its own words</h2>' + _count +
                       '<div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>when</th><th>server</th><th>kind</th>'
-                      '<th>detail</th><th>delivery</th></tr></thead>'
+                      '<th>detail</th><th>resolved?</th><th>delivery</th></tr></thead>'
                       f'<tbody>{alert_rows}</tbody></table></div>')
     return (frame + state + err + head + stale_note + alerts_tbl
             + '<h2>servers under watch</h2>'
@@ -6840,10 +7694,7 @@ def gateway_status(home: Path | str | None = None) -> dict[str, Any]:
     a swallowed error must not look like a real answer.
     """
     import importlib.util
-    import socket
     import sqlite3
-
-    from . import runlog
 
     # THROUGH behaviour_profile_path, never a hardcoded ~/.gawk: the hardcoded form is exactly
     # how the behaviour profile slipped past conftest's real-home guard (see that docstring).
@@ -6854,34 +7705,16 @@ def gateway_status(home: Path | str | None = None) -> dict[str, Any]:
         "events": [], "blocks": 0, "sessions": 0, "principals": [], "by_principal": [],
         "live": None, "unprotected": None,
     }
-    # A lapsed trial: the gateway keeps running but no longer enforces. The Gateway pane must say so
-    # in the state, not a footnote — silence reads as protection. Visibility only; never break the
-    # page if the paid engine cannot be consulted.
-    if out["installed"]:
-        try:
-            from gawk_platform.cli import ENDED, GRACE, license_state
-            _lstate, _ = license_state()
-            if _lstate in (GRACE, ENDED):
-                out["unprotected"] = _lstate
-        except Exception as exc:                   # noqa: BLE001
-            # RECORDED, not swallowed (review Q13, 2026-11-12): a check that raised left the pane
-            # saying "the gateway enforces your approved baseline" over a state nobody knew.
-            out["licence_error"] = f"{type(exc).__name__}: {exc}"
+    # ONE read of the two facts every surface states (liveness.gateway_facts), shared with
+    # `mcpgawk status`: is a gateway live on this host (the enforce run row), and has the licence
+    # lapsed. `unprotected` is the LICENCE state alone ("grace" / "ended"): it says what a running
+    # gateway does, never that one is running (W4, 2026-11-27: the pane said "passing every call
+    # through" from it with no gateway up). A licence check that raised is RECORDED as
+    # `licence_error`, not swallowed (review Q13, 2026-11-12), and an unreadable registry as
+    # `runs_error`: `runlog.list_runs` returns [] for one, which read as "not running".
     runs_db = str(Path(home) / ".mcpgawk" / "runs.db") if home else None
-    try:
-        for r in runlog.list_runs(kind="enforce", limit=25, path=runs_db):
-            if (r.status == runlog.RUNNING and r.host == socket.gethostname()
-                    and runlog._pid_alive(r.pid)):
-                out["live"] = {"target": r.target, "since": r.started_at,
-                               "listen": r.summary.get("listen"),
-                               "keys": bool(r.summary.get("keys")),
-                               "keys_file": r.summary.get("keys_file"),
-                               "stdio": r.summary.get("transport") == "stdio",
-                               # T2-2: credential-free remote backends, for one-click sign-in.
-                               "remote_backends": r.summary.get("remote_backends") or []}
-                break
-    except Exception as exc:                      # noqa: BLE001 — recorded, never disguised
-        out["runs_error"] = str(exc)
+    from .liveness import gateway_facts
+    out.update(gateway_facts(runs_db))
     if not db.is_file():
         return out
     try:
@@ -7064,6 +7897,12 @@ def _playground_form(live: dict[str, Any], token: str) -> str:
             f'</form>')
 
 
+def _code_ticks(text: str) -> str:
+    """Plain words with `backticked` commands, as HTML: escaped, each command in <code>. The
+    words come from a source `mcpgawk status` prints as text (liveness), so they carry no markup."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", _esc(text))
+
+
 def _gateway_pane(gw: dict[str, Any], token: str = "",
                   action: dict[str, Any] | None = None, d: dict[str, Any] | None = None) -> str:
     """The Gateway tab body. Frame first, then the LIVE gateway if one is running (endpoint +
@@ -7071,21 +7910,29 @@ def _gateway_pane(gw: dict[str, Any], token: str = "",
     raw trail."""
     frame = ('<div class="note">One endpoint in front of every server: agents call the gateway, '
              'the gateway enforces your approved baseline, observed behaviour and policy per '
-             'principal — and every allow, block and refusal lands in a hash-chained audit '
+             'principal — and every allow and block lands in a hash-chained audit '
              'trail. Scan and verify are how it knows.</div>')
-    if gw.get("licence_error"):
-        frame = ('<div class="note warn"><b>Could not check the licence</b> '
-                 f'({_esc(gw["licence_error"])}), so whether this gateway is enforcing anything is '
-                 'unknown: on a lapsed trial it passes every call through. Run '
-                 '<code>mcpgawk enforce status</code> to see the licence state.</div>')
-    if gw.get("unprotected"):
-        ended = gw["unprotected"] == "ended"
-        frame = ('<div class="note bad"><b>UNPROTECTED</b> — your trial has '
-                 + ("ended" if ended else "ended (the grant is still valid)")
-                 + '. The gateway is passing every call through and enforcing NOTHING. Your agents '
-                 'still work; they are not protected. '
-                 '<a href="https://mcp.gawk.dev/pricing.html">Subscribe</a> to restore protection, or '
-                 'run <code>mcpgawk enforce uninstall</code> to remove it.</div>') + frame
+    # ONE answer (liveness.gateway_state), Trust's and `mcpgawk status`'s. The banner fired on
+    # the licence state alone: "The gateway is passing every call through and enforcing NOTHING
+    # … they are not protected" above "No gateway activity recorded on this machine yet", with
+    # no gateway running and the guard hook on 3 of 5 agents (W4, 2026-11-27). The alarm is for
+    # a LIVE gateway on a lapsed licence; with none running the lapse is still said, as itself.
+    from .liveness import CANNOT_TELL, gateway_state
+    gs = gateway_state(gw, _hook_cover(d) if d is not None else None)
+    if gs.why and not gs.lapse and gs.running != CANNOT_TELL:
+        # The licence could not be checked: the frame's "the gateway enforces your approved
+        # baseline" is not known to be true, so the banner REPLACES it (review Q13, 2026-11-12).
+        frame = (f'<div class="note warn"><b>{_esc(gs.title)}</b> '
+                 f'{_code_ticks(gs.body)}</div>')
+    elif gs.lapse and gs.running != CANNOT_TELL:
+        frame = (f'<div class="note {"bad" if gs.alarm else "warn"}"><b>{_esc(gs.title)}</b> — '
+                 f'{_code_ticks(gs.body)} {_code_ticks(gs.hook)} '
+                 '<a href="https://mcp.gawk.dev/pricing.html">Subscribe</a> to restore the '
+                 "gateway's enforcement"
+                 + (', or run <code>mcpgawk enforce uninstall</code> to remove it.'
+                    if gs.alarm else '.') + '</div>') + frame
+    elif gs.running == CANNOT_TELL and gw.get("licence_error"):
+        frame = ""          # nothing known about this gateway: no sentence saying it enforces
     live = gw.get("live")
     live_html = ""
     if live:
@@ -7099,16 +7946,22 @@ def _gateway_pane(gw: dict[str, Any], token: str = "",
                      + _snippet_for(live)
                      + _issue_key_form(live, token, action, d)
                      + _playground_form(live, token))
-    elif gw.get("runs_error"):
-        live_html = (f'<div class="note warn">Cannot tell whether a gateway is running — '
-                     f'run registry unreadable: {_esc(gw["runs_error"])}</div>')
+    elif gs.running == CANNOT_TELL:
+        live_html = (f'<div class="note warn">{_esc(gs.title)} — {_esc(gs.body)}.</div>')
     if not live:
         live_html += _issue_key_form({}, token, action, d)
     if not gw.get("audit_present"):
-        where = ("No gateway activity recorded on this machine yet. Start one: "
-                 "<code>mcpgawk enforce serve --gateway-config deploy/gateway.example.yaml</code>"
-                 if gw.get("installed") else
-                 "The gateway ships with mcpgawk Platform — not installed in this environment.")
+        # "No gateway activity recorded … Start one" is for a machine where none is running. It
+        # sat under the alarm that a gateway was passing every call through (W4).
+        where = ("The running gateway has recorded no decision on this machine yet."
+                 if live else
+                 "The gateway ships with mcpgawk Platform — not installed in this environment."
+                 if not gw.get("installed") else
+                 "No audit trail on this machine."
+                 if gs.running == CANNOT_TELL else
+                 "No gateway running right now. No gateway activity recorded on this machine "
+                 "yet. Start one: "
+                 "<code>mcpgawk enforce serve --gateway-config deploy/gateway.example.yaml</code>")
         return (frame + live_html
                 + f'<div class="note">{where} Deployable from one YAML: see '
                   f'<code>deploy/gateway.example.yaml</code> and the Docker image.</div>')
@@ -7122,10 +7975,10 @@ def _gateway_pane(gw: dict[str, Any], token: str = "",
         # headline says it could not count.
         head = (f'<div class="filters"><span class="count" style="margin-left:0">'
                 f'Could not read the audit trail ({_esc(gw["error"])}), so how many calls this '
-                f'gateway refused is unknown.</span></div>')
+                f'gateway {BLOCKED} is unknown.</span></div>')
     else:
         head = (f'<div class="filters"><span class="count" style="margin-left:0">'
-            f'Since it started, this gateway has refused {gw.get("blocks", 0)} call(s)'
+            f'Since it started, this gateway has {BLOCKED} {gw.get("blocks", 0)} call(s)'
             + (f', seen {_failed} backend failure(s)' if _failed else '')
             + f' across {gw.get("sessions", 0)} agent session(s) · agents seen: '
               f'{_esc(", ".join(gw.get("principals") or []) or "none yet")}</span></div>'
@@ -7553,7 +8406,7 @@ def run_login_configure(name: str | None, value: str | None) -> dict[str, Any]:
              f"{status_text} (this does not say the key was accepted, so no sign-in was recorded)"}]
     if not bad:
         # The server's own verdict is the evidence a person signed in: record it where the
-        # sign-in offer looks, then measure what the server shows a signed-in session — the
+        # sign-in offer looks, then measure what the server shows to a signed-in session — the
         # press that sent the key already launched this server, so it is the consent for
         # the scan too. Without both, the card kept asking for a sign-in that had just
         # succeeded and the baseline stayed "measured signed out" (founder, 2026-09-08).
@@ -8254,10 +9107,10 @@ def agent_observation(name: str, calls: list | None) -> dict[str, Any]:
     clients: set[str] = set()
     n = 0
     last = ""
-    for c in (calls or []):
-        if not isinstance(c, dict) or str(c.get("server") or "") != name:
-            continue
+    mine: list[dict] = []
+    for c in calls_to(name, calls):
         n += 1
+        mine.append(c)
         if c.get("tool"):
             seen_tools.add(str(c["tool"]))
         if c.get("adapter"):
@@ -8267,7 +9120,16 @@ def agent_observation(name: str, calls: list | None) -> dict[str, Any]:
             last = ts
     if not n:
         return {}
-    return {"calls": n, "tools": sorted(seen_tools), "clients": sorted(clients), "last": last}
+    # THE OUTCOMES, from the same rows as the count. Blocked is `blocked_calls`'s number (the one
+    # answer Activity reads, W2), so a sentence here cannot disagree with the blocked table.
+    blocked = blocked_calls(mine, set())["count"]
+    n_not_checked = sum(1 for c in mine if c.get("decision") == "defer")
+    allowed = sum(1 for c in mine if c.get("decision") == "allow")
+    return {"calls": n, "tools": sorted(seen_tools), "clients": sorted(clients), "last": last,
+            "blocked": blocked, "not_checked": n_not_checked, "allowed": allowed,
+            "no_outcome": n - blocked - n_not_checked - allowed,
+            # WHY, from the same rows as the count (not_checked.py)
+            "not_checked_causes": not_checked.tally(mine)}
 
 
 #: A server has to be CALLED this many times, and this recently, before the queue raises it as an
@@ -8278,47 +9140,6 @@ def agent_observation(name: str, calls: list | None) -> dict[str, Any]:
 #: live gap. Thresholds keep the item about the second kind.
 OBSERVED_MIN_CALLS = 10
 OBSERVED_WITHIN_DAYS = 14
-
-
-def uncovered_reasons(d: dict[str, Any], by_server: dict[str, int] | None = None
-                      ) -> list[dict[str, Any]]:
-    """Why each server's calls went unchecked in the window — one group per REASON, not one number.
-
-    "161 were NOT checked, all to claude-in-chrome, plugin_figma_figma" was one sentence covering
-    two different problems ([FOUNDER] 2026-09-08 "split them"): nothing on this machine can measure
-    the first (no config declares it), while the second is configured and simply cannot be scanned
-    until its vendor lets mcpgawk sign in. One of those is ours to fix and one is not, and a person
-    reading a single number cannot tell which. Pure over what collect() already read.
-    """
-    entries = d.get("entries") or {}
-    store = d.get("store") or {}
-    known = set()
-    for k, e in (store.get("servers") or {}).items():
-        known.add(str(k).split(":", 1)[-1].split("#", 1)[0])
-        # The config name, not only the identity: youspot's record is `mcp:connect` (what the
-        # server calls itself) with alias "youspot" (what the config calls it), and this said
-        # "it has no baseline yet" about an approved server (Agents tab, 2026-10-09).
-        known.update(str(a) for a in ((e or {}).get("aliases") or []))
-    out: list[dict[str, Any]] = []
-    for name, n in (by_server or {}).items():
-        entry = entries.get(name)
-        if entry is None:
-            reason, why = "unknown", "no config on this machine declares it, so nothing can measure it"
-        else:
-            try:
-                vl = vendor_signin_limit(entry)
-            except Exception:                      # noqa: BLE001
-                vl = None
-            if vl:
-                reason = "walled"
-                why = (f"{vl.get('vendor') or 'its vendor'} does not let mcpgawk sign in, so it "
-                       f"has never been scanned")
-            elif name not in known:
-                reason, why = "unscanned", "it has no baseline yet — a scan records one"
-            else:
-                reason, why = "stale", "its baseline did not cover this call"
-        out.append({"server": name, "calls": n, "reason": reason, "why": why})
-    return out
 
 
 def observed_only(d: dict[str, Any], now: str = "") -> list[dict[str, Any]]:
@@ -8470,7 +9291,7 @@ def signin_state(entry: dict, name: str, *, store: dict | None = None,
             out["chip"] = f"Signed in {_signin_when(_at)}" if _at else out["chip"]
             return out
         st["headline"] = f"{name} is signed in."
-        st["sub"] = ("mcpgawk can measure what this server shows a signed-in session. It holds no "
+        st["sub"] = ("mcpgawk can measure what this server shows to a signed-in session. It holds no "
                      "session of its own: the credential lives where the server put it.")
         return _finish("signed_in")
 
@@ -8484,11 +9305,10 @@ def signin_state(entry: dict, name: str, *, store: dict | None = None,
     if offered or stale:
         st["headline"] = (f"{name} refused the sign-in mcpgawk holds — sign in again to measure it."
                           if stale else f"{name} cannot be measured until you sign in.")
-        st["sub"] = ("Until then its tools stay unmeasured and every call to it from your agents "
-                     "passes without a check.")
+        st["sub"] = "Until then its tools stay unmeasured."
         st["why_title"] = "Why you"
         st["why"] = ("Its sign-in is a browser session only you can open. mcpgawk records what "
-                     "the server shows a signed-in session and never keeps the session itself.")
+                     "the server shows to a signed-in session and never keeps the session itself.")
         st["actions"] = [{"kind": "login", "label": "Sign in now", "primary": True},
                          {"kind": "signin-set-aside", "label": "Not available to me",
                           "primary": False},
@@ -8511,14 +9331,44 @@ def signin_observed_line(st: dict, approved: bool = False) -> str:
     who = ", ".join(obs.get("clients") or []) or "your agents"
     n_t = len(obs.get("tools") or [])
     when = f" since {str(obs.get('last') or '')[:10]}" if obs.get("last") else ""
-    # ENFORCED ONLY WHERE SOMETHING IS APPROVED (review Q5, 2026-11-12). With no approved baseline
-    # the hook defers (decision.py) and the calls go through; the sentence claimed enforcement
-    # regardless. `approved` is the caller's lookup; unknown is treated as not approved.
-    stance = ("drift on those tools is enforced at the hook" if approved else
-              "nothing is approved for it yet, so the hook lets those calls through and records them")
-    return (f"Observed through {who}: {obs['calls']} call(s) to {n_t} tool(s){when}, and {stance}. "
+    # WHAT HAPPENED TO THOSE CALLS IS READ FROM THE LOG (X2, 2026-11-27). This sentence used to
+    # reason from the server's state: "nothing is approved for it yet, so the hook lets those
+    # calls through" stood over two calls the log records as blocked. `approved` is no longer
+    # read: the rows' own outcomes are the claim.
+    return (f"Observed through {who}: {obs['calls']} call(s) to {n_t} tool(s){when}. "
+            f"{call_outcome_words(obs)} "
             f"mcpgawk has never seen its full tool list — the hook sees a call, not the server's "
             f"catalogue.")
+
+
+#: `tier=` values that show the servers ONE sign-in sentence counted (signin_partition's parts).
+SIGNIN_FILTERS = {"signin": "yours", "signin_walled": "walled", "signin_aside": "aside"}
+
+
+def signin_partition(d: dict[str, Any]) -> dict[str, list[str]]:
+    """Every server with a sign-in flow, each in exactly ONE part, in config order:
+
+      yours   a person here can sign in (the only part that is work);
+      walled  the vendor does not let mcpgawk sign in;
+      aside   the person recorded that it is not available to them.
+
+    THE ONE COUNT OF SIGN-INS. Three sentences each took their own (every flow; the open ones;
+    the walled ones) and all three linked to a filter showing a fourth: "4 server(s) need your
+    browser sign-in", "1 sign-in(s)" and "2 server(s) cannot be signed into from here", each
+    landing on four rows (X8, 2026-11-27). Every sentence and its filter now read one part."""
+    entries = d.get("entries") or {}
+    store = _dict_at(d, "store", {"servers": {}})
+    out: dict[str, list[str]] = {"yours": [], "walled": [], "aside": []}
+    for n in signin_asks(entries):
+        e = entries.get(n) if isinstance(entries, dict) else None
+        try:
+            st = signin_state(e if isinstance(e, dict) else {}, n, store=store,
+                              action=dict(_ACTION), calls=d.get("fleet_calls"))
+        except Exception:                          # noqa: BLE001 — a state is never a blocker
+            st = {"state": "offered", "terminal": False}
+        out["aside" if st.get("state") == "set_aside"
+            else "walled" if st.get("terminal") else "yours"].append(n)
+    return out
 
 
 def signin_asks(entries: dict) -> list[str]:
@@ -8676,8 +9526,11 @@ def _fchip(f: dict) -> str:
 def _foldnote(f: dict) -> str:
     if f.get("muted"):
         # Still listed, and the undo is on the row: a wrong mute must stay reviewable.
-        return (' <span class="chip">muted by you</span> <span class="mono">undo: mcpgawk wrong '
-                f'{_esc(f.get("server") or "")} {_esc(finding_id(f))} --undo</span>')
+        # One command, in <code>, and the flag never broken: the cell wraps anywhere, so the
+        # walk read "-" at a line's end and "-undo" on the next (W21, 2026-11-27).
+        return (' <span class="chip">muted by you</span> undo: <code class="cmd">mcpgawk wrong '
+                f'{_esc(f.get("server") or "")} {_esc(finding_id(f))} '
+                '<span class="nobr">--undo</span></code>')
     if f.get("suppressed"):
         return ' <span class="chip">muted by you</span>'
     if f.get("loopback") and not f.get("first_party"):
@@ -9359,6 +10212,75 @@ def _origin(store: dict[str, Any], key: str) -> str | None:
         return None
 
 
+def _first_seen_at(store: dict[str, Any], key: str) -> str:
+    """When a changed server's change was first seen: the measured time of the first sighting
+    since the approval that differed from it (`history.held_sighting`), or "" when the store
+    cannot say; "by:<time>" when the sightings before it are no longer kept, so the time only
+    bounds the change. Never raises.
+
+    The latch can be later than the change: `history.append` latches the sighting it is
+    appending when no latch exists yet, so a change first sighted before the latch existed (or
+    written by a path that does not append) is latched at the NEXT sighting, and its "first seen"
+    moved to that sighting's time. So the earliest differing sighting still kept in history is
+    asked too, by history's own rule, and the earlier of the two is the answer."""
+    from datetime import datetime, timezone
+    try:
+        from . import history as _h
+        held = _h.held_sighting(store, key)
+        times = [str((held or {}).get("measured_at") or (held or {}).get("seen") or "")]
+        entry = (store.get("servers") or {}).get(key) or {}
+        base = entry.get("approved")
+        anchor = _h._approval_anchor(entry, base) if isinstance(base, dict) else None
+        dated_from_history = ""
+        at_pin_before = False
+        if anchor is not None:
+            since = str(base.get("measured_at") or "")
+            for sighting in entry.get("history") or []:
+                raw = sighting.get("measured_at") if isinstance(sighting, dict) else None
+                try:
+                    at = datetime.fromisoformat(raw.replace("Z", "+00:00")) \
+                        if isinstance(raw, str) else None
+                except ValueError:
+                    at = None
+                if at is not None and at > anchor and _h._surface_differs(
+                        base, sighting, by_pin_across_rules=True):
+                    times.append(raw)
+                    dated_from_history = raw
+                    break
+                # HONEST ABOUT RETENTION, as `history.changed_within` is: a kept sighting at the
+                # approved pin before the first differing one is what dates the move.
+                if isinstance(raw, str) and raw >= since and sighting.get("pin") == base.get("pin"):
+                    at_pin_before = True
+    except Exception:  # noqa: BLE001 — wording only
+        return ""
+
+    def _when(t: str) -> "datetime | None":
+        try:
+            dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    dated = [(w, t) for t in times if t and (w := _when(t)) is not None]
+    if not dated:
+        return ""
+    first = min(dated)[1]
+    # The earliest KEPT differing sighting, with nothing kept at the approved pin before it, only
+    # bounds the change: it was seen by then, not first then.
+    exact = not (first == dated_from_history and not at_pin_before)
+    return first if exact else f"by:{first}"
+
+
+def _first_seen_words(first: str) -> str:
+    """" Change first seen <time>." or, when only bounded, " Change seen by <time>; the sightings
+    before it are no longer kept." (`_first_seen_at`)."""
+    if not first:
+        return ""
+    if first.startswith("by:"):
+        return (f' Change seen by {_esc(_local_stamp(first[3:]))}; the sightings before it are '
+                f'no longer kept.')
+    return f' Change first seen {_esc(_local_stamp(first))}.'
+
+
 def next_queue(d: dict[str, Any], skip: set[str] | frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """The human gates on this machine, one entry each, in the order they are served (the
     spec's kinds): 1 servers whose agents are refused right now (changed since approval, newest
@@ -9379,11 +10301,9 @@ def next_queue(d: dict[str, Any], skip: set[str] | frozenset[str] = frozenset())
     for it in pend:
         rep = it["report"]
         entry = (store.get("servers") or {}).get(it["key"]) or {}
-        plain = [t for t in rep.changed if t not in rep.hostile]
-        total = (len(rep.hostile) + len(rep.added) + len(rep.removed) + len(plain)
-                 + len(rep.annotation_changed) + len(rep.schema_changed))
         items.append({"kind": "decision", "key": it["key"], "name": it["name"], "report": rep,
-                      "changes": total, "hostile": list(rep.hostile),
+                      # One capability is one change (change_counts): the sum of the tally.
+                      "changes": change_counts(rep).total, "hostile": list(rep.hostile),
                       "approved_at": str(entry.get("approved_at") or ""),
                       "approved_by": str(entry.get("approved_by") or ""),
                       # The baseline's own time, for the head when no approval is stamped.
@@ -9392,7 +10312,13 @@ def next_queue(d: dict[str, Any], skip: set[str] | frozenset[str] = frozenset())
                       # history's one origin rule, so a fleet-accepted first sighting is not
                       # told "nobody has approved this server yet".
                       "origin": _origin(store, it["key"]),
-                      "seen_at": str(it.get("seen_at") or "")})
+                      "seen_at": str(it.get("seen_at") or ""),
+                      # WHEN THE CHANGE WAS FIRST SEEN: the latched first differing sighting
+                      # (`history.held_sighting`). `seen_at` is the LAST sighting's time, which
+                      # every later scan or monitor share moves; /next printed it as "Change first
+                      # seen", minutes before the walk's panel started, for a change walk 1 had
+                      # already seen (X19, 2026-11-27).
+                      "first_seen_at": _first_seen_at(store, it["key"])})
     entries = d.get("entries") or {}
     _calls = d.get("fleet_calls")
     for n in signin_asks(entries):
@@ -9466,17 +10392,25 @@ def next_queue(d: dict[str, Any], skip: set[str] | frozenset[str] = frozenset())
                           "status": str(v.get("status") or ""), "at": str(v.get("at") or "")})
     # 6 — approved servers with nothing re-checking them.
     mon = _dict_at(d, "monitor")
-    approved_keys = [k for _n, _e, k, _t in fleet if k and _h.approved(store, k)]
-    approved_n = len(approved_keys)
-    if approved_n and not mon.get("running"):
+    # The item shows while ANY configured server has an approved record; the number it states
+    # is the one count "at a baseline" (protect.baseline_facts), which every surface prints. It
+    # counted configured servers with a record, changed ones included: "14 … — 13 you approved,
+    # 1 …" beside status's "11 … — 8 you approved, 3 …" (W16, 2026-11-27).
+    from .protect import baseline_facts
+    _bf = baseline_facts(store, [k for _n, _e, k, _t in fleet], d.get("pending"))
+    # Only when the monitor is KNOWN to be stopped (liveness.monitor_word): "nothing is
+    # re-checking your servers" is a claim, and an unreadable run registry cannot make it (W3).
+    from .liveness import NOT_RUNNING, monitor_word
+    if _bf.configured_with_record and monitor_word(mon).state == NOT_RUNNING:
         alerts = [a for a in (mon.get("alerts") or []) if isinstance(a, dict) and a.get("state") == "pending"]
         last = max((str(x.get("last_check") or "") for x in (mon.get("servers") or [])
                     if isinstance(x, dict)), default="")
         # "approved" is the baseline's origin, not the record's presence (2026-10-10): the words
         # come from history.at_baseline_words, the one rule every count surface prints from.
         items.append({"kind": "unwatched", "key": "monitor", "name": "monitor",
-                      "approved": approved_n, "alerts": len(alerts), "last_check": last,
-                      "words": _h.at_baseline_words_for(store, approved_keys, plural=True)})
+                      "approved": len(_bf.at_baseline), "alerts": len(alerts),
+                      "last_check": last, "words": _bf.words(plural=True),
+                      "waiting": len(_bf.changed_waiting)})
     # 7 — agents whose calls pass with no check: a hook point not installed, or none at all.
     for client, label, state, n_servers, det in _agent_rows(d):
         if state != "on":
@@ -9488,8 +10422,13 @@ def next_queue(d: dict[str, Any], skip: set[str] | frozenset[str] = frozenset())
     for row in observed_only(d):
         items.append({"kind": "observed", "key": row["key"], "name": row["name"],
                       "calls": row["calls"], "tools": row["tools"], "clients": row["clients"],
-                      "last": row["last"], "terminal": True})
-    live = [it for it in items if next_token(it) not in skip]
+                      "last": row["last"], "terminal": True,
+                      "outcomes": {k: row.get(k) for k in
+                                   ("calls", "blocked", "not_checked", "allowed", "no_outcome",
+                                    "not_checked_causes")}})
+    # A token set aside from a page carries the SHOWN key (X6), so both forms are looked for.
+    live = [it for it in items
+            if next_token(it) not in skip and shown(next_token(it)) not in skip]
     # TERMINALS SINK. An item nobody on this machine can advance is real and stays in the queue —
     # absence is not safety — but it never holds position 1 again. Stable within each group, so
     # the spec's kind order is untouched for everything the person CAN do.
@@ -9625,18 +10564,59 @@ def _next_diff(report) -> str:
     return "\n".join(rows) or '<div class="ev"><div class="lbl">No detail recorded.</div></div>'
 
 
-def _next_tally(report) -> str:
-    """The first line of "What changed" on /next: how many DISTINCT tools changed, were added and
-    were removed (one tool can sit in several of the report's lists). Kept out of `_next_diff`,
-    whose rows must stay identical to the decide page's (test_one_rule_every_surface)."""
-    if getattr(report, "unreadable", None):
-        return ""
-    changed = set()
+class ChangeCounts(NamedTuple):
+    """How many of a server's declared capabilities changed, were added and were removed."""
+    changed: int
+    added: int
+    removed: int
+
+    @property
+    def total(self) -> int:
+        return self.changed + self.added + self.removed
+
+
+def change_counts(report) -> ChangeCounts:
+    """THE ONE DEFINITION OF "A CHANGE" on /next: one declared capability (a tool, a resource or
+    a prompt) that changed, was added or was removed, counted ONCE. A capability sits in several
+    of the report's lists (a description change that is also hostile, a schema and a hint change
+    on one tool), and the headline summed the lists: "118 changes" over a tally of 46 + 35 + 6
+    (X11, 2026-11-27). The headline and the tally both read this, so the headline is the sum of
+    the three parts shown."""
+    added = set(getattr(report, "added", None) or [])
+    removed = set(getattr(report, "removed", None) or []) - added
+    return ChangeCounts(len(changed_items(report)), len(added), len(removed))
+
+
+def changed_items(report) -> set:
+    """The capabilities a drift report says CHANGED (not added, not removed): the "changed" part of
+    `change_counts`, and the tools the detail page marks changed (X12)."""
+    added = set(getattr(report, "added", None) or [])
+    removed = set(getattr(report, "removed", None) or [])
+    changed: set = set()
     for attr in ("injected", "hostile", "changed", "annotation_changed", "schema_changed"):
         changed.update(getattr(report, attr, None) or [])
-    return (f'<div class="tally">{len(changed)} changed · '
-            f'{len(set(getattr(report, "added", None) or []))} added · '
-            f'{len(set(getattr(report, "removed", None) or []))} removed</div>')
+    return changed - added - removed
+
+
+def tool_delta(detail: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(tools added, tools removed) between a server's approved surface and its last sighting:
+    the ONE delta the Servers row and /api/state print. Never the difference of the two counts,
+    which is a net figure: it hides an add behind a remove (X10)."""
+    approved = set(detail.get("approved_tools") or [])
+    current = set(detail.get("current_tools") or [])
+    return sorted(current - approved), sorted(approved - current)
+
+
+def _next_tally(report) -> str:
+    """The first line of "What changed" on /next: how many DISTINCT tools changed, were added and
+    were removed (`change_counts`: one tool can sit in several of the report's lists). Kept out of
+    `_next_diff`, whose rows must stay identical to the decide page's
+    (test_one_rule_every_surface)."""
+    if getattr(report, "unreadable", None):
+        return ""
+    c = change_counts(report)
+    return (f'<div class="tally">{c.changed} changed · {c.added} added · '
+            f'{c.removed} removed</div>')
 
 
 _NEXT_CSS = """
@@ -9687,11 +10667,11 @@ class _Markup(str):
     decided by where the text was made, never by what it looks like."""
 
 
-def _hold_state(d: dict) -> str:
-    """status.hold_state for the panel's own data: whether a changed server is HELD here, by the
+def _hook_cover(d: dict) -> str:
+    """status.hook_cover for the panel's own data: whether a changed server is HELD here, by the
     hook health the panel read (absent key = not read = "some"). The panel said "blocked until you
     decide" on machines with no guard hook (0.1.90 walk, 2026-11-16)."""
-    from .status import agents_on_this_machine, hold_state
+    from .status import agents_on_this_machine, hook_cover
     try:
         present = list(agents_on_this_machine(d.get("entries")))
     except Exception:                               # noqa: BLE001
@@ -9702,11 +10682,94 @@ def _hold_state(d: dict) -> str:
         # The panel asks only adapters whose config file exists: read, and empty, is no hook at
         # all — not the probe failing (which leaves the key out, above).
         return "none"
-    return hold_state(d["hook_health"], present)
+    return hook_cover(d["hook_health"], present)
+
+
+def _hold_cover(d: dict) -> str:
+    """The gate for the words about a changed server (hold.cover_here): `_hook_cover`, narrowed
+    for the agent the per-tool behaviour was measured for."""
+    from . import hold as _hold
+    health = d.get("hook_health") if isinstance(d.get("hook_health"), dict) else None
+    return _hold.cover_here(_hook_cover(d), health)
+
+
+def _holds(d: dict) -> dict:
+    """{pending key: hold.Hold}: what the guard hook does to each changed server's calls, the ONE
+    answer every tab words a changed server from (F1; W1, X1). Read from the hook's copy beside
+    the store file `collect()` loaded (`store_path`). Data with no `store_path` is not a store a
+    hook reads, so every answer is unknown: never blocked, never passing."""
+    from . import history as _history, hold as _hold
+    store = d.get("store") or {}
+    keys = d.get("pending")
+    if keys is None:                                # /next can be drawn from the store alone
+        try:
+            keys = _history.pending(store)
+        except Exception:                           # noqa: BLE001 - no keys, no claim
+            keys = []
+    if isinstance(d.get("holds"), dict):            # `collect()` read them once, with the store
+        return d["holds"]
+    return _hold.for_keys(store, keys, path=d.get("store_path"))
+
+
+def _keep_message(key: str) -> str:
+    """What "not yet" leaves behind for one server (its stored key), from a fresh read."""
+    from . import history as _history, hold as _hold
+    from .status import hold_cover_here
+    try:
+        path = _history.default_path()
+        store = _history.load_checked(path)[0]
+        if key not in _history.pending(store):
+            return _hold.KEEP_PREFIX
+        return _hold.keep_words(_hold.for_keys(store, [key], path=path).get(key),
+                                hold_cover_here())
+    except Exception:                               # noqa: BLE001 - the page must still answer
+        return _hold.KEEP_PREFIX
+
+
+def _hold_counts(d: dict) -> str:
+    """The changed servers in one clause, each state counted apart (hold.count_words)."""
+    from . import hold as _hold
+    holds = _holds(d)
+    return _hold.count_words([holds.get(k) for k in (d.get("pending") or [])], _hold_cover(d))
+
+
+def call_outcome_words(obs: dict | None) -> str:
+    """What the call log says happened to the calls in one `agent_observation`, as a sentence.
+    Built from the rows' own recorded outcomes, never from the server's state (X2, X3: "the hook
+    lets those calls through" stood over two blocked calls, "Every one passed unchecked" over 16).
+    Empty with no calls."""
+    obs = obs or {}
+    n = int(obs.get("calls") or 0)
+    if not n:
+        return ""
+    parts = [(int(obs.get("blocked") or 0), BLOCKED), (int(obs.get("not_checked") or 0), NOT_CHECKED),
+             (int(obs.get("allowed") or 0), ALLOWED),
+             (int(obs.get("no_outcome") or 0), "with no outcome recorded")]
+    said = [(c, w) for c, w in parts if c]
+    if not said:
+        return ""
+    # WHY the not-checked ones were not, from the causes recorded on those rows (not_checked.py).
+    why = not_checked.breakdown(obs.get("not_checked_causes"))
+    why = f" {NOT_CHECKED.capitalize()}: {why}." if why else ""
+    if len(said) == 1:
+        word = said[0][1]
+        if word.startswith("with"):
+            return f"The log records no outcome for {'it' if n == 1 else 'them'}."
+        return (f"It was {word}." if n == 1 else f"Every one was {word}.") + why
+    return "Of those: " + ", ".join(f"{c:,} {w}" for c, w in said) + "." + why
 
 
 def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
                 fresh_action: bool = False, skip: str = "") -> str:
+    """The one-decision screen, as it is SHOWN (X6): no path secret in a stored key leaves here.
+    Its form keys and `skip` tokens carry the shown form; the POST handler and `next_queue` lead
+    them back."""
+    return _shown_page(_render_next_stored(d, token=token, action=action,
+                                           fresh_action=fresh_action, skip=skip), d)
+
+
+def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None = None,
+                        fresh_action: bool = False, skip: str = "") -> str:
     """The one-decision screen. Server-rendered from the same `collect()` as the dashboard, so it
     can never disagree with it about what is outstanding. `skip` is the comma-joined list of
     `next_token`s set aside on this page load ("Not now") — it lives in the URL only."""
@@ -9715,9 +10778,11 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
     classified = classified_servers(d)
     fleet = [r for r in classified if not (r[1] or {}).get("_baseline_only")]
     mon = d.get("monitor") or {}
-    # `running` only. The dashboard's headline counts stale monitor ROWS as "live" and said
-    # "monitor live" while the Monitor tab said "NOT running" (walk, 2026-09-05) — ledgered there.
-    mon_word = "monitor live" if mon.get("running") else "monitor not running"
+    # ONE answer, the dashboard's and the Monitor tab's (liveness.monitor_word). The dashboard's
+    # headline counted stale monitor ROWS as "live" beside this screen's "monitor not running"
+    # (walks of 2026-09-05 and 2026-11-27), and this line read "cannot tell" as "not running".
+    from .liveness import monitor_word
+    mon_word = monitor_word(mon).short
     last_seen = max((it.get("seen_at") or "" for it in items if it["kind"] == "decision"),
                     default="")
     from urllib.parse import quote as _quote
@@ -9735,7 +10800,7 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
              f"{len(fleet)} servers on this machine", mon_word]
     if _term_n:
         # "another" beside a live count, as Today says it (W31): two numbers, two sets.
-        facts.append(f"{'another ' if _live_n else ''}{_term_n} cannot be finished from here")
+        facts.append(terminal_words(items, _live_n))
     #: The eyebrow counts the same queue the header does. It said "1 OF 14" over a header reading
     #: "12 need you" — the same screen, two numbers, one fleet. A terminal item, once reached in
     #: the tail, counts within the terminals.
@@ -9846,7 +10911,7 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
         body = ('<p class="eyebrow">' + ('ALL QUIET' if not skipped else 'QUEUE SET ASIDE') + '</p>'
                 '<h1>Nothing needs you.</h1>'
                 f'<p class="sub">{_esc(" · ".join(_plain))}'
-                f'{" · last verify " + _esc(_local_stamp(d.get("verify_at"))) if d.get("verify_at") else ""}.'
+                f'{" · " + _esc(last_verify_words(d)) if d.get("verify_at") or d.get("last_verify_run") else ""}.'
                 f'{_aside}</p>')
     else:
         it = items[0]
@@ -9869,29 +10934,30 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
             # prompt change was reported as a tool change (dadan again: the one change was
             # `resource.dadan-video-card` and the line read "1 change to the tools it declares").
             noun = _kinds_phrase(it["report"])
-            # WHAT ENFORCEMENT IS ACTUALLY DOING (audit 2026-11-10, item D). Every card said "No
-            # agent can call it", including a schema-only change the guard lets through while it
-            # waits for sign-off — the same rule `decide` and the dashboard chip already apply.
-            from .decide import _blocks_calls
-            blocking = _blocks_calls(it["report"])
-            # ...and only where a guard hook can hold it (0.1.90 walk, 2026-11-16): "No agent can
-            # call it" on a machine with no hook claimed a block nothing was enforcing.
-            held = _hold_state(d) if blocking else "all"
-            stance = ('Calls still pass while it waits for you: only the shape of a tool changed, '
-                      'with no new permission, so the guard queues it rather than blocking it.'
-                      if not blocking else
-                      'No agent can call it until you decide — a change under a recorded baseline '
-                      'is the rug-pull shape.' if held == "all" else
-                      'Agents with the guard hook cannot call it until you decide — a change under '
-                      'a recorded baseline is the rug-pull shape.'
-                      if held == "some" else
-                      'No guard hook is installed here to hold it — a change under a recorded '
-                      'baseline is the rug-pull shape. Run <code>mcpgawk</code> to add the hook.')
-            keep_words = blocking and held == "all"
-            sub = (f'{n} change{"s" if n != 1 else ""} to the {noun} it declares. {stance}'
+            # WHAT THE HOOK IS DOING TO THIS SERVER'S CALLS: the one answer every page reads
+            # (hold.py, F1), in the founder's words. This card had `decide`'s own rule, which said
+            # "cannot call it until you decide" of a server whose 11 logged calls were all allowed
+            # and "calls still pass" of one whose calls were blocked (X1, 2026-11-27). With no
+            # guard hook installed it says nothing is blocked (0.1.90 walk, 2026-11-16).
+            from . import hold as _hold
+            _result, _cover = _holds(d).get(it["key"]), _hold_cover(d)
+            _state = _hold.state_here(_result, _cover)
+            _why = _hold.why_words(_result, _cover)
+            stance = (_esc(_hold.words_here(_result, _cover)) + '.'
+                      + (f' ({_esc(_why)}.)' if _why else '')
+                      + (' Run <code>mcpgawk</code> to add the hook.' if _state == _hold.NO_HOOK
+                         else f' {_esc(_hold.STANDING_LINE)}'))
+            keep_words = _state == _hold.HELD and _cover == _hold.COVER_ALL
+            # THE UNIT IS SAID: what is counted is a tool (or resource, or prompt), once,
+            # whichever of "changed", "added" and "removed" it falls under below (X11).
+            sub = (f'{n} of the {noun} it declares changed, {"were" if n != 1 else "was"} added '
+                   f'or {"were" if n != 1 else "was"} removed. {stance}'
                    + (f' Approved by {_esc(it["approved_by"])}.'
                       if it["approved_by"] and it.get("origin") != "unattended" else '')
-                   + (f' Change first seen {_esc(_local_stamp(it["seen_at"]))}.' if it["seen_at"] else ''))
+                   + _first_seen_words(it.get("first_seen_at") or "")
+                   + (f' Last seen {_esc(_local_stamp(it["seen_at"]))}.'
+                      if it["seen_at"] and it["seen_at"] != (it.get("first_seen_at") or "")
+                      .removeprefix("by:") else ''))
             evidence = ('<h2>What changed</h2>' + _next_tally(it["report"])
                         + _next_diff(it["report"]))
             acts = (f'<form method="POST" action="/"><input type="hidden" name="token" value="{tok}">'
@@ -9903,31 +10969,23 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
                     f'<input type="hidden" name="back" value="next">{skip_field}'
                     f'{_review_pin_field(d.get("store") or {}, it["key"])}'
                     f'<button class="btn primary" name="act" value="approve">Approve the new surface</button></form>')
-            note = ('Approve records this surface as the new baseline; the diff stays in the record '
-                    'and the guard lets the next call through. Keep blocked leaves every agent '
-                    'refused until a person comes back to this screen.' if keep_words else
-                    'Approve records this surface as the new baseline; the diff stays in the record. '
-                    'Not yet leaves it waiting here; agents with the guard hook stay refused '
-                    'meanwhile.' if blocking and held == "some" else
-                    'Approve records this surface as the new baseline; the diff stays in the record. '
-                    'Not yet leaves it waiting here; no guard hook is installed here to hold it.'
-                    if blocking else
-                    'Approve records this surface as the new baseline; the diff stays in the record. '
-                    'Not yet leaves it waiting here; calls keep passing meanwhile.')
-            _brow = ("WAITING FOR YOUR SIGN-OFF" if not blocking
-                     else "BLOCKED UNTIL YOU DECIDE" if held == "all"
-                     else "HELD WHERE THE GUARD HOOK IS INSTALLED" if held == "some"
-                     else "NOT HELD — NO GUARD HOOK")
+            note = ('Approve records this surface as the new baseline; the diff stays in the record. '
+                    + ('Keep blocked leaves every call to it blocked until a person comes back to '
+                       'this screen.' if keep_words else
+                       'Not yet leaves it waiting here, as it is now.'))
+            _brow = {_hold.HELD: "HELD", _hold.PARTLY: "SOME TOOLS BLOCKED",
+                     _hold.PASSING: "STILL PASSING", _hold.NO_HOOK: "NO GUARD HOOK"
+                     }.get(_state, "WAITING FOR YOUR SIGN-OFF")
             eyebrow = (f'1 OF {_eyebrow_n} · TRUST DECISION · {_brow}'
                        + (f' · {n_dec} DECISIONS IN THE QUEUE' if n_dec > 1 else ''))
         elif it["kind"] == "signin":
             head = f'{_esc(it["name"])} cannot be measured until you sign in.'
             who = ", ".join(it.get("clients") or [])
-            sub = ('Until then its tools stay unmeasured and every call to it from your agents '
-                   'passes without a check.' + (f' Reachable from {_esc(who)}.' if who else ''))
+            sub = ('Until then its tools stay unmeasured.'
+                   + (f' Reachable from {_esc(who)}.' if who else ''))
             evidence = ('<h2>Why you</h2><div class="ev"><div class="lbl">Its sign-in is a browser '
                         'session only you can open.</div><div class="was">mcpgawk records what the '
-                        'server shows a signed-in session and never keeps the session itself.</div></div>')
+                        'server shows to a signed-in session and never keeps the session itself.</div></div>')
             _sst = it.get("signin") or {}
             if _sst.get("state") == "set_aside":
                 head = f'{_esc(it["name"])} is set aside — you said it is not available to you.'
@@ -9952,7 +11010,7 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
                 head = f'{_esc(it["name"])} cannot be measured — {_esc(_vl["vendor"])} does not let mcpgawk sign in yet.'
                 sub = ('Its tools stay unmeasured until ' + _esc(_vl["vendor"]) + ' lists mcpgawk as a client. '
                        'Nothing on this machine changes that.' + (f' Reachable from {_esc(who)}.' if who else ''))
-                evidence = (f'<h2>Why not you</h2><div class="ev"><div class="lbl">{_esc(_vl["reason"])}</div>'
+                evidence = (f'<h2>Why not you</h2><div class="ev"><div class="lbl">{_code_ticks(_vl["reason"])}</div>'
                             f'<div class="was"><b>If you try:</b> {_esc(_vl["symptom"])}.</div>'
                             f'<div class="was"><a href="{_esc(_vl["url"])}" target="_blank" rel="noopener noreferrer">'
                             f'{_esc(_vl["vendor"])}\'s own words</a> · known since {_esc(_vl["since"])}</div></div>')
@@ -10009,9 +11067,9 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
                              '<div class="was">Opens in a new tab. mcpgawk never sees the session; it '
                              'measures through it once you say the browser said yes.</div></div>')
                 note = ('Press "I have signed in" when the browser says so — the server is asked '
-                        'once for what it shows a signed-in session, and this item leaves the queue.'
+                        'once for what it shows to a signed-in session, and this item leaves the queue.'
                         if _pending_here else
-                        'Once the browser says yes, the next scan measures what it shows a '
+                        'Once the browser says yes, the next scan measures what it shows to a '
                         'signed-in session.')
             elif _vl:
                 acts = (f'<a class="btn primary" href="{_skip_url(it)}">Not now</a>'
@@ -10064,7 +11122,7 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
                     'meanwhile.'))
             ev_rows = [f'<div class="ev"><div class="lbl">{_esc(it["class"] or it["code"])} · '
                        f'{_esc(it["severity"])}</div>'
-                       + (f'<div class="was"><b>saw</b> {_esc(it["evidence"])}</div>' if it["evidence"] and not is_cfg else "")
+                       + (f'<div class="was"><b>saw</b> {_code_ticks(it["evidence"])}</div>' if it["evidence"] and not is_cfg else "")
                        + (f'<div class="was"><b>repro</b> {_esc(it["repro"])} attempts</div>' if it["repro"] and it["repro"] != "—" else "")
                        + (f'<div class="was"><b>when</b> {_esc(_local_stamp(it["verified_at"]))}</div>' if it["verified_at"] else "")
                        + '</div>']
@@ -10085,10 +11143,11 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
                 # the headline is the first clause; the card carries the whole finding once
                 _full = it.get("evidence_full") or it["evidence"]
                 _first = _full.split(" — ")[0].rstrip(".")
-                head = f'{_esc(it["name"])}: {_esc(_first)}.'
+                # Code is code (W17): a backticked command renders in <code>, never with its ticks.
+                head = f'{_esc(it["name"])}: {_code_ticks(_first)}.'
                 evidence = ('<h2>What the config says</h2><div class="ev"><div class="lbl">'
-                            f'{_esc(_full)}</div></div>'
-                            + (f'<h2>What to change</h2><div class="ev"><div class="lbl">{_esc(_fix)}</div>'
+                            f'{_code_ticks(_full)}</div></div>'
+                            + (f'<h2>What to change</h2><div class="ev"><div class="lbl">{_code_ticks(_fix)}</div>'
                                + where + '</div>' if _fix else
                                (f'<h2>Where to fix it</h2><div class="ev">{where}</div>' if where else "")))
                 # The panel makes the edit where it can. Only for an unpinned npm package with
@@ -10155,8 +11214,16 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
         elif it["kind"] == "unmeasured":
             head = f'{_esc(it["name"])} has never been measured.'
             who = ", ".join(it.get("clients") or [])
-            sub = ('No baseline exists, so every call to it passes without a check and a change '
-                   'would go unnoticed.' + (f' Reachable from {_esc(who)}.' if who else ''))
+            # NO CLAIM ABOUT A CALL FROM THE STATE (X4, 2026-11-27): "every call to it passes
+            # without a check" stood beside "a server with no signed approval is blocked". What
+            # the log recorded for this server's calls is said, when there are any.
+            _seen = call_outcome_words(agent_observation(it["name"], d.get("fleet_calls")))
+            _n_seen = len([c for c in (d.get("fleet_calls") or [])
+                           if isinstance(c, dict) and str(c.get("server") or "") == it["name"]])
+            sub = ('No baseline exists, so a change would go unnoticed.'
+                   + (f' {_n_seen:,} call{"" if _n_seen == 1 else "s"} to it '
+                      f'{"is" if _n_seen == 1 else "are"} in the log. {_seen}' if _seen else '')
+                   + (f' Reachable from {_esc(who)}.' if who else ''))
             evidence = ('<h2>What a scan does</h2><div class="ev"><div class="lbl">'
                         + ('Launches it once on this machine' if it["transport"] == "local" else 'Connects to it')
                         + ', records the tools it declares, and approves that surface as its baseline.'
@@ -10176,7 +11243,7 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
             if it["status"] == "error":
                 head = f'{_esc(it["name"])} could not be verified.'
             else:
-                head = f'{_esc(it["name"])}\'s last verify did not finish.'
+                head = f'The last verify did not finish for the server configured as {_esc(it["name"])}.'
             sub = ('What did not complete is not a verdict either way — an unfinished check is '
                    'not a clean one. The engine\'s own words:')
             evidence = ('<h2>Why not</h2>' + "".join(
@@ -10191,13 +11258,19 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
         elif it["kind"] == "unwatched":
             n_ap = it["approved"]
             words = it.get("words") or "at a baseline"
-            head = f'Nothing is re-checking your {n_ap} server{"s" if n_ap != 1 else ""} {words}.'
+            # None at a baseline (every record is waiting on a decision): no "0 servers at an
+            # approved baseline", which reads as a count of approvals.
+            head = (f'Nothing is re-checking your {n_ap} server{"s" if n_ap != 1 else ""} {words}.'
+                    if n_ap else 'Nothing is re-checking your servers between scans.')
             sub = ('Monitoring is off. A server that changes after its baseline was recorded will '
                    'not raise an alert until someone scans — the rug-pull case waits for a human '
                    'to look.')
-            evidence = ('<h2>State</h2><div class="ev"><div class="lbl">monitor not running</div>'
+            evidence = ('<h2>State</h2><div class="ev"><div class="lbl">'
+                        f'{_esc(monitor_word(mon).short)}</div>'
                         + (f'<div class="was"><b>last check</b> {_esc(_local_stamp(it["last_check"]))}</div>' if it["last_check"] else '<div class="was">no sweep recorded</div>')
                         + (f'<div class="was"><b>open alerts</b> {it["alerts"]}</div>' if it["alerts"] else '')
+                        + (f'<div class="was"><b>changed since their baseline and waiting on you</b> '
+                           f'{it["waiting"]}</div>' if it.get("waiting") else '')
                         + '</div>')
             acts = (_form("monitor-start", "", "Start monitoring (remote servers)")
                     + _form("monitor-start-local", "", "Start incl. local servers", primary=False)
@@ -10211,8 +11284,8 @@ def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
             # dead one — the defect this week was spent removing (2026-09-08).
             head = f'{_esc(it["name"])} is called by your agents and has never been measured.'
             sub = (f'{it["calls"]:,} call{"" if it["calls"] == 1 else "s"} seen, the most recent '
-                   f'{_esc(_local_stamp(it["last"]))}. Every one passed unchecked: with no '
-                   f'baseline there is nothing to compare a call against.')
+                   f'{_esc(_local_stamp(it["last"]))}. '
+                   f'{_esc(call_outcome_words(it.get("outcomes") or {"calls": it["calls"]}))}')
             evidence = ('<h2>What the hook saw</h2><div class="ev"><div class="lbl">'
                         + f'{len(it["tools"])} tool{"" if len(it["tools"]) == 1 else "s"} called: '
                         + f'{_esc(", ".join(it["tools"][:12]))}'
@@ -10741,6 +11814,10 @@ def serve(port: int = 7718, open_browser: bool = True, log=print) -> int:
                 self.wfile.write(b"Refused: this action did not carry the panel's token, so it "
                                  b"did not come from you. The token is in your terminal.")
                 return
+            if form.get("key"):
+                # A page's hidden key is the SHOWN form (X6); every action below reads the
+                # stored one.
+                form["key"] = [stored_key(form["key"][0])] + form["key"][1:]
             act = (form.get("act") or [""])[0]
             # The redirect must land the human back on the tab they acted from — radio-tab
             # state dies with the page load, and every action used to dump them on Servers.
@@ -10883,8 +11960,8 @@ def serve(port: int = 7718, open_browser: bool = True, log=print) -> int:
             elif act == "keep":
                 # Leaving it blocked IS the decision — deliberately a no-op on state, exactly like
                 # `decide`'s keep. The message confirms the consequence, not an action performed.
-                from .status import KEEP_WORDS, hold_state_here
-                _ACTION.update(message=KEEP_WORDS[hold_state_here()],
+                # The server's state is said again in the card's own words (hold.keep_words).
+                _ACTION.update(message=_keep_message((form.get("key") or [""])[0]),
                                rows=[], level="ok", secret="", snippet="", at=_now())
             elif act == "protect":
                 # Install the pre-execution hook for ONE agent — the same guard.install_for the
@@ -11018,7 +12095,45 @@ def _is_tool_key(item_key: str) -> bool:
     return not (rest and kind in ITEM_KINDS and kind != "tool")
 
 
-def server_detail(store: dict[str, Any], key: str, calls: list[dict] | None = None) -> dict[str, Any]:
+def calls_to(names: "str | Iterable[str]", calls: list | None) -> list[dict]:
+    """The logged calls to a server, by the name the agent CALLED it. THE ONE RULE for a server's
+    call count: the agent map's pairs, the Servers CALLS column, the drawer's per-tool list,
+    servers.csv, /api/state and `agent_observation` all count these rows, over `fleet_calls` (the
+    whole log). The CALLS column read vault-rag 1 beside the map's "188 calls · 2 blocked",
+    because it counted the 40-row display tile (W15, 2026-11-27)."""
+    want = {names} if isinstance(names, str) else {str(n) for n in names}
+    return [c for c in (calls or []) if _called_as(c) in want]
+
+
+def _called_as(row: object) -> str:
+    """The server name a logged call was made under ("" for a row that is not a call). The agent
+    map's pairs and `calls_to` both read it, so the map and the Servers column cannot count a
+    server's calls by two rules (W15)."""
+    return str(row.get("server") or "") if isinstance(row, dict) else ""
+
+
+def _watched_words(cov: "tuple[int, int] | None", run_checked: object) -> str:
+    """"N of M tools watched" for one server: N the tools a verify run watched, never more than
+    the M it exposes now (`_cov`, filled by the Servers rows). The Trust table and the coverage
+    bars both print it, so one server has one number (W17). With no count of exposed tools, the
+    run's own count, said as that."""
+    if cov:
+        watched, exposed = cov
+        return f"{watched} of {exposed} tool{'' if exposed == 1 else 's'} watched"
+    if isinstance(run_checked, int):
+        return f"{run_checked} watched in its last run"
+    return "?"
+
+
+def _item_kind(key: str) -> str:
+    """"tool", "prompt" or "resource" for a store item key (`{kind}.{name}`). A key with no known
+    kind prefix is a tool: records written before the rug-pull work key their tools bare."""
+    kind = str(key).split(".", 1)[0] if "." in str(key) else ""
+    return kind if kind in ("prompt", "resource") else "tool"
+
+
+def server_detail(store: dict[str, Any], key: str, calls: list[dict] | None = None,
+                  names: "list[str] | None" = None) -> dict[str, Any]:
     """Everything known about ONE server: its approved surface, how it has moved over time, and
     what the runtime guard has actually seen it do.
 
@@ -11035,16 +12150,38 @@ def server_detail(store: dict[str, Any], key: str, calls: list[dict] | None = No
                "cost": s.get("cost_index") or 0} for s in snaps]
 
     aliases = list(entry.get("aliases") or [])
-    mine = [c for c in (calls or [])
-            if c.get("server") in aliases or c.get("server") == key]
+    # `names`: the config names a row stands for, counted by `calls_to` as the agent map counts
+    # them (W15). Without it, every name the record answers to.
+    mine = (calls_to(names, calls) if names is not None else
+            [c for c in (calls or []) if c.get("server") in aliases or c.get("server") == key])
     by_tool: dict[str, int] = {}
     for c in mine:
         by_tool[str(c.get("tool"))] = by_tool.get(str(c.get("tool")), 0) + 1
+
+    # WHO STANDS BEHIND THE BASELINE, by the one origin rule (`history.baseline_origin`, as
+    # hold.py reads it): "approved" only when a person approved it. A first sighting read
+    # "Approved 44" with every tool "approved" beside /next's "you have not approved this server
+    # yet" (X12, 2026-11-27).
+    _origin_here = _origin(store, key) if entry else None
+    by_person = bool(entry) and _h.vouched([_origin_here])
+    # The tools that CHANGED since that baseline: the same report /next and decide read.
+    changed: list[str] = []
+    try:
+        from . import drift as _drift
+        _ap, _rv = _h.approved(store, key), _h.sighting_to_review(store, key)
+        _rep = _drift.compare(_ap, _rv) if _ap and _rv else None
+        if _rep is not None and not getattr(_rep, "unreadable", None):
+            changed = sorted(k for k in changed_items(_rep) if _is_tool_key(str(k)))
+    except Exception:  # noqa: BLE001 — a report that cannot be built marks nothing changed
+        changed = []
 
     return {
         "key": key,
         "name": _h.display_name(store, key),
         "aliases": aliases,
+        "by_person": by_person,
+        "origin": _origin_here,
+        "changed_tools": changed,
         # TOOLS ONLY — the store's `items` map is keyed `{kind}.{name}` and holds every kind
         # (tool./prompt./resource.), so `sorted(items)` handed every consumer of these two lists a
         # count of CAPABILITIES under a name that says tools. Every one of them then said "tools"
@@ -11085,6 +12222,62 @@ def server_detail(store: dict[str, Any], key: str, calls: list[dict] | None = No
         "calls_by_tool": sorted(by_tool.items(), key=lambda kv: -kv[1]),
         "pending": key in _h.pending(store),
     }
+
+
+def _unmeasured_words(st: dict[str, Any]) -> str:
+    """The detail page of a server with no record: why, in the words its table row's state gives
+    (`signin_state`). A vendor's wall or a set-aside is not something a re-scan fixes, and the
+    page said "Never measured … Re-scan records its declared surface" beside "Blocked by vendor"
+    and "Set aside" in the table (X13, 2026-11-27)."""
+    if st.get("terminal"):
+        words = " ".join(x for x in (st.get("headline"), st.get("why") or st.get("sub")) if x)
+        return (f'<div class="unobs"><b>{_esc(st.get("chip") or "")}.</b> {_code_ticks(words)} Nothing '
+                f'is recorded for this server, and a re-scan cannot change that.</div>')
+    return ('<div class="unobs">Never measured — nothing is recorded for this server yet. Re-scan '
+            'records its declared surface; verify watches it run.</div>')
+
+
+def terminal_words(items: list[dict[str, Any]], live_n: int) -> str:
+    """The queue's items nobody can advance from this screen, said apart from the live count:
+    "another N cannot be finished from here", and a server the person set aside as "N set aside
+    by you", because its own page offers "Put it back in the queue" (X18, 2026-11-27: one
+    server was counted as unfinishable beside a button that finishes it)."""
+    term = [it for it in items if it.get("terminal")]
+    aside = sum(1 for it in term if (it.get("signin") or {}).get("state") == "set_aside")
+    other = len(term) - aside
+    parts = []
+    if other:
+        parts.append(f"{'another ' if live_n else ''}{other} cannot be finished from here")
+    if aside:
+        parts.append(f"{'another ' if live_n and not other else ''}{aside} set aside by you")
+    return " · ".join(parts)
+
+
+def _spread_by_record(by_name: dict[str, Any], servers: dict[str, Any]) -> dict[str, Any]:
+    """`by_name` (config name -> evidence) with every name of one store record carrying that
+    record's evidence: a name with none of its own takes the one value its sibling names hold,
+    and nothing is guessed when two of them disagree."""
+    out = dict(by_name)
+    for rec in servers.values():
+        names = [str(a) for a in ((rec or {}).get("aliases") or []) if a] \
+            if isinstance(rec, dict) else []
+        held = [out[n] for n in names if n in out]
+        distinct = {json.dumps(v, sort_keys=True, default=str) for v in held}
+        if len(distinct) != 1:
+            continue
+        for n in names:
+            out.setdefault(n, held[0])
+    return out
+
+
+def _baseline_label(detail: dict[str, Any], entry: dict[str, Any] | None) -> str:
+    """The detail page's label over the baseline's tool count: "Approved" only for a baseline a
+    person approved and a server still configured; else what the count is (X12)."""
+    if (entry or {}).get("_baseline_only"):
+        return "In its baseline (in no agent config)"
+    if not detail.get("by_person", True):
+        return "In its baseline (nobody approved it)"
+    return "Approved"
 
 
 def call_breakdown(calls: list[dict]) -> dict[str, list[tuple[str, int]]]:

@@ -237,8 +237,10 @@ ADAPTERS: dict[str, AgentAdapter] = {
 #: block a tool call (only declarative auto-approve settings), and Claude Desktop offers a static
 #: MDM-pushed allow/deny policy with no visibility into arguments. Both need the proxy path.
 NO_HOOK_POINT = {
-    "vscode": "VS Code exposes no API that can block a tool call — needs the proxy",
-    "claude-desktop": "Claude Desktop has no lifecycle hooks — needs the proxy",
+    # ONE REGISTER (X18, 2026-11-27): the two reasons read "exposes no API … needs the proxy"
+    # and "has no lifecycle hooks — needs the proxy" beside /next's "only a gateway".
+    "vscode": "VS Code has no hook point that can block a tool call",
+    "claude-desktop": "Claude Desktop has no hook point that can block a tool call",
 }
 
 

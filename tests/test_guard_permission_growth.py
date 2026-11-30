@@ -178,30 +178,40 @@ def test_what_counts_as_a_destination(name, expected):
     assert drift.destination_param(name) is expected
 
 
-def test_the_panel_says_blocked_for_permission_growth_and_names_it():
+def test_the_panel_says_blocked_for_permission_growth_and_names_it(changed_server):
     """The Decisions chip said "NOT blocked — schema/annotations only, calls still pass" for every
-    schema/annotation drift. It must now agree with the guard: permission growth IS blocked."""
+    schema/annotation drift. It must now agree with the guard: permission growth IS blocked.
+    Since F1 (29 Nov 2026) the chip is hold.py's answer over the store on disk, in the founder's
+    words; the two servers are approved by a person at a terminal, as the hook requires."""
     import re
-    from mcpgawk import panel
+    from mcpgawk import history, panel
+    path = changed_server.path          # a personal machine, a person at the terminal
     approved = _record(_tool(read_only=True), AT0)
     grown = _record(_tool(read_only=False), AT1)
     plain = _record(_tool(props={"note": {"type": "string"}, "pageId": {"type": "string"}}), AT1)
-    store = {"servers": {
-        "mcp:grew": {"aliases": ["grew"], "approved": approved, "history": [approved, grown]},
-        "mcp:widened": {"aliases": ["widened"], "approved": _record(_tool(), AT0),
-                        "history": [_record(_tool(), AT0), plain]},
-    }}
+    for key, first, later in (("mcp:grew", approved, grown),
+                              ("mcp:widened", _record(_tool(), AT0), plain)):
+        history.record(key, first, path, alias=key[4:])
+        history.approve(key, path)
+        history.record(key, later, path, alias=key[4:])
+    store = history.load(path)
     html = panel.render(
-        {"entries": {}, "store": store, "pending": ["mcp:grew", "mcp:widened"], "findings": [],
+        {"entries": {}, "store": store, "store_path": path,
+         "pending": ["mcp:grew", "mcp:widened"], "findings": [],
+         "hook_health": {"claude-code": "ok"},
          "recent_calls": [], "hooks": {}, "adapters": {}, "unscannable": [], "observed": {}},
         token="tok", action=None)
     rows = {m.group(1): m.group(0) for m in
             re.finditer(r"<tr><td class=\"nm\">([\w-]+)(?:<br>|</td>)(?:(?!</tr>).)*</tr>", html, re.S)}
     # The row says what actually grew: it LOST read-only; it did not mark itself destructive.
     assert "destructive or open-world" not in rows.get("grew", ""), rows.get("grew")
-    assert "Blocked" in rows.get("grew", "") and "NOT blocked" not in rows.get("grew", ""), rows.get("grew")
+    # Its one tool can now do more, so no tool is left to pass: held, with the cause named.
+    assert "Held: every call is blocked until you approve it" in rows.get("grew", ""), rows.get("grew")
+    assert "can now do more than was approved" in rows.get("grew", ""), rows.get("grew")
+    assert "still pass" not in rows.get("grew", ""), rows.get("grew")
     assert "readOnlyHint" in rows.get("grew", ""), rows.get("grew")
-    assert "NOT blocked" in rows.get("widened", ""), rows.get("widened")
+    assert "Changed, still passing" in rows.get("widened", ""), rows.get("widened")
+    assert "Held" not in rows.get("widened", ""), rows.get("widened")
 
 
 @pytest.mark.parametrize("param", ["command", "sql", "shellScript", "exec_args"])

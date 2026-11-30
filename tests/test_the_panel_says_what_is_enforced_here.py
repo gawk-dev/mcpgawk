@@ -19,17 +19,31 @@ def _facts(hooked: int, agents: int, baselined: int, servers: int, not_checked: 
             "not_checked": not_checked}
 
 
-def test_everything_in_place_says_held_and_gives_the_numbers():
+STANDING = "A tool that is not in the approved baseline is blocked"
+
+
+def test_everything_in_place_says_the_standing_line_and_gives_the_numbers():
+    """The founder's standing line (29 Nov 2026), not "held": the hook blocks per tool (F1), and
+    each changed server says its own state on its own row."""
     s = panel.regime_sentence(_facts(2, 2, 5, 5))
-    assert "held until you decide" in s and "2 of 2 agents" in s and "5 of 5 servers" in s
+    assert s.startswith(STANDING + ". The guard hook is on 2 of 2 agents") and "held" not in s
+    # Not "5 of 5 servers have a baseline": that noun with a count is the number AT a baseline
+    # (W16, 2026-11-27; tests/test_the_baseline_count_is_one_number.py).
+    assert "5 of 5 configured servers have a record to compare a call against" in s
+    assert "have a baseline" not in s
 
 
 @pytest.mark.parametrize("facts, must, must_not", [
-    (_facts(1, 3, 5, 5), ["1 of 3 agents", "reported, not held"], []),
-    (_facts(2, 2, 2, 5), ["2 of 5 servers", "reported, not held"], []),
-    (_facts(0, 2, 5, 5), ["No agent here has the guard hook now", "nothing is held"], ["held until you decide"]),
-    (_facts(2, 2, 0, 5), ["No server here has a baseline", "nothing is held"], ["held until you decide"]),
-    (_facts(0, 0, 0, 0), ["No agent with MCP servers was found"], ["held until you decide"]),
+    (_facts(1, 3, 5, 5), ["1 of 3 agents", STANDING + " only where both are true",
+                          "reported, and no call is blocked"], ["held"]),
+    (_facts(2, 2, 2, 5), ["2 of 5 configured servers have a record",
+                          STANDING + " only where both are true",
+                          "reported, and no call is blocked"], ["have a baseline", "held"]),
+    (_facts(0, 2, 5, 5), ["No agent here has the guard hook now", "so no call is blocked"],
+     [STANDING, "held"]),
+    (_facts(2, 2, 0, 5), ["No configured server here has a record to compare a call against",
+                          "no changed tool is blocked"], [STANDING, "has a baseline", "held"]),
+    (_facts(0, 0, 0, 0), ["No agent with MCP servers was found"], [STANDING, "held"]),
 ])
 def test_a_gap_is_said_and_never_reads_as_protection(facts, must, must_not):
     s = panel.regime_sentence(facts)
