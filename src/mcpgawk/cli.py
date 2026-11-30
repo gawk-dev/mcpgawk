@@ -1049,7 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="A self-contained walkthrough: mcpgawk plants a deliberately-bad MCP server "
                     "in a temporary sandbox, measures it, you approve it, the server turns "
                     "hostile, and the guard blocks the tool that appeared afterwards. Nothing "
-                    "touches your real fleet, agents, or state. Offline; a few seconds.")
+                    "touches your real fleet, agents, or state. It takes a few seconds.")
     d.add_argument("--sandbox", metavar="DIR",
                    help="use this directory for the sandbox instead of a fresh temp one")
     d.add_argument("--clean", action="store_true",
