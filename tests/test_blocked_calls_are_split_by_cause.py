@@ -52,7 +52,11 @@ def test_the_summary_names_each_cause_and_the_parts_sum_to_the_count(html):
 
 def test_the_buckets_come_from_one_function_and_unknown_is_its_own_bucket():
     rows = [{"code": decision.REASON_TOOL_CHANGED}, {"code": "something-new"}, {"code": None}, {}]
-    assert panel.denial_causes(rows) == {"locked": 0, "changed": 1, "no_baseline": 0, "call": 0,
+    # Every cause blocked_cause knows is a key (N2 added the not-approved code and the causes the
+    # hook records in the basis); a code this build does not know is still "unrecorded".
+    assert panel.denial_causes(rows) == {"locked": 0, "changed": 1, "no_baseline": 0,
+                                         "stale_copy": 0, "not_approved": 0, "call": 0,
+                                         "internal": 0, "fault": 0, "organisation": 0,
                                          "unrecorded": 3}
 
 

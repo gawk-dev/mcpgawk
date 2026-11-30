@@ -325,13 +325,16 @@ def test_the_next_link_and_not_now_set_the_item_aside_in_the_url_only(monkeypatc
     first = {"kind": "unmeasured", "key": "fresh", "name": "fresh", "clients": [], "transport": "local"}
     second = {"kind": "unwatched", "key": "monitor", "name": "monitor", "approved": 1, "alerts": 0, "last_check": ""}
     html = _one(monkeypatch, first, [second])
-    assert 'href="/next?t=T&skip=unmeasured%3Afresh">Next: monitor monitoring is off ›</a>' in html
+    assert 'href="/next?t=T&skip=unmeasured%3Afresh">Next: monitoring is off ›</a>' in html
     html2 = panel.render_next(_d({}), token="T", skip="unmeasured:fresh")
-    assert "1 set aside on this page" in html2
-    # everything set aside: the empty state links back unescaped and claims nothing it cannot back
+    # "Not now" is its own word, not the sign-in state's "set aside" (N7, 2026-11-30).
+    assert "1 put off with “Not now” on this page" in html2
+    # everything put off: the end state says they still need you (N7: "Nothing needs you." stood
+    # over 16 skipped items), links back unescaped and claims nothing it cannot back
     html3 = panel.render_next(_d({}), token="T", skip="unmeasured:fresh,unwatched:monitor")
-    assert "Nothing needs you." in html3 and "QUEUE SET ASIDE" in html3
-    assert '2 set aside on this page — <a href="/next?t=T">show them</a>.' in html3
+    assert "Nothing needs you." not in html3 and "PUT OFF FOR NOW" in html3
+    assert "2 items put off with “Not now” still need you." in html3
+    assert '<a href="/next?t=T">Show them</a>.' in html3
     assert "&lt;a" not in html3 and "Every agent call is being checked" not in html3
 
 

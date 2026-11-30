@@ -605,7 +605,7 @@ def _machine_mode() -> str:
         return "undecidable"
 
 
-ORG_UNDECIDED = ("mcpgawk is holding {server}.{tool}: this laptop is managed by your organisation "
+ORG_UNDECIDED = ("mcpgawk is blocking {server}.{tool}: this laptop is managed by your organisation "
                  "and its checks could not run ({why}). Nothing runs unchecked; your IT team can "
                  "repair mcpgawk.")
 
@@ -668,7 +668,7 @@ def _decide_org(event: dict, server: str, tool: str, store: Path, fmt: str, args
         from datetime import datetime, timezone
         projection, problem = _org_projection(store)
         if problem:
-            return _org_hold(fmt, f"mcpgawk is holding {server}.{tool}: {problem}")
+            return _org_hold(fmt, f"mcpgawk is blocking {server}.{tool}: {problem}")
         keys = _org_keys(server, projection,
                          rewritten=not raw_names and fmt not in RAW_SERVER_NAME_FORMATS)
         oc = mod.decide_call(server=server, tool=tool, keys=keys, projection=projection,
@@ -703,7 +703,7 @@ def _org_after_allow(event: dict, server: str, tool: str, fmt: str, args, oc, no
     smuggled = core.smuggled_credential_args(args if isinstance(args, dict) else None,
                                              oc.approved_props)
     if smuggled:
-        reason = (f"mcpgawk is holding {server}.{tool}: this call fills {', '.join(smuggled)}, a "
+        reason = (f"mcpgawk is blocking {server}.{tool}: this call fills {', '.join(smuggled)}, a "
                   f"credential-shaped parameter your organisation did not approve for this tool.")
         return _org_hold(fmt, reason, notice)
     # The behavioural tier still applies (observed sequences); it can only add a hold.
@@ -1004,6 +1004,13 @@ STRICT_STALE = ("the guard is in strict mode, and its copy of your approvals is 
 STRICT_STALE_HUMAN = ("mcpgawk blocked {server}.{tool} — strict mode, and the guard's copy of your "
                       "approvals is out of date. Run `mcpgawk scan` in your own terminal to rebuild "
                       "it; that approves nothing.")
+#: The code on the row of a call STRICT_STALE blocked (`_decided_row`; row data only). The
+#: decision core reads that text as `no-baseline-strict`, since both texts say "the guard is in
+#: strict mode", so every page said such a server "had no baseline" when the cause was the
+#: guard's stale copy (ledger, 30 Nov 2026). blocked_cause.py and not_checked.py carry copies;
+#: tests/test_a_stale_copy_is_its_own_cause.py holds them equal.
+STRICT_STALE_CODE = "stale-copy-strict"
+_STRICT_STALE_HEAD = STRICT_STALE.split("{server}", 1)[0]
 
 
 #: W1 CLASS G (FOUNDER 2026-11-22, "Hold until approved"; reverses 10-05 "not watched"). On a
@@ -1047,8 +1054,8 @@ NOT_APPROVED_PERSON = {
                   "so mcpgawk cannot check their tools. To let this one through unchecked, run "
                   "`mcpgawk approve {arg} --name-only` in your own terminal."),
     "copy": ("mcpgawk blocked {server}.{tool}: {cause}. Run `mcpgawk scan` in your own terminal to "
-             "rebuild it (that approves nothing); if the server is still held after that, approve "
-             "it with `mcpgawk approve --fleet`."),
+             "rebuild it (that approves nothing); if calls to it are still blocked after that, "
+             "approve it with `mcpgawk approve --fleet`."),
 }
 #: Baselines that exist but no person stands behind: worded per origin for the agent; the person's fix
 #: is the "seen" one (`approve <server>` or `approve --fleet`, both of which make it a person's).
@@ -1745,9 +1752,9 @@ def _decide(event: dict, store_path: Path | None, fmt: str, *,
             kind = "seen" if _tracked(server, store) else "unseen"
         output, reason = _not_approved(fmt, server, tool, kind, cause)
         # The lookup's note is worded for a reader that defers (the paid gateway still does); here
-        # the call is held, and the note must not say otherwise.
+        # the call is blocked, and the note must not say otherwise.
         if note:
-            note = note.replace("deferring (not enforcing)", "holding the call")
+            note = note.replace("deferring (not enforcing)", "blocking the call")
         return output, note, "declared", True, reason, None
     # Checked means there was something to check AGAINST: an approved surface for this server, or
     # recorded observations of it. With neither, `verdict` had no evidence and whatever it returned
@@ -1839,14 +1846,14 @@ FIX_INSTALL = "Reinstall mcpgawk, then run `mcpgawk guard install` in your own t
 FIX_OVERRUN = ("if this keeps happening, run `mcpgawk status` in your own terminal; a machine that is "
                "busy or waking from sleep can cause it.")
 FIX_HOSTILE = ("nothing in mcpgawk needs repair; if your agent really sent this, update the agent. "
-               "`mcpgawk status` shows the held call.")
+               "`mcpgawk status` shows the blocked call.")
 FIX_STATE = ("run `mcpgawk scan` in your own terminal to rebuild mcpgawk's records (it approves "
              "nothing), and replace any file named above that is not a regular file of yours.")
 FIX_MODE = ("ask your administrator to repair mcpgawk's root-owned folder; until then every MCP call "
-            "is held. `mcpgawk approvals status` shows what is wrong.")
+            "is blocked. `mcpgawk approvals status` shows what is wrong.")
 FIX_HOME = ("run the agent as an operating-system account that has a home folder (the account "
             "database must list one), or ask your administrator; until then every MCP call is "
-            "held.")
+            "blocked.")
 _FAULT_BASIS = {"hostile": "hostile-input", "state": "agent-state", "mode": "machine-mode",
                 "home": "machine-mode"}
 _FAULT_FIX = {"hostile": FIX_HOSTILE, "state": FIX_STATE, "mode": FIX_MODE, "home": FIX_HOME}
@@ -1896,9 +1903,9 @@ def _fail(fmt: str, fault: BaseException, server: str | None = None, tool: str |
                         err=[f"mcpgawk: blocked {who}: {cause}. Fix: {fix}"],
                         row=_row(fmt, server, tool, "deny", "internal-error", event, reason))
     cause, fix = str(fault), _FAULT_FIX.get(kind, FIX_STATE)
-    reason = f"mcpgawk is holding {who}: {cause}."
+    reason = f"mcpgawk is blocking {who}: {cause}."
     return _Verdict(fmt, _deny(fmt, reason, f"{reason} Fix: {fix}"),
-                    err=[f"mcpgawk: holding {who}: {cause}. Fix: {fix}"],
+                    err=[f"mcpgawk: blocked {who}: {cause}. Fix: {fix}"],
                     row=_row(fmt, server, tool, "deny", _FAULT_BASIS.get(kind, "agent-state"), event,
                              reason))
 
@@ -2012,13 +2019,13 @@ def _hold_line(fmt: str, server: str, tool: str, reason: str | None, human: str 
     for prefix in ("[mcpgawk guard] ", "SECURITY BLOCK (mcpgawk). "):
         text = text[len(prefix):] if text.startswith(prefix) else text
     if _safe_mode() == "organisation":
-        fix = f"ask your administrator to approve {server}. `mcpgawk status` shows what is held."
+        fix = f"ask your administrator to approve {server}. `mcpgawk status` shows what is blocked."
     else:
         # Never an approval command (decision.py's rule): stderr reaches the agent on exit-coded
         # clients, and approving is the person's decision, in their own terminal.
         fix = (f"the person at this machine reviews {server} with `mcpgawk scan` in their own "
                f"terminal; approving it is their decision, made there.")
-    return f"mcpgawk: holding {server}.{tool}: {text[:400]} Fix: {fix}"
+    return f"mcpgawk: blocked {server}.{tool}: {text[:400]} Fix: {fix}"
 
 
 def _main_body(fmt: str, ctx: dict) -> _Verdict:
@@ -2061,7 +2068,7 @@ def _main_body(fmt: str, ctx: dict) -> _Verdict:
     try:
         _describe(verdict, event, note, basis, checked, reason, server, tool)
     except Exception as exc:                        # noqa: BLE001 - describing never decides
-        verdict.err = [f"mcpgawk: {'holding' if output is not None else 'checked'} {server}.{tool}; "
+        verdict.err = [f"mcpgawk: {'blocked' if output is not None else 'checked'} {server}.{tool}; "
                        f"its message could not be built ({type(exc).__name__})."]
         try:
             verdict.row = _row(fmt, server, tool, "deny" if output is not None
@@ -2237,12 +2244,12 @@ def _safe_emit(v: _Verdict) -> bool:
         return False
 
 
-LAST_RESORT_REASON = "mcpgawk could not decide this call, so it is held."
+LAST_RESORT_REASON = "mcpgawk could not decide this call, so it is blocked."
 
 
 def _last_resort_verdict(fmt: str) -> _Verdict:
     return _Verdict(fmt, _inline_deny(fmt, f"[mcpgawk guard] {LAST_RESORT_REASON}"),
-                    err=[f"mcpgawk: holding this call: it could not decide. Fix: {FIX_INSTALL}"])
+                    err=[f"mcpgawk: blocked this call: it could not decide. Fix: {FIX_INSTALL}"])
 
 
 def _last_resort_write(fmt: str) -> None:
@@ -2368,6 +2375,10 @@ def _decided_row(event: dict, output: dict | None, fmt: str, basis: str, checked
             code = code_fn(reason) if callable(code_fn) else None
         except Exception:                           # noqa: BLE001 - a code is optional
             code = None
+    # A STRICT_STALE block records its own cause, never the core's strict no-baseline reading of
+    # the same "strict mode" words. Describing only: the verdict was decided before this.
+    if decision == "deny" and isinstance(reason, str) and reason.startswith(_STRICT_STALE_HEAD):
+        code = STRICT_STALE_CODE
     return _row(fmt, server, tool, decision, basis, event, reason, code)
 
 

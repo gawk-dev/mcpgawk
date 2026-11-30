@@ -248,12 +248,16 @@ def test_x17_the_agent_map_counts_configured_servers_apart_from_names_only_calle
                                  "tool": "t", "decision": "defer", "basis": "declared",
                                  "adapter": "cursor", "session": "s0"}) + "\n")
     d = panel.collect()
-    configured = len([n for n, e in d["entries"].items() if "cursor" in (e.get("_clients") or [])])
+    # The servers cursor's config reaches, one per store record: kite and kite2 are one record
+    # under two config names, and one line on the map (N3, 2026-11-30).
+    servers = d["store"]["servers"]
+    configured = len({next((k for k, v in servers.items() if n in (v.get("aliases") or [])), n)
+                      for n, e in d["entries"].items() if "cursor" in (e.get("_clients") or [])})
     page = _read_by_a_person(_pane(panel.render(d, token="T"), "p0"))
     # The node as drawn (not its tooltip): nothing a person must read is cut off.
     node = re.search(r"cursor (\d+) servers · ([\d,]+) calls 2 called, in no config ", page)
     assert node, page[:1500]
-    assert int(node.group(1)) == configured == len(d["entries"])
+    assert int(node.group(1)) == configured == len(d["entries"]) - (len(TWO_NAMES) - 1)
     assert int(node.group(2).replace(",", "")) == LOG_ROWS + 2, "the map counts a capped window"
     assert f"{configured + 2} servers" not in page
 

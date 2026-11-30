@@ -23,6 +23,21 @@ from typing import Any
 
 from .outcome import BLOCKED, outcome_word  # noqa: F401 - the one source of the outcome word
 
+
+def connector_words(n: int) -> str:
+    """An agent's claude.ai connectors, said as status and the panel's Agents tab both say them
+    (N10, re-walk 2026-11-30: status named them and the Agents tab did not). "" for none."""
+    if not n:
+        return ""
+    return (f"plus {_num(n)} claude.ai connector(s) in your Anthropic account: named, not "
+            f"measured (no local endpoint to scan)")
+
+
+def _num(value: object) -> str:
+    """One number format, the panel's (`panel._num`): thousands separated (N9)."""
+    return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else str(value)
+
+
 #: Agents whose MCP calls the guard hook can currently intercept. Claude Code exposes PreToolUse
 #: hooks; the others have no equivalent interception point wired yet, so they are covered only by
 #: the enforce proxy (which routes the server itself, not the agent).
@@ -152,8 +167,8 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
                     f"({org_untrusted}), so every call to an MCP server is blocked until your "
                     f"administrator repairs it")
         # guard_hook._decide_org: the signed list decides; a developer cannot approve here.
-        return ("hook running; this machine follows your organisation's signed list: a server not "
-                "on it is held until your administrator approves it")
+        return ("hook running; this machine follows your organisation's signed list: every call "
+                "to a server not on it is blocked until your administrator approves it")
     if mode == "undecidable":
         why = f" ({mode_why})" if mode_why else ""
         return (f"hook running; it cannot tell how this machine is set up{why}, so every MCP call "
@@ -430,8 +445,8 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
             # the user). The hook then HOLDS: it cannot show that a server is approved. Saying
             # "seen and logged, not checked" here contradicted the deny the agent had just got.
             out.append(f"      {name:<{width}}  ON   hook running; your approved baseline cannot be "
-                       f"read here, so this cannot say what is checked. The hook holds any "
-                       f"server it cannot show is approved")
+                       f"read here, so this cannot say what is checked. The hook blocks every "
+                       f"call to a server it cannot show is approved")
         elif client in HOOK_CAPABLE and health == "ok":
             # What the hook DOES with this agent's calls (on_words). W18 (2026-11-22) stopped this
             # row claiming "checked" with nothing approved; its replacement, "seen and logged, not
@@ -470,9 +485,7 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
             out.append(f"      {name:<{width}}  --   no hook point; {count} server(s) reachable "
                        f"without a check")
         if connectors.get(client):
-            n = connectors[client]
-            out.append(f"      {'':<{width}}  plus {n} claude.ai connector(s) in your Anthropic "
-                       f"account: named, not measured (no local endpoint to scan)")
+            out.append(f"      {'':<{width}}  {connector_words(connectors[client])}")
     # EACH AGENT'S OWN HOOK FILE, and only where that agent has one. One path — Claude Code's
     # settings.json — was printed whenever ANY agent had a hook, so a Cursor-only machine read
     # "hook: ~/.claude/settings.json", a file that did not exist (e2e, 2026-10-05). A bare Path is
@@ -602,13 +615,16 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         # than inferring it, since inferring it either way restates the same false claim.
         checked = activity.get("checked")
         deferred = activity.get("deferred") or 0
-        out.append(f"      {activity['calls']} MCP call(s) seen across "
-                   f"{activity['sessions']} agent session(s), {activity['servers']} server(s)")
+        # ONE NUMBER FORMAT (N9, re-walk 2026-11-30): thousands separated, as the causes beside
+        # these counts are (not_checked.breakdown): "13848 … (13,533)" read two ways in one line.
+        out.append(f"      {_num(activity['calls'])} MCP call(s) seen across "
+                   f"{_num(activity['sessions'])} agent session(s), "
+                   f"{_num(activity['servers'])} server(s)")
         if checked is None:
             out.append("      how many were actually CHECKED is not recorded in this log "
                        "(written before the distinction existed)")
         else:
-            out.append(f"      {checked} actually checked against a baseline")
+            out.append(f"      {_num(checked)} actually checked against a baseline")
         if deferred:
             # WHY, from the causes the hook recorded on those rows (not_checked.py, release walk
             # W6). This line used to state a cause of its own ("a server not approved on this
@@ -619,27 +635,27 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
             nc = activity.get("not_checked")
             nc = nc if isinstance(nc, dict) else {}
             why = nc.get("all_words") or ""
-            out.append(f"      ⚠ {deferred} call(s) NOT checked" + (f": {why}" if why else "")
+            out.append(f"      ⚠ {_num(deferred)} call(s) NOT checked" + (f": {why}" if why else "")
                        + ". They went through.")
             w = activity.get("window_deferred")
             if isinstance(w, int):
                 days = activity.get("window_days") or 7
                 lines = _nc.server_lines(nc.get("window_by_server"), top=5)
                 if w and lines:
-                    out.append(f"        {w} in the last {days} days:")
+                    out.append(f"        {_num(w)} in the last {days} days:")
                     out += [f"          {ln}" for ln in lines]
                 else:
                     by = activity.get("window_deferred_by_server") or {}
-                    top = ", ".join(f"{k} ({v})" for k, v in list(by.items())[:5])
-                    out.append(f"        {w} in the last {days} days"
+                    top = ", ".join(f"{k} ({_num(v)})" for k, v in list(by.items())[:5])
+                    out.append(f"        {_num(w)} in the last {days} days"
                                + (f": {top}" if w and top else ""))
         # The panel's word for the same rows (outcome.py): "38 denied" here beside the panel's
         # "blocked" was one outcome under two names (release walk W8, 2026-11-27).
         denied = activity.get("denied") or 0
-        out.append(f"      {denied} {BLOCKED}" if denied else f"      none {BLOCKED}")
+        out.append(f"      {_num(denied)} {BLOCKED}" if denied else f"      none {BLOCKED}")
         no_session = activity.get("no_session") or 0
         if no_session:
-            out.append(f"      {no_session} call(s) carried no session identity — the"
+            out.append(f"      {_num(no_session)} call(s) carried no session identity — the"
                        " session-sequence check cannot protect those")
         out.append(f"      last: {activity.get('last_seen')}                 mcpgawk runs")
     else:

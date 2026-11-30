@@ -71,7 +71,7 @@ class OrgCall:
 
 
 def _hold(code: str, server: str, tool: str, why: str) -> OrgCall:
-    return OrgCall(False, code, f"mcpgawk is holding {server}.{tool}: {why}")
+    return OrgCall(False, code, f"mcpgawk is blocking {server}.{tool}: {why}")
 
 
 def catalogue_path(store_path: Path) -> Path:
@@ -118,7 +118,7 @@ def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str
     if not verdict.ok:
         return _hold(f"catalogue-{verdict.code}", server, tool,
                      f"your organisation's approved list is not usable here ({verdict.why}). "
-                     f"Every MCP call is held until an approver signs a new one.")
+                     f"Every MCP call is blocked until an approver signs a new one.")
     org_report = _sibling("org_report")
     keys = list(keys) or [f"mcp:{server}"]
     if len({org_report.server_id(k) for k in keys}) > 1:

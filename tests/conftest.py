@@ -281,6 +281,33 @@ def _repoint_import_time_paths(mp: pytest.MonkeyPatch, home: Path) -> None:
             mp.setattr(guard_hook, name, home / rel)
 
 
+@pytest.fixture(autouse=True)
+def _a_protected_record_per_test(request):
+    """Each test gets its OWN record of the agents a person protected (hook_watch,
+    `MCPGAWK_PROTECTED`). Both suites set ONE record for the whole session, while every test has
+    its own HOME, and the record names an agent, not a home: a test that protected Cursor in its
+    home (test_panel_e2e's Protect button) left "cursor: protected" for every later test in its
+    worker. A later test whose home has a Cursor folder and no hook ran `status`, and hook_watch
+    put the hook back in THAT home, so status read "Cursor ON hook running" over a test that had
+    installed none (test_cli_defects_0191, 2 failures in 3 under `pytest -n 4`, 30 Nov 2026;
+    reproduced serially: the protect test then that test fails every time, the reverse passes).
+    Other tests had hooks silently put back the same way and passed anyway.
+
+    Per test and lazy, like conftest._a_run_log_per_test: no file exists unless the test writes
+    the record, and a test that sets MCPGAWK_PROTECTED itself still wins. Its OWN MonkeyPatch,
+    never the shared `monkeypatch` fixture, for the teardown-order reason given there."""
+    base = os.environ.get("MCPGAWK_PROTECTED")
+    if not base:
+        yield
+        return
+    import hashlib
+    digest = hashlib.sha1(request.node.nodeid.encode("utf-8")).hexdigest()[:16]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("MCPGAWK_PROTECTED",
+                  os.path.join(os.path.dirname(base), f"protected-agents-{digest}.json"))
+        yield
+
+
 #: The home the suite started under, read at import — before any test redirects HOME.
 _REAL_HOME = Path.home()
 

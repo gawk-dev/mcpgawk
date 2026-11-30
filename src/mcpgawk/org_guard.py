@@ -97,7 +97,7 @@ def _entry_for(cat: dict[str, Any], group: str, server_id: str) -> dict[str, Any
 
 
 def _hold(code: str, server: str, tool: str, why: str) -> Decision:
-    return Decision(False, code, f"mcpgawk is holding {server}.{tool}: {why} Your organisation's "
+    return Decision(False, code, f"mcpgawk is blocking {server}.{tool}: {why} Your organisation's "
                                  f"security team approves it; your other approved tools keep working.")
 
 

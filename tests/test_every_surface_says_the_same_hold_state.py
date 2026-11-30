@@ -368,7 +368,8 @@ def test_x2_blocked_calls_are_never_said_to_have_been_let_through(monkeypatch):
          "fleet_calls": _rows("zoho", ["deny", "deny"]),
          "entries": {"zoho": {"url": "https://mcp.example.test/mcp"}}}
     text = "\n".join(_text(panel.render_next(d, token="T")))
-    assert "2 call(s) to 2 tool(s)" in text and "Every one was blocked." in text, text[:1500]
+    # The one pluraliser (W12) says the unit: "2 calls to 2 tools", never "call(s)" (N5).
+    assert "2 calls to 2 tools" in text and "Every one was blocked." in text, text[:1500]
     for false in ("lets those calls through", "let through", "passes without a check",
                   "passed unchecked", "enforced at the hook"):
         assert false not in text, false

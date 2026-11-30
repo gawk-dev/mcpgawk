@@ -157,7 +157,10 @@ def test_status_does_not_say_calls_are_only_logged_when_the_store_cannot_be_read
                          behaviour_tools=None, enforce_available=False, last_activity=None,
                          baseline_error="the store could not be read (Permission denied)")
     assert "seen and logged, not checked" not in text
-    assert "cannot be read here" in text and "holds any server it cannot show is approved" in text
+    # A call is "blocked", never "held" (FOUNDER, 27 Nov 2026).
+    flat = " ".join(text.split())
+    assert "cannot be read here" in flat, text
+    assert "blocks every call to a server it cannot show is approved" in flat, text
     plain = status.render(hook_health={"claude-code": "ok"}, guard_path=None,
                           agents={"claude-code": 1}, baseline_total=0, pending=[],
                           behaviour_tools=None, enforce_available=False, last_activity=None)

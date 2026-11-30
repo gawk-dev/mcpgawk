@@ -19,7 +19,7 @@ does the persisting.
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 
 def _signatures():
@@ -215,7 +215,43 @@ def redact_url_for_display(url: str | None) -> str | None:
     the same reason as the path: `redact_url` builds history keys."""
     if not url:
         return url
-    return _mask_path_secrets(_mask_query_ids(redact_url(url) or url))
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    # ONE PASS, and the query is never re-encoded (N8, re-walk 2026-11-30). This ran `redact_url`
+    # and then `_mask_query_ids`, and each rebuilt the whole query with `urlencode`: a placeholder
+    # an earlier mask had left in the URL (`&[REDACTED]`, cut at its `]` by `_URL_IN_TEXT`) came
+    # back as `&%5BREDACTED=` before the `]`, so a Monitor alert read `clientId=***&%5BREDACTED=]`.
+    # Each parameter is decided on its decoded name and value, and only a masked one is rewritten:
+    # every other byte of the query is the URL's own. `redact_url` keeps its encoding: it builds
+    # history keys.
+    netloc = parts.netloc
+    if "@" in netloc:  # user:pass@host, as `redact_url` masks it
+        creds, host = netloc.rsplit("@", 1)
+        netloc = f"{creds.split(':', 1)[0]}:***@{host}" if ":" in creds else f"***@{host}"
+    shown = urlunsplit((parts.scheme, netloc, parts.path, _mask_query_shown(parts.query),
+                        parts.fragment))
+    shown = _mask_path_secrets(shown)
+    return url if shown == urlunsplit(parts) and netloc == parts.netloc else shown
+
+
+def _mask_query_shown(query: str) -> str:
+    """The query with every credential- or id-shaped VALUE as `***`, its parameter name and every
+    other parameter exactly as written: a placeholder already in the URL stays one token."""
+    if not query:
+        return query
+    out = []
+    for seg in query.split("&"):
+        name_raw, eq, value_raw = seg.partition("=")
+        name, value = unquote_plus(name_raw), unquote_plus(value_raw)
+        if eq and value and value not in ("***", PLACEHOLDER) and (
+                _SECRET_PARAM.search(name) or _ID_PARAM.match(name)
+                or _looks_like_query_secret(value)):
+            out.append(f"{name_raw}=***")
+        else:
+            out.append(seg)
+    return "&".join(out)
 
 
 #: Query-parameter NAMES whose value identifies an account, a client app or an install. Not a
@@ -233,6 +269,7 @@ def _looks_like_query_secret(value: str) -> bool:
 
 
 def _mask_query_ids(url: str) -> str:
+    """Kept for callers outside the display path; `redact_url_for_display` no longer calls it."""
     try:
         parts = urlsplit(url)
     except ValueError:

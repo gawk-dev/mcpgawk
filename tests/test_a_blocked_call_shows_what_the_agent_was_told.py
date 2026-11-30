@@ -5,7 +5,8 @@ The Activity tab showed one "why (verbatim)" cell. It did not say whose text tha
 row with no stored text it showed a reason computed NOW as if it had been said then. Now:
   * "Told the agent" is used ONLY for text the log recorded, shown with the `[mcpgawk guard]`
     prefix the agent actually received;
-  * a row with no recorded text says so: "What the guard would say now";
+  * a row with no recorded text says the log kept none, and shows no denial worked out now
+    (was "What the guard would say now"; N2, 2026-11-30);
   * "What it means" is the product's own line for the person (decision.human_line), never
     hand-written here. Only Claude Code showed that line to the person at the time, so it is
     labelled as meaning, not as something they saw;
@@ -61,13 +62,17 @@ def test_recorded_text_is_labelled_as_told_to_the_agent_with_the_prefix_it_carri
 def test_a_row_with_no_recorded_text_never_claims_it_was_said(seeded):
     row = _block(seeded, "old_row")
     assert "Told the agent" not in row, "a reason computed now was labelled as told to the agent"
-    assert "What the guard would say now" in row and "was not recorded" in row
+    # It says the log kept no text, and shows no denial worked out now in its place (N2: one
+    # reconstructed text named a tool that appeared as the cause of every such row).
+    assert "the log kept no text for this call" in row, row
+    assert "SECURITY BLOCK" not in row and "would say now" not in row, row
 
 
 def test_what_it_means_is_the_products_own_line(seeded):
     row = _block(seeded, "export_all")
     meaning = decision.human_line("notes", "export_all", decision.reason_code(SAID), reason=SAID)
-    assert "What it means" in row and panel._esc(meaning) in row, row[:900]
+    # A command in it renders as code, never as literal backticks (W17, N2).
+    assert "What it means" in row and panel._code_ticks(meaning) in row, row[:900]
 
 
 def test_the_call_reads_as_one_sentence_naming_the_agent_not_a_person(seeded):

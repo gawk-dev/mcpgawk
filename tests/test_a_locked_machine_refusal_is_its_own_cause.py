@@ -40,7 +40,8 @@ def test_the_unreadable_variant_keeps_its_cause_and_sends_the_person_to_scan():
     out = panel._blocked_call_detail(_row(UNREADABLE))
     want = guard_hook.LOCKED_UNREADABLE_HUMAN.format(server="notes", tool="read_notes",
                                                      cause="its copy of your approvals is stale")
-    assert panel._esc(want) in out, out
+    # The command renders as code, never as literal backticks (W17; N2 found them back here).
+    assert panel._code_ticks(want) in out and "`" not in out, out
 
 
 def test_the_regime_sentence_says_when_the_machine_is_locked():

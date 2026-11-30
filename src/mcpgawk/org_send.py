@@ -238,7 +238,7 @@ def notice(*, always: bool = False) -> str:
         lines.append(f"Your organisation's new approved list was refused: {why}. "
                      + (f"The list you already had (version {kept}) stays in use."
                         if isinstance(kept, int) and not isinstance(kept, bool) else
-                        "No usable list is held here yet, so every call to an MCP server is held."))
+                        "No usable list is held here yet, so every call to an MCP server is blocked."))
     if st.get("expired") is True:
         lines.append("Your organisation's agreement is past its renewal date"
                      + (f" ({_date(st.get('renews_at'))})" if _date(st.get("renews_at")) else "")

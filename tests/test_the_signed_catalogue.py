@@ -286,11 +286,13 @@ def test_a_current_list_is_ok_and_says_how_many_days_are_left(org):
     assert org_sign.expiry_notice(early) == "", "no warning more than 14 days before expiry"
 
 
-def test_the_grace_notice_says_when_calls_start_being_held(org):
+def test_the_grace_notice_says_when_calls_start_being_blocked(org):
     signed = _signed(org)
     out = org_sign.accept_catalogue(signed, org["anchor"], seen=None, now=NOW + timedelta(days=33), stored=True)
     said = org_sign.expiry_notice(out)
-    assert "expired" in said and "2027-01-04" in said and "held" in said
+    assert "expired" in said and "2027-01-04" in said
+    assert "every MCP call is blocked until an approver signs a new list" in said, said
+    assert "held" not in said, "a call is blocked, never held (FOUNDER, 27 Nov 2026)"
 
 
 def test_the_grace_does_not_rescue_a_bad_signature_or_a_retired_key(org):

@@ -27,12 +27,18 @@ from typing import Any, Iterable
 NAME_ONLY = "allowed-by-name"
 AGENT_BUILTIN = "agent-builtin"
 INTERNAL_ERROR = "internal-error"
+#: The hook's code for a strict machine's stale copy (guard_hook.STRICT_STALE_CODE). The hook
+#: BLOCKS such a call in every mode, so no row it writes reaches this module with it today; the
+#: sentence is here so a writer that ever records it on a call it let through is read by the one
+#: function, never as "no cause". blocked_cause.py words the blocked call.
+STALE_COPY_STRICT = "stale-copy-strict"
 
 #: code -> the sentence a person reads. PROPOSED WORDS (not founder decisions).
 _CAUSES = {
     NAME_ONLY: "you allowed the server by name only, so its tools are not checked",
     AGENT_BUILTIN: "Claude Desktop's own built-in tool, not an MCP server you configured",
     INTERNAL_ERROR: "the guard hook hit an internal error and let the call through",
+    STALE_COPY_STRICT: "the guard's copy of your approvals was out of date",
 }
 
 #: A row that carries no code. Never a guess.

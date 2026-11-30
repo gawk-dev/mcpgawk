@@ -245,7 +245,7 @@ def expiry_notice(v: Verdict) -> str:
         return ""
     if v.code == "grace":
         return (f"Your organisation's approved list expired on {v.expires_at[:10]}. Approved tools keep "
-                f"working until {v.grace_ends[:10]}; after that every MCP call is held until an approver "
+                f"working until {v.grace_ends[:10]}; after that every MCP call is blocked until an approver "
                 f"signs a new list.")
     if v.days_left * 86400 <= WARN_BEFORE.total_seconds():
         return (f"Your organisation's approved list expires in {v.days_left} days ({v.expires_at[:10]}). "

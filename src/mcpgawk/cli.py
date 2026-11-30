@@ -2329,11 +2329,11 @@ def _offer_approve_all() -> None:
              f"it: {others}." if outside else "")
     if blocked or not (terminal.stdin_is_terminal() and sys.stdout.isatty()):
         if keys and blocked:
-            print(f"\n  {servers} found ({names}). mcpgawk holds their calls until the person at "
+            print(f"\n  {servers} found ({names}). mcpgawk blocks their calls until the person at "
                   f"this machine approves them, and approving is refused here: {blocked}\n"
                   f"  Run `mcpgawk` in your own terminal to approve them.")
         elif keys:
-            print(f"\n  {servers} found ({names}); their calls are held until you approve them. "
+            print(f"\n  {servers} found ({names}); their calls are blocked until you approve them. "
                   f"Run `mcpgawk` in your own terminal to approve them.")
         if aside:
             print(aside)
@@ -2343,7 +2343,7 @@ def _offer_approve_all() -> None:
               f"it (`mcpgawk approve <name>`): {others}.")
     if not keys:
         return
-    print(f"\n  Held until you approve them: {names}.\n"
+    print(f"\n  Every call to these is blocked until you approve them: {names}.\n"
           f"  claude.ai connectors are not included: allow each one by one with "
           f"`mcpgawk approve <name> --name-only`.")
     try:
@@ -2351,7 +2351,7 @@ def _offer_approve_all() -> None:
     except (EOFError, KeyboardInterrupt):
         ans = "n"
     if ans.strip().lower() not in ("", "y", "yes"):
-        print(f"  Not approved. Calls to these {servers} are held until you approve them: run "
+        print(f"  Not approved. Calls to these {servers} are blocked until you approve them: run "
               f"`mcpgawk approve --fleet` in your own terminal, or `mcpgawk approve <name>` for "
               f"one.")
         return
@@ -2364,11 +2364,13 @@ def _offer_approve_all() -> None:
                      for a in (e.get("aliases") or [])}
     unmeasured = sorted(n for n in (found or {}) if n not in tracked_names)
     if unmeasured:
-        print(f"  Still held, not measured by a scan yet: {', '.join(unmeasured)}. There is "
+        print(f"  Calls to these are still blocked, not measured by a scan yet: "
+              f"{', '.join(unmeasured)}. There is "
               f"nothing to approve until a scan records it; run `mcpgawk` again once it can be "
               f"scanned.")
     if left:
-        print(f"  Still held: {', '.join(sorted(history.display_name(after, k) for k in left))} "
+        print(f"  Calls to these are still blocked: "
+              f"{', '.join(sorted(history.display_name(after, k) for k in left))} "
               f"— a scan named it but recorded no tools to approve; run `mcpgawk` again once it "
               f"can be scanned.")
 

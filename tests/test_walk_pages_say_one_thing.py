@@ -181,6 +181,9 @@ def test_w17_trust_and_servers_give_one_watched_count_with_its_unit(machine, tmp
     tools_now = len(panel.server_detail(d["store"], "mcp:c1")["current_tools"])
     d["verified_runs"] = {"c1": {"toolsChecked": tools_now + 13, "backend": "proxy",
                                  "skipped": []}}
+    # The run's archive names every tool it lists now as answered (N1: a count alone, from
+    # another surface, is no longer read as "watched").
+    d["tool_watch"] = _answered_all(d, "c1")
     page = panel.render(d, token="T")
     want = f"{tools_now} of {tools_now} tools watched"
     trust_row = next(r for r in re.findall(r"<tr>.*?</tr>", _pane(page, "p5"), re.S)
@@ -217,7 +220,7 @@ def _flat_calls(page: str, name: str) -> int:
     assert row, f"no Servers row for {name}"
     cells = re.findall(r'<span class="n cl-num"><b>([^<]*)</b>', row)
     assert len(cells) == 2, row
-    return int(cells[1])                                   # tools, then calls
+    return int(cells[1].replace(",", ""))                  # tools, then calls (N9: grouped)
 
 
 def test_w15_a_servers_calls_column_is_the_agent_maps_count_for_that_server(machine, tmp_path):
@@ -228,18 +231,21 @@ def test_w15_a_servers_calls_column_is_the_agent_maps_count_for_that_server(mach
     _log(tmp_path / "calls.jsonl", rows)
     d = _recollect()
     tree = panel.agent_server_tree(d)
-    by_server: dict[str, int] = {}
+    # Counted per store RECORD: kite and kite2 are one record under two config names, and every
+    # surface gives each of its rows the record's one count (N3, 2026-11-30).
+    key_of = lambda n: "mcp:" + ("kite" if n.startswith("kite") else n)    # noqa: E731
+    by_record: dict[str, int] = {}
     for node in tree:
         for p in node["servers"]:
-            by_server[p["server"]] = by_server.get(p["server"], 0) + p["calls"]
-    assert (by_server["alpha"], by_server["bravo"], by_server["kite2"]) == (50, 45, 2)
+            by_record[key_of(p["server"])] = by_record.get(key_of(p["server"]), 0) + p["calls"]
+    assert (by_record["mcp:alpha"], by_record["mcp:bravo"], by_record["mcp:kite"]) == (50, 45, 2)
     csv = panel.export_servers_csv().decode()
     page = panel.render(d, token="T")
     api = {it["name"]: it for it in panel.state(d)["servers"]}
     for name in ("alpha", "bravo", "kite", "kite2", "charlie"):
-        want = by_server.get(name, 0)
-        det = panel.server_detail(d["store"], "mcp:" + ("kite" if name.startswith("kite") else name),
-                                  d["fleet_calls"], names=[name])
+        want = by_record.get(key_of(name), 0)
+        det = panel.server_detail(d["store"], key_of(name), d["fleet_calls"],
+                                  names=panel.record_names(d, name, key_of(name)))
         assert det["calls_seen"] == want, name
         line = next(ln for ln in csv.splitlines() if ln.startswith(name + ","))
         assert line.rsplit(",", 1)[1].strip() == str(want), line
@@ -285,14 +291,14 @@ def test_w14_the_machine_wide_count_is_said_once_not_on_each_agent_row():
     d = _two_agents()
     pane = _pane(panel.render(d, token="T"), "p1")
     text = " ".join(_text(pane))
-    assert text.count("74 of 1312") == 1, text
+    assert text.count("74 of 1,312") == 1, text
     rows = re.findall(r"<tr>.*?</tr>", pane.split("<tbody>", 1)[1].split("</tbody>", 1)[0], re.S)
     agent_rows = [" ".join(_text(r)) for r in rows]
     assert len(agent_rows) == 3
     for r in agent_rows:
         assert "1312" not in r and "on this machine were checked" not in r, r
     assert "Every agent on this machine together, from the call log: on this machine 74 of " \
-        "1312 call(s) were checked" in text, text
+        "1,312 call(s) were checked" in text, text
 
 
 def test_w14_group_by_and_the_call_list_count_the_same_calls_and_say_how_many():
@@ -331,7 +337,8 @@ def test_w13_activity_says_one_not_checked_number_and_what_its_list_holds(machin
                                        r"checked|NOT checked)", act)]
     assert nots and set(nots) == {in_window}, (nots, act[:1500])
     assert "in this log were not checked" not in act
-    assert re.search(r"last 14 days, \d{4}-\d\d-\d\d → \d{4}-\d\d-\d\d", act), act[:1500]
+    # The window names its clock: the chart counts UTC days (N4, 2026-11-30).
+    assert re.search(r"last 14 UTC days, \d{4}-\d\d-\d\d → \d{4}-\d\d-\d\d", act), act[:1500]
     # The list: how many it shows, of what, from when.
     total = len(old) + len(recent)
     head = re.search(r"The full record — the newest ([\d,]+) calls, every outcome, newest first, "
@@ -358,10 +365,20 @@ def test_w18_the_more_line_counts_the_changes_the_row_did_not_name(machine, tmp_
     assert "…and 2 more changes — the full diff is in mcpgawk decide" in row, row
 
 
+def _answered_all(d: dict, name: str) -> dict:
+    """`collect()`'s `tool_watch` for one server whose kept run got an answer from every tool it
+    lists now, by name (the archive's record, which N1 counts from)."""
+    tools = [k.split(".", 1)[1] if k.startswith("tool.") else k
+             for k in panel.server_detail(d["store"], f"mcp:{name}")["current_tools"]]
+    return {name: {"run": "2026-11-20T09-00-00Z", "answered": tools, "tried": tools,
+                   "signin": "", "runs": 1}}
+
+
 def test_w17_a_servers_filter_does_not_change_trusts_watched_count(machine):
     d = dict(machine)
     tools_now = len(panel.server_detail(d["store"], "mcp:c1")["current_tools"])
     d["verified_runs"] = {"c1": {"toolsChecked": tools_now + 13, "backend": "proxy", "skipped": []}}
+    d["tool_watch"] = _answered_all(d, "c1")
     want = f"{tools_now} of {tools_now} tools watched"
     for kw in ({}, {"q": "zzz-matches-nothing"}, {"tier_filter": "unverified"}):
         trust = _pane(panel.render(d, token="T", **kw), "p5")
