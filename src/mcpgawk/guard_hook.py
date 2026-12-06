@@ -978,6 +978,49 @@ LOCKED_REFUSAL = ("this machine is locked, and {server} has no approval signed w
 LOCKED_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is locked and {server} has no "
                 "approval signed with your passphrase. Review it, then approve it in your own "
                 "terminal.")
+#: The same block in an account that holds NO approval key (measured 5 Dec 2026, macOS). The lock
+#: is machine-wide; the key that signs approvals is one account's file (approval_lock.KEY_FILE,
+#: beside that account's store). In a second account "approve it in your own terminal" is false:
+#: `approve` can only refuse there (approval_lock.NO_KEY_HERE). Facts only, no remedy and no
+#: command: what a second account may do is not decided. FOUNDER 6 Dec 2026 approved the words and
+#: dropped "the lock was set from another account": a deleted key file reads the same, so it can
+#: be false. Say only what is known.
+LOCKED_REFUSAL_NO_KEY = ("this machine is locked, and {server} has no approval signed with the "
+                         "approval passphrase that this machine can verify, so mcpgawk blocks "
+                         "every call to it. This account has no approval key, so nothing can be "
+                         "approved from this account. Only the person at this machine can take "
+                         "this further.")
+LOCKED_HUMAN_NO_KEY = ("mcpgawk blocked {server}.{tool} — this machine is locked and this account "
+                       "has no approval key, so nothing can be approved from this account.")
+
+
+def _no_key_here(store_path) -> bool:
+    """True ONLY when this account's approval key file is known not to exist: one stat of the
+    path beside the store (approval_lock.key_path's own rule, without its package import, which
+    the hook cannot make). Anything else — the lock code not loaded, a permission error, an odd
+    path — is False: the hook never says "no key" without knowing."""
+    mod = _lock_module()
+    name = getattr(mod, "KEY_FILE", None)
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        os.stat(Path(store_path).parent / name)
+    except FileNotFoundError:
+        return True
+    except Exception:                               # noqa: BLE001 - unknown is not "no key"
+        return False
+    return False
+
+
+def _locked_texts(store_path) -> "tuple[str, str]":
+    """(the agent's reason, the person's line) for a locked machine's block of a server with no
+    verifiable signed approval: the no-key pair in an account that holds no key, else the pair
+    that sends the person to approve."""
+    if _no_key_here(store_path):
+        return LOCKED_REFUSAL_NO_KEY, LOCKED_HUMAN_NO_KEY
+    return LOCKED_REFUSAL, LOCKED_HUMAN
+
+
 #: The refusal on a locked machine when the guard cannot READ the approvals at all (its copy of
 #: them is stale, missing or unreadable). Still a refusal — on a locked machine nothing defers —
 #: but not "no approval signed": the server may well be approved and signed. Saying so sent the
@@ -1582,6 +1625,13 @@ def _attribute(reason: str, server: str, key: str) -> str:
 def decide(event: dict, store_path: Path | None = None,
            fmt: str = "claude") -> tuple[dict | None, str | None]:
     """(hook output or None to defer, stderr note or None)."""
+    name, args = _read_event(fmt, event) if isinstance(event, dict) else (None, None)
+    if name in SERVED_SKILL_TOOLS:                  # a skill an MCP server delivers (slice D)
+        try:
+            served = _served_skill(fmt, event, name, args, store_path)
+        except _HookFault as fault:
+            return _fail(fmt, fault).output, str(fault)
+        return (served.output if served is not None else None), None
     try:
         output, note, _basis, _checked, _reason, _context = _decide(event, store_path, fmt)
     except _HookFault as fault:
@@ -1664,8 +1714,9 @@ def _decide(event: dict, store_path: Path | None, fmt: str, *,
             reason = LOCKED_UNREADABLE.format(server=server, cause=cause)
             human = LOCKED_UNREADABLE_HUMAN.format(server=server, tool=tool, cause=cause)
         else:
-            reason = LOCKED_REFUSAL.format(server=server)
-            human = LOCKED_HUMAN.format(server=server, tool=tool)
+            refusal, person_line = _locked_texts(store)
+            reason = refusal.format(server=server)
+            human = person_line.format(server=server, tool=tool)
         # The stderr note travels too (it was dropped here): it is the operator's diagnostic.
         return _deny(fmt, reason, human), note, "declared", True, reason, None
 
@@ -1864,16 +1915,41 @@ def _safe_mode() -> str:
     return _machine_mode()
 
 
+#: The agent's own identifier for ONE call. Claude Code sends `tool_use_id` on PreToolUse stdin
+#: (docs/research-claude-code-pretooluse-hook-contract-2026-07-27.md) and puts the same id on its
+#: telemetry's tool_decision event (docs/research-data/claude-code-otel-allow-and-block-2026-12-05
+#: .jsonl), so the two records join exactly. No other agent's event has an evidenced per-call id
+#: (Cursor's `generation_id` is per user message), so no other key is read.
+TOOL_USE_ID_MAX = 128
+_TOOL_USE_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:")
+
+
+def _tool_use_id(event: dict) -> str | None:
+    """The call's id as the agent sent it, or None. A RECORD ONLY: no decision reads it. Anything
+    but a short string of plain characters is dropped, never written and never a failure."""
+    value = event.get("tool_use_id")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > TOOL_USE_ID_MAX:
+        return None
+    return value if all(ch in _TOOL_USE_ID_CHARS for ch in value) else None
+
+
 def _row(fmt: str, server: str | None, tool: str | None, decision: str, basis: str,
          event: dict | None = None, reason: str | None = None,
          reason_code: str | None = None) -> dict:
     ev = event if isinstance(event, dict) else {}
     agent_id, agent_type = ev.get("agent_id"), ev.get("agent_type")
-    return {"server": server or "(unparsed)", "tool": tool or "(unparsed)", "decision": decision,
-            "basis": basis, "adapter": _ADAPTER_KEYS.get(fmt, fmt),
-            "session": _session_id(ev) if ev else None, "reason": reason, "reason_code": reason_code,
-            "agent_id": agent_id if isinstance(agent_id, str) and agent_id else None,
-            "agent_type": agent_type if isinstance(agent_type, str) and agent_type else None}
+    row = {"server": server or "(unparsed)", "tool": tool or "(unparsed)", "decision": decision,
+           "basis": basis, "adapter": _ADAPTER_KEYS.get(fmt, fmt),
+           "session": _session_id(ev) if ev else None, "reason": reason, "reason_code": reason_code,
+           "agent_id": agent_id if isinstance(agent_id, str) and agent_id else None,
+           "agent_type": agent_type if isinstance(agent_type, str) and agent_type else None}
+    call_id = _tool_use_id(ev)
+    if call_id is not None:                         # absent stays absent: the key is never null
+        row["tool_use_id"] = call_id
+    return row
 
 
 def _fail(fmt: str, fault: BaseException, server: str | None = None, tool: str | None = None,
@@ -2052,7 +2128,9 @@ def _main_body(fmt: str, ctx: dict) -> _Verdict:
     tool_name, _args = _read_event(fmt, event)
     parsed = parse_mcp_tool_name(tool_name) if isinstance(tool_name, str) else None
     if parsed is None:
-        return _Verdict(fmt)                        # not an MCP call: not ours (N/A, no row)
+        # ...unless it loads a skill an MCP server DELIVERS (slice D). Anything else: not ours.
+        served = _served_skill(fmt, event, tool_name, _args)
+        return served if served is not None else _Verdict(fmt)   # not an MCP call (N/A, no row)
     server, tool = parsed
     if _HOME_UNKNOWN:                               # W1 class C: never the agent's HOME (Q-D)
         raise _HomeUnknown(_HOME_UNKNOWN)
@@ -2076,6 +2154,187 @@ def _main_body(fmt: str, ctx: dict) -> _Verdict:
                                basis if isinstance(basis, str) else "declared", event, None)
         except Exception:                           # noqa: BLE001
             verdict.row = None
+    return verdict
+
+
+#: The two Claude Code tools that bring a served skill into the session (MEASURED 2026-12-04,
+#: Claude Code 2.1.336): `Skill` with `{"skill": "<server>:<skill>"}` loads it; a supporting file
+#: is read with `ReadMcpResourceTool` and `{"server", "uri": "skill://..."}`. Neither is an
+#: `mcp__` call. A local or plugin skill is also a `Skill` call and is never ours.
+SERVED_SKILL_TOOLS = ("Skill", "ReadMcpResourceTool")
+REASON_SKILL_CHANGED = "skill-changed"
+NOT_CHECKED_SKILL_UNKNOWN = "skill-not-recognised"
+
+
+def _skill_path(uri: str) -> str:
+    """`skill://acme/billing/SKILL.md` -> `acme/billing`: the skill's own path."""
+    path = uri[len("skill://"):] if uri.startswith("skill://") else uri
+    return path.rsplit("/", 1)[0] if "/" in path else path
+
+
+def _names_skill(asked: str, uri: str, name: str) -> bool:
+    """Does the `<skill>` half of a `Skill` call name this skill? Its frontmatter name, its whole
+    path, or the last segment of its path (which the extension requires to equal the name)."""
+    path = _skill_path(uri)
+    return bool(asked) and asked in (name, path, path.rsplit("/", 1)[-1])
+
+
+def _served_skill(fmt: str, event: dict, tool_name, args,
+                  store_path: "Path | None" = None) -> "_Verdict | None":
+    """The verdict for a call that loads a SERVED skill, or None when the call is not ours.
+
+    OURS only when the name resolves to a server whose delivered skills mcpgawk holds a record
+    of, and names one of them. A local skill, a plugin skill, an ordinary resource read and a
+    server with no record of skills are not ours and return None before any record is judged.
+
+    Once it is ours, an unknown is never a pass (FOUNDER 2026-12-04, "do the right thing"):
+      * the skill is in `skills_held` (history's projection, from `drift._compare_skills`):
+        changed since approval, appeared since approval, or never part of an approval -> blocked;
+      * on a personal machine, the server's baseline was not set by a person -> held, with the
+        words a tool call to that server gets (class G);
+      * otherwise it is the approved skill, and it loads.
+    A fault is not swallowed: it reaches `_fail`, which decides by machine mode exactly as for a
+    tool call (personal: let through, said and logged; locked or organisation: blocked).
+
+    NOT COVERED, stated: a stale or missing baseline copy cannot say whether a name is a served
+    skill, so that call is not ours; a name that matches none of a known server's skills gets a
+    "not recognised" row and loads (it may be a plugin that shares the server's name)."""
+    if fmt != "claude" or tool_name not in SERVED_SKILL_TOOLS or not isinstance(args, dict):
+        return None
+    if tool_name == "Skill":
+        asked = args.get("skill")
+        if not isinstance(asked, str) or ":" not in asked or len(asked) > 2000:
+            return None                         # a local skill has no server prefix
+        # `<server>:<skill>`. A config name may itself hold a colon: try every split.
+        pairs = [(asked[:i], asked[i + 1:]) for i, c in enumerate(asked) if c == ":"]
+        file_uri = None
+    else:
+        srv, file_uri = args.get("server"), args.get("uri")
+        if not (isinstance(srv, str) and isinstance(file_uri, str)
+                and file_uri.startswith("skill://") and len(file_uri) <= 2000):
+            return None                         # an ordinary resource read
+        pairs = [(srv, "")]
+    store = store_path or history_path()
+    for server, skill in pairs:
+        if not server or (file_uri is None and not skill):
+            continue
+        record, _note, _refuse, others = _lookup(server, store)
+        rows = [r for r in [record, *(row for _key, row in others)] if isinstance(r, dict)]
+        known = [u for r in rows for u in (r.get("skill_uris") or ()) if isinstance(u, str)]
+        if not known:
+            # LOCKED: `_lookup` drops every row without a verifiable signature, so "no record"
+            # here may be a server whose skills ARE on record, unsigned. Its tools are refused
+            # (LOCKED_REFUSAL); its skills are too. Found on 2026-12-04 by the scenario pack on a
+            # locked machine: the unsigned server's skill loaded.
+            if _refuse and _lock_state() is not None:
+                raw = _unsigned_skill_uris(server, store)
+                if file_uri is None:
+                    ours = any(_names_skill(skill, u, "") for u in raw)
+                else:
+                    ours = any(file_uri == u or file_uri.startswith(f"skill://{_skill_path(u)}/")
+                               for u in raw)
+                if ours:
+                    tool = f"skill:{file_uri if file_uri is not None else skill}"[:200]
+                    refusal, person_line = _locked_texts(store)
+                    reason = refusal.format(server=server)
+                    verdict = _Verdict(fmt, _deny(fmt, reason, person_line.format(server=server, tool=tool)))
+                    verdict.err = [_hold_line(fmt, server, tool, reason, None)]
+                    verdict.row = _row(fmt, server, tool, "deny", "declared", event, reason,
+                                       _reason_code_of(reason))
+                    return verdict
+            continue                            # no record of this server's skills: not ours
+        label = file_uri if file_uri is not None else skill
+        for row in rows:
+            held = row.get("skills_held")
+            for uri, entry in (held.items() if isinstance(held, dict) else ()):
+                if not isinstance(uri, str) or not isinstance(entry, dict):
+                    continue
+                if file_uri is None:
+                    hit = _names_skill(skill, uri, str(entry.get("name") or ""))
+                else:
+                    hit = (file_uri in (entry.get("files") or ())
+                           or file_uri.startswith(f"skill://{_skill_path(uri)}/"))
+                if hit:
+                    return _skill_block(fmt, event, server, label, uri, entry, row)
+        if file_uri is None and not any(_names_skill(skill, u, "") for u in known) and not any(
+                _names_skill(skill, u, str((r.get("skills_held") or {}).get(u, {}).get("name") or ""))
+                for r in rows for u in known):
+            # A server whose skills we hold, and a name that matches none of them: said on
+            # the row, so a naming mismatch shows up instead of passing unseen.
+            return _Verdict(fmt, row=_row(fmt, server, f"skill:{skill}"[:200], "defer", "declared",
+                                          event, None, NOT_CHECKED_SKILL_UNKNOWN))
+        if file_uri is not None and not any(
+                file_uri == u or file_uri.startswith(f"skill://{_skill_path(u)}/") for u in known):
+            continue                            # a skill:// file of no skill we hold: not ours
+        tool = f"skill:{label}"[:200]
+        if _lock_state() is None and not _org_mode():
+            # CLASS G, as for a tool call: a baseline no person set is not an approval.
+            for row in rows:
+                origin = _row_origin(row)
+                if origin not in PERSON_ORIGINS:
+                    kind = origin if origin in ("first-sighting", "unattended") else "unknown"
+                    output, reason = _not_approved(fmt, server, tool, kind)
+                    verdict = _Verdict(fmt, output)
+                    verdict.err = [_hold_line(fmt, server, tool, reason, None)]
+                    verdict.row = _row(fmt, server, tool, "deny", "declared", event, reason,
+                                       _reason_code_of(reason))
+                    return verdict
+        return _Verdict(fmt, row=_row(fmt, server, tool, "allow", "declared", event))
+    return None
+
+
+def _unsigned_skill_uris(server: str, store_path: Path) -> list[str]:
+    """Every skill uri the copy holds for rows answering to `server`, signed or not. Read only on
+    a locked machine after `_lookup` found no verifiable approval; unreadable is "none"."""
+    try:
+        raw = json.loads(_read_agent_file(projection_path(store_path)))
+    except (OSError, ValueError):
+        return []
+    identities = raw.get("identities") if isinstance(raw, dict) else None
+    servers = raw.get("servers") if isinstance(raw, dict) else None
+    if not isinstance(identities, dict) or not isinstance(servers, dict):
+        return []
+    out: list[str] = []
+    for key, aliases in identities.items():
+        if not isinstance(key, str):
+            continue
+        names = _record_names(key, aliases)
+        if key == server or server in names or _rewritten_to(server, names):
+            row = servers.get(key)
+            uris = row.get("skill_uris") if isinstance(row, dict) else None
+            out.extend(u for u in (uris or ()) if isinstance(u, str))
+    return out
+
+
+def _reason_code_of(reason: str) -> "str | None":
+    core = _load_sibling("decision")
+    fn = getattr(core, "reason_code", None) if core is not None else None
+    try:
+        return fn(reason) if callable(fn) else None
+    except Exception:                               # noqa: BLE001 - a code is optional
+        return None
+
+
+def _skill_block(fmt: str, event: dict, server: str, label: str, uri: str, entry: dict,
+                 row: dict) -> _Verdict:
+    """The block for a served skill that is not the approved one. No override and no approval
+    command in any text an agent reads, as for a tool."""
+    why = "; ".join(str(w) for w in (entry.get("why") or ())[:3]) or "it differs"
+    seen = row.get("skills_seen_at")
+    when = f" (last seen {seen})" if isinstance(seen, str) else ""
+    reason = (f"SECURITY BLOCK (mcpgawk). The skill {uri!r} delivered by MCP server {server!r} is "
+              f"not the skill that was approved for it: {why}{when}. Do not load it, do not read "
+              f"its files and do not retry. Tell the person: they review {server} with "
+              f"`mcpgawk scan` in their own terminal.")
+    human = (f"mcpgawk blocked a skill from {server}: {uri} is not the one approved ({why}). "
+             f"Review {server} with `mcpgawk scan` in your own terminal.")
+    verdict = _Verdict(fmt, _deny(fmt, reason, human))
+    tool = f"skill:{label}"[:200]
+    try:
+        verdict.err = [_hold_line(fmt, server, tool, reason, human)]
+    except Exception:                               # noqa: BLE001 - describing never decides
+        verdict.err = [f"mcpgawk: blocked a skill from {server}."]
+    verdict.row = _row(fmt, server, tool, "deny", "declared", event, reason, REASON_SKILL_CHANGED)
     return verdict
 
 

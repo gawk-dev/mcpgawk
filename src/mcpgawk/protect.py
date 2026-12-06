@@ -71,16 +71,74 @@ def load_consent() -> str | None:
 def save_consent(choice: str) -> None:
     """Remember the decision. A failure here is reported, never fatal: not being able to REMEMBER
     an answer must not stop us acting on the answer we were just given."""
+    record: dict[str, Any] = {"version": CONSENT_VERSION, "scan_local": choice}
+    declined = wrap_declined()
+    if declined:
+        record[WRAP_DECLINED_KEY] = declined       # a second answer in this file is kept
+    _write_consent(record)
+
+
+def _write_consent(record: dict[str, Any]) -> None:
+    """THE writer of the consent file. Reported, never fatal (see save_consent)."""
     try:
         target = consent_path()
         state.secure_dir(target.parent)
-        target.write_text(
-            json.dumps({"version": CONSENT_VERSION, "scan_local": choice}, indent=2),
-            encoding="utf-8")
+        target.write_text(json.dumps(record, indent=2), encoding="utf-8")
         state.harden(str(target))
     except OSError as exc:
         print(f"mcpgawk: couldn't save your choice ({exc}) — you'll be asked again next time.",
               file=sys.stderr)
+
+
+def _consent_record() -> dict[str, Any]:
+    """The consent file as a dict, or {} when it is absent, unreadable or not a record."""
+    try:
+        data = json.loads(consent_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+#: In the consent file: the date (YYYY-MM-DD) the person said no to running their local servers
+#: through mcpgawk. Present = do not ask again. `mcpgawk wrap --install --all` removes it.
+WRAP_DECLINED_KEY = "wrap_declined"
+
+
+def wrap_declined() -> str | None:
+    """The date the person declined the wrap question, or None. Anything that is not a plain date
+    in a record of this version reads as "never declined": the question is asked again, which is
+    the safe direction for a record we cannot trust."""
+    data = _consent_record()
+    when = data.get(WRAP_DECLINED_KEY)
+    if data.get("version") != CONSENT_VERSION or not isinstance(when, str):
+        return None
+    try:
+        from datetime import date
+        date.fromisoformat(when)
+    except ValueError:
+        return None
+    return when
+
+
+def save_wrap_declined(today: str | None = None) -> None:
+    """Remember the "no", with its date, beside the first-run answer and through the same writer."""
+    from datetime import date
+    data = _consent_record()
+    record: dict[str, Any] = {"version": CONSENT_VERSION}
+    if data.get("version") == CONSENT_VERSION and data.get("scan_local") in (LAUNCH_ALL, REMOTE_ONLY):
+        record["scan_local"] = data["scan_local"]
+    record[WRAP_DECLINED_KEY] = today or date.today().isoformat()
+    _write_consent(record)
+
+
+def clear_wrap_declined() -> None:
+    """The person turned it on themselves: the earlier "no" no longer stands. Writes nothing when
+    there is no decline on record."""
+    data = _consent_record()
+    if WRAP_DECLINED_KEY not in data:
+        return
+    data.pop(WRAP_DECLINED_KEY, None)
+    _write_consent(data)
 
 
 def consent_prompt(local_count: int, agents: list[str]) -> str:
@@ -147,6 +205,40 @@ def ask_consent(local_count: int, agents: list[str], *,
     if reply in ("2", "n", "no"):
         return REMOTE_ONLY
     return None
+
+
+# PROPOSED wording, NOT founder-approved (2026-12-05). Both strings are here, and nowhere else, so
+# they can be reworded in one place.
+#: The second question of a first run, asked on its own and only in a terminal.
+WRAP_QUESTION = (
+    "Also run your local MCP servers through mcpgawk, so a tool that changes is caught on the "
+    "first call? This edits the server entries in your agent config files (a backup of each file "
+    "is kept; `mcpgawk wrap --uninstall --all` undoes it). [Y/n]")
+#: What is true without it. Said on a "no", when nobody can be asked, and by `guard install`.
+WRAP_NOT_ON_LINE = (
+    "Without this, mcpgawk compares each call with what it last saw, so a tool that changes is "
+    "caught at your next `mcpgawk scan`.")
+
+
+def ask_wrap(*, stdin_isatty: bool | None = None, ask=None, err=None) -> bool | None:
+    """Ask whether to run the local servers through mcpgawk. True = yes, False = no, None = nobody
+    could be asked. Its own question, never folded into the consent to protect: it edits the
+    server entries, which the hook install does not. Enter is yes, as the prompt marks; a reply
+    that is neither yes nor no is not agreement."""
+    err = sys.stderr if err is None else err
+    isatty = terminal.stdin_is_terminal() if stdin_isatty is None else stdin_isatty
+    if not isatty:
+        return None
+    err.write(f"\n  {WRAP_QUESTION} ")
+    err.flush()
+    try:
+        reply = ((ask or input)() or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        err.write("\n")
+        return None
+    if reply in ("", "y", "yes"):
+        return True
+    return False
 
 
 def at_approved_baseline(store: dict[str, Any],

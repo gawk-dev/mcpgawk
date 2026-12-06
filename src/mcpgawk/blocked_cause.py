@@ -91,6 +91,22 @@ _LOCKED_TEXTS = (
     "machine reviews and approves it.",
 )
 
+#: EVERY text the hook has written for the same block in an account that holds no approval key
+#: (`guard_hook.LOCKED_REFUSAL_NO_KEY`, 5 Dec 2026 on), oldest first. FROZEN, as above. The same
+#: cause (LOCKED), with its own line for the person: that account cannot approve anything.
+_LOCKED_NO_KEY_TEXTS = (
+    "this machine is locked, and {server} has no approval signed with the approval passphrase "
+    "that this machine can verify, so mcpgawk blocks every call to it. This account has no "
+    "approval key: the lock was set from another account on this machine, and only that account "
+    "has the key that signs approvals, so nothing can be approved from this account. Only the "
+    "person at this machine can take this further.",
+    # 6 Dec 2026 on (FOUNDER: drop "the lock was set from another account")
+    "this machine is locked, and {server} has no approval signed with the approval passphrase "
+    "that this machine can verify, so mcpgawk blocks every call to it. This account has no "
+    "approval key, so nothing can be approved from this account. Only the person at this "
+    "machine can take this further.",
+)
+
 #: EVERY text the hook has written for a locked machine that cannot read its approvals
 #: (`guard_hook.LOCKED_UNREADABLE`), oldest first. FROZEN, as above.
 _UNREADABLE_TEXTS = (
@@ -109,6 +125,11 @@ _UNREADABLE_TEXTS = (
 _LOCKED_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is locked and {server} has no "
                  "approval signed with your passphrase. Review it, then approve it in your own "
                  "terminal.")
+#: The person's line in an account that holds no approval key (`guard_hook.LOCKED_HUMAN_NO_KEY`).
+#: tests/test_a_keyless_account_on_a_locked_machine_is_told_the_truth_by_the_guard.py holds it equal.
+_LOCKED_NO_KEY_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is locked and this "
+                        "account has no approval key, so nothing can be approved from this "
+                        "account.")
 _UNREADABLE_HUMAN = ("mcpgawk blocked {server}.{tool} — this machine is locked and {cause}. "
                      "Run `mcpgawk scan` in your own terminal to rebuild it; that approves "
                      "nothing, it restores the copy of what you already signed.")
@@ -156,13 +177,16 @@ def recorded_text(row: object) -> str:
 
 
 def _locked(row: dict) -> tuple[str, str] | None:
-    """("refusal", "") or ("unreadable", <cause>) when the row's recorded text is one of the
-    hook's locked-machine blocks for its own server, in any version the hook has written."""
+    """("refusal", ""), ("no-key", "") or ("unreadable", <cause>) when the row's recorded text is
+    one of the hook's locked-machine blocks for its own server, in any version the hook has
+    written."""
     text, server = recorded_text(row), str(row.get("server") or "")
     if not text:
         return None
     if any(text == t.format(server=server) for t in _LOCKED_TEXTS):
         return ("refusal", "")
+    if any(text == t.format(server=server) for t in _LOCKED_NO_KEY_TEXTS):
+        return ("no-key", "")
     for t in _UNREADABLE_TEXTS:
         head, tail = t.format(server=server, cause="\x00").split("\x00")
         if text.startswith(head) and text.endswith(tail) and len(text) > len(head) + len(tail):
@@ -229,6 +253,8 @@ def meaning(row: object, read_text: TextReader | None = None) -> str | None:
         kind, why = _locked(row) or ("", "")
         if kind == "refusal":
             return _LOCKED_HUMAN.format(server=server, tool=tool)
+        if kind == "no-key":
+            return _LOCKED_NO_KEY_HUMAN.format(server=server, tool=tool)
         return _UNREADABLE_HUMAN.format(server=server, tool=tool, cause=why)
     words = _MEANS.get(key)
     if words is None:

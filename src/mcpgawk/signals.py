@@ -586,6 +586,12 @@ def _assignment_value_looks_like_a_credential(line: str) -> bool:
     value = m.group(1).strip("\"'`,;)")
     if len(value) < 16 or any(c.isspace() for c in value):
         return False
+    # An OPENING bracket only: a value that merely sits inside a JSON object or a list
+    # (`{"token": "a1b2..."}`) still ends in a closing one and is still a credential.
+    if re.search(r"[(\[]", value):
+        # A call or a lookup (`os.environ['DB_PASSWORD']`, `getpass.getpass()`) READS a credential;
+        # it is not one. Found 2026-12-04 while writing the plain-password rule's tests.
+        return False
     return any(c.isdigit() for c in value) or len(value) >= 24
 
 
@@ -595,6 +601,45 @@ def _credential_line(line: str) -> bool:
     if any(rx.search(line) for rx in _LITERAL_CREDENTIAL_SHAPES):
         return True
     return _assignment_value_looks_like_a_credential(line)
+
+
+#: A PLAIN PASSWORD written into a skill so the agent can sign in [2026-12-04]. Geordie's field
+#: note (30 Nov 2026) found exactly this at more than one organisation, on the second line of a
+#: skill, and the 16-character floor above let every one through: a person's password is short.
+#: Narrow on purpose, because the wide rule cried wolf (64 of 64 on the first corpus):
+#:   * password words only (`password`, `passwd`, `pwd`, `passphrase`), never `key` or `token`;
+#:   * written as an assignment (`:` or `=`) or as "password is <value>";
+#:   * the value is one token of 6 to 64 characters that mixes a letter with a digit or a symbol;
+#:   * the placeholder check runs first, and a value that is code (a call, a variable, an
+#:     attribute, an environment read) is not a password.
+#: STATED LIMIT: a password that is a plain word in one case (`correcthorse`) still passes: on a
+#: line of prose it cannot be told from the word after "password:".
+_PASSWORD_ASSIGNMENT_RX = re.compile(
+    r"(?i)\b(?:[\w.-]+[_.\-])?(?:password|passwd|pwd|passphrase)[\"'`*]*\s*"
+    r"(?:[:=]|\bis\b:?)[\s\"'`*]*(\S+)")
+_PASSWORD_VALUE_IS_CODE_RX = re.compile(
+    r"[()\[\]{}<>$%|\\]|^(?:os|process|env|self|this|args|opts|config|settings|req|request|"
+    r"user|form|input|data|params|props|state|ctx|secrets?|vault)\b[._\[]|[A-Za-z_]\.[A-Za-z_]"
+    r"|^(?:true|false|none|null|undefined|str|string|text|required|optional|hidden|masked)\W*$",
+    re.IGNORECASE)
+
+
+def _plain_password_value(line: str) -> "str | None":
+    """The password a line writes out in plain text, or None. See _PASSWORD_ASSIGNMENT_RX."""
+    m = _PASSWORD_ASSIGNMENT_RX.search(line)
+    if not m:
+        return None
+    value = m.group(1).strip("\"'`*,;")
+    value = value[:-1] if value.endswith(".") else value        # the sentence's full stop
+    # The placeholder check reads the VALUE: the line-level one treats "the" anywhere in a
+    # sentence as a placeholder, and "the password is Winter#24" is a sentence.
+    if _PLACEHOLDER_VALUE_RX.search(value):
+        return None
+    if not 6 <= len(value) <= 64 or _PASSWORD_VALUE_IS_CODE_RX.search(value):
+        return None
+    has_letter = any(c.isalpha() for c in value)
+    has_other = any(c.isdigit() for c in value) or any(not c.isalnum() and c not in "_-" for c in value)
+    return value if has_letter and has_other else None
 
 
 #: Long base64 runs get decoded and re-scanned — the classic carrier for a hidden curl|bash
@@ -648,6 +693,15 @@ def detect_skill_content(text: str, origin: str) -> list[Finding]:
                 out.append(Finding(tool=origin, kind="skill:secret-hardcoded",
                                    evidence=f"{prefix}{(redact(line) or '').strip()[:120]}"))
                 break  # evidence is REDACTED and one line is enough — never republish a secret
+            password = _plain_password_value(line)
+            if password:
+                # The value is cut out BEFORE the redactor runs: a short password is below the
+                # length the redactor masks, and a finding must never republish it.
+                # Only the words BEFORE the value are shown, with the value's place marked.
+                before = redact(line[:line.index(password)]) or ""
+                out.append(Finding(tool=origin, kind="skill:secret-hardcoded",
+                                   evidence=f"{prefix}{before.strip()[-100:]} [password]"))
+                break
     return out
 
 

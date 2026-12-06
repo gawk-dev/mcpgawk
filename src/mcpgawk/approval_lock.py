@@ -379,6 +379,36 @@ def read_passphrase(prompt: str) -> str:
         return getpass.getpass(prompt, stream=tty)
 
 
+#: A locked machine, in an account that has no approval key. Facts only: what a second account
+#: should be able to do here is not decided. FOUNDER 6 Dec 2026: no claim about where the lock was
+#: set (a deleted key file reads the same).
+NO_KEY_HERE = ("refusing — this machine is locked, and this account has no approval key ({path} "
+               "does not exist), so nothing can be approved from this account. Nothing was "
+               "approved, and no passphrase was asked for.")
+
+
+#: The same fact for a screen the person reads (status, `approve --list`, `approvals status`).
+#: The guard's own words (guard_hook.LOCKED_HUMAN_NO_KEY), and like them: no remedy, no command.
+NO_KEY_WORDS = "this account has no approval key, so nothing can be approved from this account"
+
+
+def no_key_here(store_path: "str | os.PathLike[str] | None" = None) -> bool:
+    """True ONLY when this machine is LOCKED and this account's approval key file is known not to
+    exist: one stat of `key_path`, and only "no such file" counts (guard_hook._no_key_here's rule,
+    which the hook keeps its own copy of because it cannot import this package's history). A
+    permission error, an odd path or any other failure is False: a screen never says "no key"
+    without knowing. One check for every screen that would otherwise tell the person to approve."""
+    try:
+        if read_anchor().status != "trusted":
+            return False
+        os.stat(key_path(str(store_path) if store_path is not None else None))
+    except FileNotFoundError:
+        return True
+    except Exception:                               # noqa: BLE001 - not known is not "absent"
+        return False
+    return False
+
+
 def signer_for(store_path: str | None) -> "tuple[Signer | None, list[str], bool]":
     """What an approving command needs before it moves anything: (signer, lines to say, refused).
 
@@ -392,6 +422,12 @@ def signer_for(store_path: str | None) -> "tuple[Signer | None, list[str], bool]
                    f"treated as NOT locked.")
     if anchor.status != "trusted":
         return None, say, False
+    # ASK FOR NOTHING THIS ACCOUNT CANNOT USE. The anchor is machine-wide; the key it trusts is in
+    # the home of the account that locked the machine. In a second account (measured 5 Dec 2026)
+    # the prompt took a passphrase and then failed on "[Errno 2] No such file", which reads like a
+    # wrong passphrase. Say what is true before any prompt.
+    if not key_path(store_path).exists():
+        return None, say + [NO_KEY_HERE.format(path=key_path(store_path))], True
     try:
         passphrase = read_passphrase("Approval passphrase (never give it to an agent): ")
     except NoTerminal:

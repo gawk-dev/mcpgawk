@@ -136,7 +136,7 @@ def hook_health_by_client() -> dict[str, str]:
 
 def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors: int,
              approved: int, by_name: int = 0, error: str | None = None,
-             copy: str | None = None, org_untrusted: str | None = None,
+             copy: str | None = None, org_untrusted: str | None = None, no_key: bool = False,
              builtins: bool = False) -> str:
     """What a running guard hook DOES with this agent's MCP calls, in the hook's own terms.
 
@@ -181,12 +181,24 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
              if by_name else "")
     held = ("every call to an MCP server is blocked"
             + (" (Claude Desktop's own tools are not)" if builtins else ""))
+    # LOCKED, AND THIS ACCOUNT HAS NO APPROVAL KEY (approval_lock.no_key_here): "approve one in
+    # your own terminal" is false here, `approve` can only refuse. The guard's own fact
+    # (guard_hook.LOCKED_HUMAN_NO_KEY), and like it no remedy and no command.
+    no_key = bool(no_key) and mode == "locked"
+    if no_key:
+        from .approval_lock import NO_KEY_WORDS
+    if servers == 0 and connectors and no_key:
+        return ("hook running; a call to a claude.ai connector is blocked; this machine is locked "
+                "and " + NO_KEY_WORDS + named)
     if servers == 0 and connectors:
         return ("hook running; a call to a claude.ai connector is blocked until you allow that "
                 "connector by name in your own terminal (its tools are then not checked)" + named)
     if servers == 0:
         return "hook running; no MCP server is configured for this agent yet" + named
     if approved == 0:
+        if no_key:
+            return ("hook running; this machine is locked and no server has an approval signed "
+                    f"with the approval passphrase, so {held}; " + NO_KEY_WORDS + named)
         if mode == "locked":
             return ("hook running; this machine is locked and no server has an approval signed "
                     f"with your passphrase, so {held} until you approve one in your own "
@@ -213,7 +225,7 @@ def hook_words(client: str, *, servers: int, connectors: int, facts: dict,
                     approved=(approved or 0) if usable is None else usable,
                     by_name=facts.get("name_only_total") or 0, error=facts.get("facts_error"),
                     copy=facts.get("copy_problem"), org_untrusted=facts.get("org_untrusted"),
-                    builtins=client == "claude-code")
+                    builtins=client == "claude-code", no_key=bool(facts.get("no_key")))
 
 
 def runtime_facts(store: dict | None, covered: "Iterable[str]" = (),
@@ -239,7 +251,7 @@ def runtime_facts(store: dict | None, covered: "Iterable[str]" = (),
     covered = list(covered)
     facts: dict = {"machine_mode": None, "machine_mode_why": None, "name_only_total": 0,
                    "usable_total": 0, "facts_error": None, "copy_problem": None,
-                   "org_untrusted": None}
+                   "org_untrusted": None, "no_key": False}
     try:
         from . import guard_hook
         mode, why = guard_hook._machine_mode_detail()
@@ -266,18 +278,19 @@ def runtime_facts(store: dict | None, covered: "Iterable[str]" = (),
         # server (NOT_APPROVED_PERSON["copy"]). Asked through the hook's reader, never re-derived.
         _rec, note, _refuse, _others = guard_hook._lookup("mcpgawk-status-probe", hook_path)
         facts["copy_problem"] = guard_hook._unreadable_cause(note)
+        if mode == "locked":
+            # Whether THIS account can approve at all: the key beside the store the hook reads.
+            from . import approval_lock as al
+            facts["no_key"] = al.no_key_here(hook_path)
         if store is None:
             return facts
-        by_name = history.name_only_approvals(store)
+        # The names the hook accepts: on a locked machine, only a signature this lock's key
+        # verifies (history.name_only_in_force, the rule every listing reads).
+        by_name, _not_in_force = history.name_only_in_force(store)
         if mode == "locked":
             # A VALID signature, not "not listed by needs_signature": that lists only entries with
             # an approved record, so a first sighting (refused when locked) slipped through it.
-            from . import approval_lock as al
             usable = [k for k in covered if history.signature_state(store, k) == "valid"]
-            pub = al.trusted_public_key()
-            by_name = {n: v for n, v in by_name.items()
-                       if pub and al.verify(pub, al.name_only_payload(n, v.get("approved_at")),
-                                            v.get("sig"))}
         else:
             usable = [k for k in covered
                       if history.baseline_origin(store, k) in history.VOUCHED_ORIGINS]
@@ -381,7 +394,7 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            machine_mode: str | None = None, machine_mode_why: str | None = None,
            name_only_total: int = 0, usable_total: int | None = None,
            facts_error: str | None = None, copy_problem: str | None = None,
-           org_untrusted: str | None = None,
+           org_untrusted: str | None = None, no_key: bool = False,
            gateway: dict | None = None, monitor: dict | None = None) -> str:
     """The whole picture, ordered by what the reader must act on.
 
@@ -458,7 +471,7 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                                       "usable_total": usable_total,
                                       "name_only_total": name_only_total,
                                       "facts_error": facts_error, "copy_problem": copy_problem,
-                                      "org_untrusted": org_untrusted})
+                                      "org_untrusted": org_untrusted, "no_key": no_key})
             out.append(f"      {name:<{width}}  ON   {words}")
         elif client in HOOK_CAPABLE and health == "broken" and (hook_problems or {}).get(
                 f"{client}:stale"):

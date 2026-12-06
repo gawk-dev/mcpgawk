@@ -60,6 +60,26 @@ def hook_timeout_value(adapter) -> int:
 
 #: Only MCP tools. A guard that matched `*` would run on every Bash and Edit call for nothing.
 MCP_MATCHER = "mcp__.*"
+#: CLAUDE CODE ONLY: MCP tool calls, plus the two tools that bring a skill an MCP server delivers
+#: into the session (`Skill`, and `ReadMcpResourceTool` for its files; measured 2026-12-04 on
+#: 2.1.336). The hook lets every `Skill` call that is not a served, changed skill straight
+#: through. The other agents keep MCP_MATCHER: they have no such tools.
+CLAUDE_MATCHER = "mcp__.*|Skill|ReadMcpResourceTool"
+
+
+def _old_claude_matcher_groups(settings: Any) -> list[dict[str, Any]]:
+    """The PreToolUse groups that hold ONLY our entry and still carry the matcher written before
+    served skills were covered. A group shared with someone else's hook is left alone: widening
+    its matcher would run their hook on calls they never asked for."""
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    groups = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    out = []
+    for group in groups if isinstance(groups, list) else ():
+        entries = group.get("hooks") if isinstance(group, dict) else None
+        if (isinstance(entries, list) and entries and group.get("matcher") == MCP_MATCHER
+                and all(isinstance(h, dict) and _is_ours(h) for h in entries)):
+            out.append(group)
+    return out
 
 CLAUDE_USER_SETTINGS = Path.home() / ".claude" / "settings.json"
 
@@ -425,13 +445,19 @@ def install(path: Path | None = None, *, python: str | None = None) -> str:
     if already and python is None:
         cmds = _our_commands(settings)
         if cmds and all(_still_runs(c) for c in cmds):
-            if not _stale(settings, "claude"):
+            narrow = _old_claude_matcher_groups(settings)
+            if not _stale(settings, "claude") and not narrow:
                 return (f"mcpgawk guard already installed in {target} — left where it is."
                         f"\n  (`mcpgawk guard uninstall` first if you want it moved to this "
                         f"environment)")
             # Runs, but its launcher or knob is not this mode's: rewrite it IN PLACE, each entry
             # keeping its own interpreter and script.
-            _rewrite_in_place(settings, "claude", HOOK_TIMEOUT_S)
+            if _stale(settings, "claude"):
+                _rewrite_in_place(settings, "claude", HOOK_TIMEOUT_S)
+            # ...or it was installed before served skills were covered: the same entry, the
+            # wider matcher. Never a second entry.
+            for group in narrow:
+                group["matcher"] = CLAUDE_MATCHER
             backup = _backup(target)
             _atomic_write(target, settings)
             return (f"mcpgawk guard updated in place in {target}"
@@ -458,7 +484,7 @@ def install(path: Path | None = None, *, python: str | None = None) -> str:
             cleaned.append({**group, "hooks": entries} if removed else group)
 
     cleaned.append({
-        "matcher": MCP_MATCHER,
+        "matcher": CLAUDE_MATCHER,
         "hooks": [build_entry("claude", python or sys.executable,
                               script or str(hook_script_path()), install_mode(),
                               timeout=HOOK_TIMEOUT_S, nested=True)],
@@ -540,7 +566,10 @@ def status(path: Path | None = None) -> str:
     dead = [c for c in cmds if not _still_runs(c)]
     healthy = bool(cmds) and not dead
     lines = [f"mcpgawk guard: {'INSTALLED' if healthy else 'INSTALLED but BROKEN'} in {target}",
-             f"  matcher: {MCP_MATCHER} (MCP tool calls only)",
+             (f"  matcher: {MCP_MATCHER} (MCP tool calls only; skills a server delivers are "
+              f"not covered until `mcpgawk guard install` is run again)"
+              if _old_claude_matcher_groups(settings) else
+              f"  matcher: {CLAUDE_MATCHER} (MCP tool calls, and skills an MCP server delivers)"),
              f"  timeout: {HOOK_TIMEOUT_S}s"]
     for cmd in cmds:
         broken = cmd in dead
@@ -578,6 +607,24 @@ def _record_claude_protected() -> None:
             hook_watch.record_protected(adapter)
     except Exception:                              # noqa: BLE001 - the install itself succeeded
         pass
+
+
+def _wrap_hint() -> str | None:
+    """One line for `guard install` when the command it names would wrap something, or None.
+
+    `guard install` never edits a server entry: that is `mcpgawk wrap`, and the person's own
+    choice. It says what the hook alone does and names the command. The home read is the one the
+    Claude Code settings live in, so a redirected install reads the redirected machine."""
+    try:
+        from . import protect
+        from . import wrap as _wrap
+        n = len(_wrap.wrappable(home=str(CLAUDE_USER_SETTINGS.parent.parent)))
+    except Exception:                              # noqa: BLE001 - the install itself succeeded
+        return None
+    if not n:
+        return None
+    return (f"  {n} local server{'' if n == 1 else 's'} {'is' if n == 1 else 'are'} not run "
+            f"through mcpgawk. `{_wrap.INSTALL_ALL}` does that. {protect.WRAP_NOT_ON_LINE}")
 
 
 def _rewrite_hooked_agents() -> list[str]:
@@ -723,6 +770,10 @@ def main(argv: list[str] | None = None) -> int:
                   + (" — a call to a server with no baseline on this machine is blocked."
                      if _strict_now() else ""))
             print("  Claude Code picks this up without a restart.")
+            if override is None:
+                hint = _wrap_hint()
+                if hint:
+                    print(hint)
             return 0
         if action == "uninstall":
             # A PERSON, NOT AN AGENT (review G12, 2026-11-12). Removing the guard turns every later

@@ -11,7 +11,9 @@ ever uploaded.
 Coverage honesty (stated here once, surfaced by the CLI):
   * COVERED, signal-grade: suspicious download URLs (shorteners / raw IPs / file hosts /
     executable downloads, ≈E005), fetch-and-execute incl. base64-hidden (≈E006 subset),
-    hardcoded secrets with redacted evidence (≈W008), credential-emission instructions (≈W007),
+    hardcoded secrets with redacted evidence (≈W008), including a PLAIN PASSWORD written as
+    `password: <value>` or "the password is <value>" (2026-12-04; a one-word, one-case password
+    still passes, stated in signals.py), credential-emission instructions (≈W007),
     runtime instruction fetch (≈W012), missing/unparseable SKILL.md (≈W014), plus every existing
     text detector: hidden Unicode (≈W021), hidden markup, reader-directed injection (≈E004
     signal-grade), secret-exfil directives.

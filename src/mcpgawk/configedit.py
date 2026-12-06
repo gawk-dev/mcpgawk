@@ -322,8 +322,12 @@ def _targets(doc: Any, server: str, action: str) -> list[tuple[str, ...]]:
     touches LOCAL (stdio) entries only; unwrap touches only entries mcpgawk wrapped."""
     trails = _walk_entries(doc, server)
     if action == "wrap":
+        # An entry already wrapped is not a target either: one file can hold the same name wrapped
+        # in one project and not in another, and that state used to refuse the whole file as
+        # "already", leaving the second entry launched directly (found with `wrap --install --all`).
         return [t for t in trails
-                if isinstance(_at(doc, t).get("command"), str) and _at(doc, t).get("command")]
+                if isinstance(_at(doc, t).get("command"), str) and _at(doc, t).get("command")
+                and not is_wrapped(_at(doc, t))]
     if action == "unwrap":
         return [t for t in trails if is_wrapped(_at(doc, t))]
     return trails
@@ -342,6 +346,9 @@ def _plan_entry(path: Path, server: str, action: str,
         return edit
     trails = _targets(doc, server, action)
     if not trails:
+        if action == "wrap" and any(is_wrapped(_at(doc, t)) for t in _walk_entries(doc, server)):
+            edit.reason = f"{server} in {path.name} is already launched through mcpgawk"
+            return edit
         edit.reason = (f"{server} in {path.name} has no local (stdio) entry to wrap — a remote "
                        f"entry is not wrapped this way" if action == "wrap"
                        else f"{server} in {path.name} is not launched through mcpgawk")

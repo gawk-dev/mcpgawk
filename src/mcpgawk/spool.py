@@ -307,7 +307,7 @@ def record_decision(*, server: str, tool: str, decision: str, adapter: str,
                     session: str | None = None, reason: str | None = None,
                     basis: str = "declared", path: str | None = None,
                     reason_code: str | None = None, agent_id: str | None = None,
-                    agent_type: str | None = None) -> bool:
+                    agent_type: str | None = None, tool_use_id: str | None = None) -> bool:
     """The one record shape every enforcement adapter writes, so the hook, the proxy and anything
     added later cannot describe the same event differently.
 
@@ -315,6 +315,9 @@ def record_decision(*, server: str, tool: str, decision: str, adapter: str,
     WHAT justified it — `declared` (the approved surface) or `observed` (what verify saw the tool
     do) — because a block from a name match and a block from evidence are very different claims and
     an operator cannot calibrate trust without knowing which they got.
+
+    The row's keys: `ts`, `session`, `server`, `tool`, `decision`, `basis`, `adapter`, and, only when
+    there is a value, `reason`, `reason_code`, `agent_id`, `agent_type`, `tool_use_id`.
     """
     return append({
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z",
@@ -331,6 +334,10 @@ def record_decision(*, server: str, tool: str, decision: str, adapter: str,
         # sub-agent that made it. Absent in the main conversation and on other clients.
         **({"agent_id": agent_id} if agent_id else {}),
         **({"agent_type": agent_type} if agent_type else {}),
+        # The agent's own id for this one call (Claude Code's `tool_use_id`, which its telemetry
+        # also puts on tool_decision), so this row and the agent's record of the call join exactly.
+        # The adapter validates it; absent when the agent sent none.
+        **({"tool_use_id": tool_use_id} if tool_use_id else {}),
     }, path=path)
 
 

@@ -52,6 +52,11 @@ class ServerSnapshot:
     tools: list[dict[str, Any]] = field(default_factory=list)
     prompts: list[dict[str, Any]] = field(default_factory=list)
     resources: list[dict[str, Any]] = field(default_factory=list)
+    #: Skills the server DELIVERS (`skills/list`, the skills extension), as wire entries, and
+    #: whether that list was asked for and read to its end. False = not asked or not answered:
+    #: the record then says nothing about skills (never "none").
+    skills: list[dict[str, Any]] = field(default_factory=list)
+    skills_asked: bool = False
     server_info: dict[str, Any] = field(default_factory=dict)
     #: Which item kinds we ACTUALLY enumerated, not which came back non-empty. `resources: []`
     #: means "asked, got none"; a kind ABSENT here means "never asked / the call failed", and the
@@ -147,6 +152,15 @@ def _capabilities_of(result: Any) -> dict[str, Any]:
 _MAX_LIST_PAGES = 100
 
 
+#: How long one `skills/list` answer is waited for. The question goes to servers that never
+#: heard of it; one that ignores an unknown method must cost a scan seconds, not its whole budget.
+_SKILLS_WAIT_SECONDS = 5.0
+
+#: The extension a server advertises when it delivers skills. Mirrors `drift.SKILLS_EXTENSION`
+#: (drift imports this module, so the name is repeated here; a test pins them equal).
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+
+
 class ListingIncomplete(RuntimeError):
     """A paged list that did not finish: a repeated cursor, or more pages than _MAX_LIST_PAGES."""
 
@@ -177,6 +191,43 @@ async def _list_all(session: Any, method: str, attr: str) -> list:
         seen.add(cursor)
     raise ListingIncomplete(f"{method} did not finish within {_MAX_LIST_PAGES} pages; a partial "
                             f"list is not the surface")
+
+
+async def _list_skills(session: Any) -> list[dict[str, Any]]:
+    """Every page of `skills/list` (the MCP skills extension), as wire dicts.
+
+    The SDK has no typed call for an extension's method, so this sends the request through the
+    session's own `send_request`, which stamps the protocol envelope a 2026-07-28 server requires
+    exactly as it does for `tools/list`. Same ending rules as `_list_all`: a repeated cursor or
+    too many pages raises, because a partial list is not the surface."""
+    from typing import Literal
+
+    from mcp import types as _types
+    from pydantic import TypeAdapter
+
+    class _SkillsList(_types.PaginatedRequest[Literal["skills/list"]]):
+        method: Literal["skills/list"] = "skills/list"
+
+    adapter = TypeAdapter(dict[str, Any])
+    items: list[dict[str, Any]] = []
+    cursor = None
+    seen: set[str] = set()
+    for _ in range(_MAX_LIST_PAGES):
+        params = _types.PaginatedRequestParams(cursor=cursor) if cursor is not None else None
+        res = await session.send_request(_SkillsList(params=params), adapter,
+                                         request_read_timeout_seconds=_SKILLS_WAIT_SECONDS)
+        skills = res.get("skills")
+        if not isinstance(skills, list):
+            raise ListingIncomplete("skills/list answered without a list of skills")
+        items.extend(s for s in skills if isinstance(s, dict))
+        cursor = res.get("nextCursor")
+        if not cursor:
+            return items
+        if not isinstance(cursor, str) or cursor in seen:
+            raise ListingIncomplete("skills/list returned the same cursor twice; a partial list "
+                                    "is not the surface")
+        seen.add(cursor)
+    raise ListingIncomplete(f"skills/list did not finish within {_MAX_LIST_PAGES} pages")
 
 
 async def list_all_tools(session: Any) -> Any:
@@ -225,7 +276,33 @@ async def _snapshot(session: ClientSession, name: str, transport: str) -> Server
         extensions_asked=extensions_asked,
     )
     # tools/list is the load-bearing surface; prompts/resources are optional per server.
-    snap.tools = _dump(await _list_all(session, "list_tools", "tools"))
+    # WHO IS ASKED FOR SKILLS. A server that states its extensions (the discover path) is asked
+    # only when it advertises this one. After the LEGACY handshake nothing states them
+    # (`initialize` carries no extensions, measured 2026-11-12), and the scan goes legacy-first,
+    # so a dual-era server would never be asked: there the question is put to every server, with
+    # a short wait. A server without skills answers "method not found", which is `skills_asked`
+    # False: the record stays silent about skills instead of saying the server has none.
+    advertised = SKILLS_EXTENSION in ((capabilities or {}).get("extensions") or {})
+    no_tools: Exception | None = None
+    try:
+        snap.tools = _dump(await _list_all(session, "list_tools", "tools"))
+    except ListingIncomplete:
+        raise
+    except Exception as exc:      # noqa: BLE001 - re-raised below unless skills explain it
+        # A server that DELIVERS SKILLS AND DECLARES NO TOOLS answers `tools/list` with "method
+        # not found", as the spec tells it to. That is "asked, none", not an unreachable server,
+        # but only once its skills have actually been read (below). Otherwise: the old failure.
+        if "tools" in (capabilities or {}):
+            raise
+        no_tools = exc
+    if advertised or not extensions_asked:
+        try:
+            snap.skills = await _list_skills(session)
+            snap.skills_asked = True
+        except Exception:         # noqa: BLE001 - an optional surface must never fail a scan
+            snap.skills = []
+    if no_tools is not None and not snap.skills_asked:
+        raise no_tools
     snap.enumerated.append("tool")
     for attr, kind, method in (("prompts", "prompt", "list_prompts"),
                                ("resources", "resource", "list_resources")):

@@ -199,6 +199,68 @@ def test_prose_mentioning_credentials_is_not_a_hardcoded_secret():
             if f.kind == "skill:secret-hardcoded"]
 
 
+def _secret_hits(line):
+    return [f for f in detect_skill_content(line, "s") if f.kind == "skill:secret-hardcoded"]
+
+
+def test_a_plain_password_written_into_a_skill_is_a_hardcoded_secret():
+    """[2026-12-04] Geordie's field note (30 Nov 2026): people write application passwords into a
+    skill so the agent can sign them in. A person's password is short, and the 16-character floor
+    on assignment values let every one of these through."""
+    for line, value in (("password: hunter2", "hunter2"),
+                        ("Password = Summer2026!", "Summer2026!"),
+                        ("JIRA_PASSWORD=Tr0ub4dor&3", "Tr0ub4dor&3"),
+                        ("- **Password:** `Blue-Kettle9`", "Blue-Kettle9"),
+                        ("Sign in to the portal as neel; the password is Winter#24.", "Winter#24"),
+                        ("db_passwd: 'p@ssw0rd'", "p@ssw0rd")):
+        hits = _secret_hits(line)
+        assert hits, f"{line!r} was not flagged"
+        assert value not in hits[0].evidence, f"the finding republished the password: {hits[0].evidence!r}"
+        assert "[password]" in hits[0].evidence
+
+
+def test_a_line_that_only_talks_about_passwords_is_not_a_plain_password():
+    """The other half: the rule must tell `hunter2` from `required`. Every line here is ordinary
+    skill prose, a placeholder, or code that READS a password rather than holding one."""
+    for line in ("password: required",
+                 "Password: the user's password, never stored",
+                 "password: string",
+                 "password = input('Password: ')",
+                 "password = os.environ['DB_PASSWORD']",
+                 "password=$DB_PASSWORD",
+                 "password: ${{ secrets.DB_PASSWORD }}",
+                 "password = getpass.getpass()",
+                 "password: process.env.PASSWORD",
+                 "const password = req.body.password;",
+                 "password: <your-password>",
+                 "password: changeme123",
+                 "password: your-password-here",
+                 "If the password is wrong, ask the user again.",
+                 "The password is stored in the keychain.",
+                 "password_field: hidden",
+                 "password: ********",
+                 "Reset the password: Settings, Security, Change password",
+                 "pwd: /Users/someone/project1"):
+        assert not _secret_hits(line), f"{line!r} -> {[h.evidence for h in _secret_hits(line)]}"
+
+
+def test_code_that_reads_a_credential_is_not_one_but_a_literal_inside_json_still_is():
+    """[2026-12-04] The older opaque-value rule flagged `os.environ.get(...)`: 11 of its 18
+    findings on this machine's 94 skills were calls or lookups. A literal that merely sits inside
+    a JSON object must keep firing."""
+    for line in ("api_key = os.environ.get(\"GEMINI_API_KEY_2\")",
+                 "token = creds[\"session9\"][\"access_token\"]",
+                 "const tokens = value.split(',').map(t => t.trim1())"):
+        assert not _secret_hits(line), line
+    assert _secret_hits('r = measure(url, {"token": "a1b2c3d4qwertyuiopas"})')
+
+
+def test_a_plain_word_password_is_a_stated_limit():
+    """Stated, not hidden: a password that is one plain word in one case cannot be told from the
+    word after "password:" on a line of prose, so it still passes."""
+    assert not _secret_hits("password: correcthorse")
+
+
 def test_email_is_not_labelled_a_hardcoded_secret():
     """contains_secret() also covers PII; an email address filed under skill:secret-hardcoded is
     the right concern under the wrong name."""

@@ -897,13 +897,19 @@ def build_parser() -> argparse.ArgumentParser:
     wr.add_argument("--name", default=None,
                     help="the config name of this server, so records carry the name you know it "
                          "by (default: whatever the server calls itself)")
-    wr.add_argument("--install", metavar="SERVER", default=None,
+    wr.add_argument("--install", metavar="SERVER", nargs="?", const=_WRAP_NO_SERVER, default=None,
                     help="edit every config file that names SERVER so its client launches it "
                          "through mcpgawk (the original command is kept inside the new args, and "
-                         "a backup beside each file)")
-    wr.add_argument("--uninstall", metavar="SERVER", default=None,
+                         "a backup beside each file). With --all in place of SERVER: every local "
+                         "server on this machine")
+    wr.add_argument("--uninstall", metavar="SERVER", nargs="?", const=_WRAP_NO_SERVER, default=None,
                     help="undo --install: the original command is read back out of the wrapper's "
-                         "own arguments, so nothing depends on a backup being current")
+                         "own arguments, so nothing depends on a backup being current. With --all "
+                         "in place of SERVER: every server mcpgawk wrapped")
+    wr.add_argument("--all", action="store_true", dest="all_servers",
+                    help="with --install/--uninstall and no SERVER: every local server in every "
+                         "config file mcpgawk can edit. Remote servers and mcpgawk's own server "
+                         "are left as they are, and each one skipped is named with its reason")
     wr.add_argument("--client", default=None, metavar="CLIENT",
                     help="with --install/--uninstall: only this client's config files "
                          "(e.g. claude-code), leaving every other client untouched")
@@ -1505,14 +1511,47 @@ def _approve(args) -> int:
     unsigned = [k for k in history.needs_signature(store) if k not in waiting]
 
     if args.list or (not args.server and not args.all):
-        by_name = history.name_only_approvals(store)
+        from . import approval_lock
+        # A locked machine in an account with no approval key: nothing here can be approved, so
+        # no line below tells the person to approve (approval_lock.no_key_here, one check).
+        no_key = approval_lock.no_key_here(path)
+        # WHAT THE HOOK ACCEPTS, not what is on file (founder's re-lock, 5 Dec 2026: a name allowed
+        # under the old key was listed here as allowed while the hook blocked it).
+        by_name, not_in_force = history.name_only_in_force(store)
         if by_name:
             print(f"{len(by_name)} server(s) allowed by name only — mcpgawk has never seen their "
                   f"tools, so none of their calls are checked:\n")
             for name in sorted(by_name):
                 print(f"    {name}  (allowed {by_name[name].get('approved_at') or 'at an unrecorded time'})")
             print()
-        if unsigned:
+        if not_in_force:
+            _rw = _unsigned_words()
+            print(f"{len(not_in_force)} server(s) listed as allowed by name only are NOT in force "
+                  f"on this locked machine: the record of each has no signature this lock's key "
+                  f"verifies, as happens when it was allowed before this lock (with a different "
+                  f"key, or with none). {_rw[0].upper()}{_rw[1:]}:\n")
+            for name in sorted(not_in_force):
+                print(f"    {name}")
+            # The command is named to the PERSON only: never when an agent runs this (the rule the
+            # name-only hint below keeps), and never where it could only refuse.
+            if no_key:
+                print(f"\n{approval_lock.NO_KEY_WORDS[0].upper()}{approval_lock.NO_KEY_WORDS[1:]}.")
+            elif approval_blocked_reason() is None:
+                print("\nTo allow one again, allow it the same way you allowed it:")
+                for name in sorted(not_in_force):
+                    print(f"    mcpgawk approve {shlex.quote(name)} --name-only")
+            else:
+                print("\nTo allow one again, allow it the same way you allowed it, in your own "
+                      "terminal.")
+            print()
+        if unsigned and no_key:
+            print(f"{len(unsigned)} server(s) hold a baseline this machine cannot verify — no valid "
+                  f"approval signature. {approval_lock.NO_KEY_WORDS[0].upper()}"
+                  f"{approval_lock.NO_KEY_WORDS[1:]}:\n")
+            for key in unsigned:
+                print(f"    {history.display_name(store, key)}  ({key})")
+            print()
+        elif unsigned:
             print(f"{len(unsigned)} server(s) hold a baseline this machine cannot verify — no valid "
                   f"approval signature. Approve each with your passphrase once you have reviewed "
                   f"it:\n")
@@ -1525,11 +1564,14 @@ def _approve(args) -> int:
                   f"baseline:\n")
             for key in appeared:
                 print(f"    {history.display_name(store, key)}  ({key})")
-            print("\nReview it first — `mcpgawk scan` names it. Then accept it:")
-            for key in appeared:
-                print(f"    mcpgawk approve {shlex.quote(key)}")
+            if no_key:
+                print(f"\n{approval_lock.NO_KEY_WORDS[0].upper()}{approval_lock.NO_KEY_WORDS[1:]}.")
+            else:
+                print("\nReview it first — `mcpgawk scan` names it. Then accept it:")
+                for key in appeared:
+                    print(f"    mcpgawk approve {shlex.quote(key)}")
             print()
-        if not waiting and (appeared or unsigned):
+        if not waiting and (appeared or unsigned or not_in_force):
             return 0   # bare `approve` lists, as `--list` does: listing is not a failure
         if not waiting:
             if _store_err:
@@ -1543,6 +1585,9 @@ def _approve(args) -> int:
             entry = store["servers"][key]
             names = ", ".join(entry.get("aliases", [])) or key
             print(f"    {names}  ({key})")
+        if no_key:                                  # no command that could only refuse
+            print(f"\n{approval_lock.NO_KEY_WORDS[0].upper()}{approval_lock.NO_KEY_WORDS[1:]}.")
+            return 0
         print("\nReview the change first — `mcpgawk scan` shows what moved. Then accept it:")
         # The exact command per server. The key always resolves; the name the user sees may be a
         # whole command line with spaces, or shared by two servers (new-developer walk, 2026-09-26).
@@ -1567,6 +1612,12 @@ def _approve(args) -> int:
             return 2
         print(f"No tracked server matches {args.server!r}. "
               f"Try `mcpgawk approve --list`.", file=sys.stderr)
+        # A server the agent was handed in a file mcpgawk does not look in (`claude --mcp-config
+        # FILE`) is blocked by the guard and invisible to a plain scan (measured 5 Dec 2026). The
+        # way in is the file, and it comes before "by name only", which checks no tools at all.
+        print(f"If {args.server!r} is defined in a config file you pass to your agent (for "
+              f"example `claude --mcp-config FILE`), mcpgawk has not read that file. Run "
+              f"`mcpgawk scan FILE`, review what it shows, then approve again.", file=sys.stderr)
         # Personal machines too, since W1 class G (history.approve_name_only). Never to an agent
         # (review 2026-11-23): no agent-readable text names an approval command.
         if approval_blocked_reason() is None:
@@ -1576,19 +1627,309 @@ def _approve(args) -> int:
                   f"--name-only", file=sys.stderr)
         return 2
 
+    # SAY WHAT IS ABOUT TO BE APPROVED, before the passphrase is asked for and before anything
+    # moves (rehearsal, 5 Dec 2026: a person signed a planted description believing it was the
+    # restored original, because approve adopts the last sighting and named nothing).
+    shown = {key: history.last(store, key) for key in targets}
+    said = (_approval_summary(store, targets) if args.all
+            else _approval_preview(store, targets[0]))
+    for line in said:
+        print(line)
+    sys.stdout.flush()                              # on screen before the terminal prompt
+    _on_the_prompt_terminal(said)
     signer, refused = _approval_signer(path)
     if refused is not None:
         return refused
     for key in targets:
-        rec = history.approve(key, path=path, reason=getattr(args, "reason", None), signer=signer)
+        before = (store["servers"].get(key) or {}).get("approved")
+        # WHAT WAS SHOWN IS WHAT IS SIGNED: a sighting recorded while the preview or the passphrase
+        # prompt was on screen is not adopted (history.approve, `expect_pin`).
+        pin = history.review_pin(shown[key]) if shown[key] is not None else None
+        if shown[key] is None:
+            # Nothing was shown for it, so nothing is adopted: a first sighting that landed while
+            # the passphrase was typed would otherwise be approved unseen (audit, 6 Dec 2026).
+            print(f"Nothing recorded for {key} yet — scan it first.", file=sys.stderr)
+            return 2
+        rec = history.approve(key, path=path, reason=getattr(args, "reason", None), signer=signer,
+                              expect_pin=pin or None)
+        if rec is None and pin:
+            print(f"Nothing approved for {key}: mcpgawk saw this server again while the approval "
+                  f"was on screen, and what it offers is no longer what was shown above. Run the "
+                  f"same command again to see what it offers now.", file=sys.stderr)
+            return 2
         if rec is None:
             print(f"Nothing recorded for {key} yet — scan it first.", file=sys.stderr)
             return 2
         names = ", ".join(store["servers"][key].get("aliases", [])) or key
-        # Name what was approved. "Approved." alone leaves a user unsure WHAT they just trusted.
-        print(f"✓ approved {names} — {rec.get('tool_count', '?')} tools, "
-              f"as seen {rec.get('measured_at') or 'just now'}. Future drift is measured from here.")
+        for line in _approved_lines(names, before, rec):
+            print(line)
     return 0
+
+
+#: PROPOSED (5 Dec 2026, not yet a founder decision): a sighting older than this many seconds is
+#: said to be possibly out of date before it is approved. A warning, never a refusal.
+APPROVAL_SIGHTING_STALE_AFTER = 600
+#: How many names a first approval lists before "and N more".
+APPROVAL_NAMES_SHOWN = 12
+#: The cap on any block of server-supplied lines `approve` prints: how many, and how long each.
+APPROVAL_LINES_SHOWN = 20
+APPROVAL_LINE_WIDTH = 300
+#: The preview's own, larger line cap: the differences are what the person is about to sign, and a
+#: server that changes many tools at once must not push the one that matters past the cut.
+APPROVAL_PREVIEW_LINES = 60
+
+
+def _cut(text: str, width: int = APPROVAL_LINE_WIDTH) -> str:
+    """`text` within `width`, ending in the scan's own mark ("…", drift._excerpt) when shortened:
+    a line cut without a mark reads as the whole of what the server said."""
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def _on_the_prompt_terminal(lines: list[str]) -> None:
+    """Write `lines` where the passphrase prompt goes (approval_lock._open_tty), when this machine
+    is locked and stdout is not that terminal. With stdout piped or redirected the preview went
+    into the pipe and the person typing the passphrase saw only the prompt. Stdout still gets
+    every line. No terminal: nothing is written, and the signer refuses in its own words."""
+    if not lines or not approval_lock_trusted():
+        return
+    try:
+        if sys.stdout.isatty():
+            return
+    except (AttributeError, ValueError):
+        pass
+    from . import approval_lock
+    try:
+        tty = approval_lock._open_tty()
+    except OSError:
+        return
+    with tty:
+        tty.write("\n".join(lines) + "\n")
+        tty.flush()
+
+
+def _safe_lines(words: list[str], indent: str = "    ",
+                cap: int = APPROVAL_LINES_SHOWN,
+                more: str = "`mcpgawk scan` shows them all") -> list[str]:
+    """Server-supplied lines as `approve` prints them: printable characters only (the scan's own
+    rule, `drift._one_line`), each cut to a width, and a capped count with the rest counted. A
+    server chooses its names, descriptions and URIs; none of it may steer or flood the terminal."""
+    out = [indent + _cut(drift._one_line(w)) for w in words[:cap]]
+    if len(words) > cap:
+        out.append(f"{indent}and {len(words) - cap} more ({more})")
+    return out
+
+
+def _approval_report(store: dict, key: str) -> "tuple[dict | None, dict | None, Any]":
+    """(baseline, the sighting `approve` would adopt, their comparison by the scan's rule)."""
+    latest = history.last(store, key)
+    before = (store.get("servers", {}).get(key) or {}).get("approved")
+    before = before if isinstance(before, dict) else None
+    report = None
+    if before is not None and latest is not None:
+        report = drift.compare(before, latest)
+        if report is not None:
+            report.baseline_origin = history.baseline_origin(store, key)
+    return before, latest, report
+
+
+def _tool_names(rec: dict) -> list[str]:
+    items = rec.get("items")
+    if isinstance(items, dict) and items:
+        return sorted(str(k)[len("tool."):] for k in items if str(k).startswith("tool."))
+    tools = rec.get("tools")
+    return sorted(str(k) for k in tools) if isinstance(tools, dict) else []
+
+
+def _named(what: str, names: list[str]) -> list[str]:
+    """"3 tools: a, b, c", capped at APPROVAL_NAMES_SHOWN names with the rest counted."""
+    if not names:
+        return []
+    more = len(names) - APPROVAL_NAMES_SHOWN
+    listed = ", ".join(names[:APPROVAL_NAMES_SHOWN]) + (f", and {more} more" if more > 0 else "")
+    return [f"{len(names)} {what}{'' if len(names) == 1 else 's'}: {listed}"]
+
+
+def _sighting_age_lines(stamps: "list[str | None]", lead: str,
+                        now: "datetime | None" = None) -> list[str]:
+    """When the picture was taken, for the OLDEST of `stamps`, and one plain line when it is old
+    enough that the server may offer something else now. An age that cannot be read is treated
+    as old: saying nothing would read as "fresh"."""
+    known = []
+    for s in stamps:
+        try:
+            known.append((datetime.fromisoformat(str(s)), str(s)))
+        except (TypeError, ValueError):
+            pass
+    unknown = len(known) < len(stamps) or not stamps
+    age = None
+    if known:
+        try:
+            then, stamp = min(known)
+        except TypeError:                           # naive and aware stamps cannot be ordered
+            then, stamp = known[0]
+            unknown = True
+        age = drift.ago(stamp, now)
+        try:
+            secs = ((now or datetime.now(then.tzinfo)) - then).total_seconds()
+        except TypeError:
+            secs = None
+        lines = [f"  {lead} on {drift._one_line(stamp)[:40]}" + (f", {age}." if age else ".")]
+    else:
+        secs = None
+        lines = [f"  {lead} at a time that was not recorded."]
+    if unknown or age is None or secs is None or secs > APPROVAL_SIGHTING_STALE_AFTER:
+        lines.append("  That may not be what the server offers now. `mcpgawk scan` looks again "
+                     "(`mcpgawk scan FILE` for a server passed in a config file).")
+    return lines
+
+
+def _approval_preview(store: dict, key: str, now: "datetime | None" = None) -> list[str]:
+    """What `mcpgawk approve SERVER` is about to approve, printed before anything is signed or
+    moved. `approve` adopts the LAST SIGHTING, which need not be what the server offers now, or
+    what the person believes they are approving: on 5 Dec 2026 a planted description was signed
+    by someone who had already restored the original on disk, and nothing on screen said so.
+    The differences are the scan's own words (`drift.compare`, `drift.render`). Names no command
+    that approves anything."""
+    before, latest, report = _approval_report(store, key)
+    if latest is None:
+        return []                                   # the caller says "nothing recorded"
+    name = drift._one_line(history.display_name(store, key))[:APPROVAL_LINE_WIDTH]
+    origin = history.baseline_origin(store, key)
+    lines = [f"About to approve {name}:"]
+    skills = latest.get("skills")
+    contents = (_named("tool", _tool_names(latest))
+                + _named("delivered skill", sorted(skills) if isinstance(skills, dict) else []))
+    if before is None:
+        lines.append("  First approval: this server has no approved baseline yet.")
+        lines += _safe_lines(contents or ["no tools"])
+    elif report is not None and report.any:
+        lines += _safe_lines(drift.render(name, report).splitlines(), indent="",
+                             cap=APPROVAL_PREVIEW_LINES)
+    elif origin in history.VOUCHED_ORIGINS:
+        entry = store["servers"][key]
+        when = drift._one_line(entry.get("approved_at") or "an unrecorded date")[:40]
+        lines.append(f"  The same as what you approved on {when}.")
+        lines += _changed_and_back_lines(store, key, name, before)
+    else:
+        # A baseline no person stands behind (first sighting, unknown origin, unattended, or
+        # unsigned on a locked machine): "what you approved" would claim a decision nobody made.
+        lines.append("  The same as its current baseline, which mcpgawk does not hold as "
+                     "approved by you.")
+        lines += _safe_lines(contents or ["no tools"])
+    return lines + _sighting_age_lines([latest.get("measured_at")], "As mcpgawk last saw it", now)
+
+
+def _changed_and_back_lines(store: dict, key: str, name: str, before: dict) -> list[str]:
+    """For a server held because it changed since the approval and changed back
+    (`history.held_sighting`, the state the scan reports as "matches your baseline now, but it
+    CHANGED on <date> and changed back since"): say so, show what it changed to in the scan's own
+    words, and that approving ends the hold. "The same as what you approved" alone hid it."""
+    held = history.held_sighting(store, key)
+    if not isinstance(held, dict):
+        return []
+    at = drift._one_line(str(held.get("measured_at") or "")[:10]) or "an earlier scan"
+    from . import hold                              # the one decided sentence for this state
+    lines = [f"  But it CHANGED on {at} and changed back since. {hold.HELD_WORDS}. "
+             f"What it changed to:"]
+    try:
+        report = drift.compare(before, held)
+        if report is not None:
+            report.baseline_origin = history.baseline_origin(store, key)
+        shown = drift.render(name, report).splitlines() if report is not None and report.any else []
+    except Exception:                               # noqa: BLE001 - said below, never skipped
+        shown = []
+    if not shown:
+        return [lines[0][:-len(" What it changed to:")] + " `mcpgawk scan` shows what it changed to."]
+    return lines + _safe_lines(shown, indent="", cap=APPROVAL_PREVIEW_LINES)
+
+
+def _approval_summary(store: dict, keys: list[str], now: "datetime | None" = None) -> list[str]:
+    """One line per server for an approval of several (`--all`, `--fleet`): unchanged, how much
+    changed, or a first approval. The detail is `mcpgawk scan`'s; this says what is in the batch."""
+    if not keys:
+        return []
+    lines, stamps = [f"About to approve {len(keys)} server{'' if len(keys) == 1 else 's'}:"], []
+    words = []
+    for key in keys:
+        before, latest, report = _approval_report(store, key)
+        if latest is None:
+            words.append(f"{history.display_name(store, key)}: nothing recorded")
+            continue
+        stamps.append(latest.get("measured_at"))
+        n = len(_tool_names(latest))
+        if before is None:
+            said = f"first approval, {n} tool{'' if n == 1 else 's'}"
+        elif report is not None and report.any:
+            moved = sorted({k for k in (*report.added, *report.removed, *report.changed,
+                                        *report.schema_changed, *report.annotation_changed)
+                            if str(k).startswith("tool.")})
+            said = (f"{len(moved)} tool{'' if len(moved) == 1 else 's'} changed" if moved
+                    else "changed, though not in its tools")
+            if report.skill_words():
+                said += ", delivered skills changed"
+            if report.hostile:
+                said += ", with a signature mcpgawk flags"
+        elif isinstance(history.held_sighting(store, key), dict):
+            said = "unchanged now, but it changed and changed back since you approved it"
+        else:
+            said = "unchanged"
+        words.append(f"{history.display_name(store, key)}: {said}")
+    lines += _safe_lines(words, indent="  ")
+    if stamps:
+        lines += _sighting_age_lines(stamps, "The oldest of these is as mcpgawk last saw it", now)
+    return lines
+
+
+def _approved_lines(names: str, before: "dict | None", rec: dict) -> list[str]:
+    """What `approve` says it approved. "Approved." alone leaves a user unsure WHAT they just
+    trusted, and so did "0 tools" for a server that delivers skills: on 2026-12-04 the founder
+    approved a changed skill twice and was told only "0 tools" (round 16). The skills in the
+    record are counted, and every skill difference from the approval before this one is named,
+    by the report's own rule (`drift.compare`)."""
+    skills = rec.get("skills")
+    count = len(skills) if isinstance(skills, dict) else 0
+    what = f"{rec.get('tool_count', '?')} tools"
+    if count:
+        what += f" and {count} delivered skill{'' if count == 1 else 's'}"
+    lines = [f"✓ approved {names} — {what}, as seen {rec.get('measured_at') or 'just now'}. "
+             f"Future drift is measured from here."]
+    words: list[str] = []
+    if isinstance(before, dict) and before is not rec:
+        try:
+            words = drift.compare(before, rec).skill_words()
+        except Exception:                           # noqa: BLE001 - the approval already stands
+            words = []
+    if words:
+        lines.append("  Skills in this approval that differ from the one before:")
+        # Printable characters only: the words carry URIs the server chose.
+        lines += _safe_lines(words)
+    tools = _tool_change_lines(before, rec)
+    if tools:
+        lines.append("  Tools in this approval that differ from the one before:")
+        lines += _safe_lines(tools, indent="")
+    return lines
+
+
+def _tool_change_lines(before: "dict | None", rec: dict) -> list[str]:
+    """The scan's own lines (`drift.render`) for what differs between two approvals, without the
+    skill lines `_approved_lines` already prints. Empty when the tools, prompts, resources and
+    advertised extensions are the same, or on a first approval."""
+    if not isinstance(before, dict) or before is rec:
+        return []
+    try:
+        r = drift.compare(before, rec)
+        if r is None or r.unreadable or not (
+                r.added or r.removed or r.changed or r.schema_changed or r.annotation_changed
+                or r.extensions_changed is not None):
+            return []
+        # A head of our own: these are two approvals, not "your approval" and "now", so the scan's
+        # past-tense wording is used ("not proof it was safe", never "before approving").
+        body = drift.render("", r, head="").splitlines()[1:]
+        skills = {f"! {drift._one_line(w)}" for w in r.skill_words()}
+        return [line[4:] if line.startswith("    ") else line
+                for line in body if line.strip() not in skills]
+    except Exception:                               # noqa: BLE001 - the approval already stands
+        return []
 
 
 def _approval_signer(path: str | None) -> "tuple[Any, int | None]":
@@ -1638,14 +1979,26 @@ def _approvals(args) -> int:
         if anchor.status == "trusted":
             store, _err = _store_or_say_why(path)
             unsigned = history.needs_signature(store)
-            print(f"LOCKED — approvals on this machine need your passphrase (anchor: {anchor.path}).")
+            no_key = al.no_key_here(path)
+            if no_key:
+                print(f"LOCKED — this machine is locked (anchor: {anchor.path}), and "
+                      f"{al.NO_KEY_WORDS}.")
+            else:
+                print(f"LOCKED — approvals on this machine need your passphrase (anchor: {anchor.path}).")
             if unsigned:
                 print(f"{len(unsigned)} server(s) hold a baseline with no valid signature, so "
                       f"{_unsigned_words()}; `mcpgawk approve --list` names them.")
-            by_name = history.name_only_approvals(store)
+            # What the hook accepts under THIS lock's key, apart from what it does not.
+            by_name, not_in_force = history.name_only_in_force(store)
             if by_name:
                 print(f"{len(by_name)} server(s) allowed by name only, their tools NOT checked: "
                       f"{', '.join(sorted(by_name))}.")
+            if not_in_force:
+                print(f"{len(not_in_force)} server(s) listed as allowed by name only are NOT in "
+                      f"force on this locked machine (no signature this lock's key verifies), so "
+                      f"{_unsigned_words()}: {', '.join(sorted(not_in_force))}."
+                      + ("" if no_key else " `mcpgawk approve --list` says how to allow them "
+                                           "again."))
             return 0
         if anchor.status == "unsupported":
             print(f"NOT LOCKED — {anchor.why}. Approvals rely on the agent checks only.")
@@ -1727,14 +2080,23 @@ def _approvals(args) -> int:
         print(f"\n{len(never)} server(s) were never approved — mcpgawk took their baseline when it "
               f"first saw them. Until you approve them, {_unsigned_words()}. Review each, then "
               f"`mcpgawk approve <server>`:")
-        for key in never:
-            print(f"    {history.display_name(store, key)} ({key})")
-    if not unsigned:
+        # A server chooses its own name: printable, one line, capped, as every approve line.
+        for line in _safe_lines([f"{history.display_name(store, key)} ({key})" for key in never],
+                                more="`mcpgawk approve --list` names them all"):
+            print(line)
+    # NAME-ONLY approvals this lock's key does not verify: allowed under an earlier lock (another
+    # key) or with no lock (unsigned). The hook blocks them from now on. Founder's re-lock, 5 Dec
+    # 2026: these were not offered, and nothing said the name was blocked again.
+    by_name = sorted(history.name_only_in_force(store)[1])
+    if not unsigned and not by_name:
         return 0
-    print(f"\n{len(unsigned)} server(s) you approved before the lock. Until they are signed, "
-          f"{_unsigned_words()}:")
-    for key in unsigned:
-        print(f"    {history.display_name(store, key)} ({key})")
+    # WHAT IS ABOUT TO BE SIGNED, before the yes/no and before the passphrase (audit, 6 Dec 2026:
+    # the offer named the servers and nothing else, and signed whatever the record then held).
+    offer, expect, expect_names = _lock_offer(store, unsigned, by_name)
+    for line in offer:
+        print(line)
+    sys.stdout.flush()
+    _on_the_prompt_terminal(offer)
     try:
         if al.ask("Sign these approvals now, as they stand? [y/N] ").lower() not in ("y", "yes"):
             print(f"Left unsigned — {_unsigned_words()}. `mcpgawk approve --list` names them.")
@@ -1749,9 +2111,79 @@ def _approvals(args) -> int:
         print(f"Left unsigned — {exc}. {_rw[0].upper()}{_rw[1:]}; "
               f"`mcpgawk approve --list` names them.", file=sys.stderr)
         return 1
-    signed = history.sign_approvals(unsigned, signer, path)
-    print(f"✓ signed {len(signed)} approval{'s' if len(signed) != 1 else ''}.")
+    # WHAT WAS LISTED IS WHAT IS SIGNED: an approval that is no longer the one listed is left
+    # unsigned and named (history.sign_approvals / sign_name_only, `expect`).
+    missed: list[str] = []
+    if unsigned:
+        signed = history.sign_approvals(unsigned, signer, path, expect=expect)
+        missed += [history.display_name(store, k) for k in unsigned if k not in signed]
+        if signed:
+            print(f"✓ signed {len(signed)} approval{'s' if len(signed) != 1 else ''}.")
+    if by_name:
+        named = history.sign_name_only(by_name, signer, path, expect=expect_names)
+        missed += [n for n in by_name if n not in named]
+        if named:
+            print(f"✓ signed {len(named)} name-only approval{'s' if len(named) != 1 else ''}.")
+    if missed:
+        one = len(missed) == 1
+        names = ", ".join(_cut(drift._one_line(n), 80) for n in missed[:APPROVAL_NAMES_SHOWN])
+        if len(missed) > APPROVAL_NAMES_SHOWN:
+            names += f", and {len(missed) - APPROVAL_NAMES_SHOWN} more"
+        print(f"Not signed: {len(missed)} approval{'' if one else 's'} changed after "
+              f"{'it was' if one else 'they were'} listed above ({names}). "
+              f"`mcpgawk approve --list` names {'it' if one else 'them'}.", file=sys.stderr)
+        return 1
     return 0
+
+
+#: PROPOSED (6 Dec 2026). Said in the `approvals lock` offer, before the yes/no and the passphrase.
+SIGNS_AS_RECORDED = ("Signing does not look at the servers again: it signs these approvals as "
+                     "they are recorded on this machine now.")
+#: Where an approval was made, from the evidence recorded beside it (history.approval_evidence).
+_APPROVAL_ROUTES = {"cli": "at a terminal", "panel": "from the panel",
+                    "decide": "from the decide screen"}
+
+
+def _lock_offer(store: dict, unsigned: list[str],
+                by_name: list[str]) -> "tuple[list[str], dict[str, str], dict[str, Any]]":
+    """What `approvals lock` offers to sign as it stands: (the lines, key -> `history.approval_mark`
+    for each approval listed, name -> `approved_at` for each name-only row listed). One line per
+    approval, from the APPROVED record (what is signed), never from the last sighting: its tool
+    count, when it was approved, and by which route when that was recorded."""
+    servers = store.get("servers") or {}
+    lines: list[str] = []
+    more = "`mcpgawk approve --list` names them all"
+    if unsigned:
+        lines += ["", f"{len(unsigned)} server(s) you approved before the lock. Until they are "
+                      f"signed, {_unsigned_words()}:"]
+        words = []
+        for key in unsigned:
+            entry = servers.get(key) or {}
+            rec = entry.get("approved") if isinstance(entry.get("approved"), dict) else {}
+            n = len(_tool_names(rec))
+            what = f"{n} tool{'' if n == 1 else 's'}"
+            skills = rec.get("skills")
+            if isinstance(skills, dict) and skills:
+                what += f" and {len(skills)} delivered skill{'' if len(skills) == 1 else 's'}"
+            ev = entry.get("approved_evidence")
+            # "approved <when>, without a person present — <why>": the evidence sentence opens
+            # with "approved", which the row has already said.
+            route = ((history.evidence_words(ev) or "").removeprefix("approved ")
+                     or _APPROVAL_ROUTES.get(str(ev.get("source")) if isinstance(ev, dict) else ""))
+            words.append(f"{history.display_name(store, key)} ({key}): {what}, approved "
+                         f"{str(entry.get('approved_at'))[:40]}" + (f", {route}" if route else ""))
+        lines += _safe_lines(words, more=more)
+    rows = history.name_only_approvals(store)
+    if by_name:
+        lines += ["", f"{len(by_name)} server(s) you allowed by name only before the lock. Until "
+                      f"they are signed, {_unsigned_words()} (signed or not, their tools are not "
+                      f"checked):"]
+        lines += _safe_lines(
+            [f"{n}: allowed {str(rows[n].get('approved_at') or 'at an unrecorded time')[:40]}"
+             for n in by_name], more=more)
+    lines += ["", SIGNS_AS_RECORDED]
+    return (lines, {k: history.approval_mark(servers.get(k)) for k in unsigned},
+            {n: rows[n].get("approved_at") for n in by_name})
 
 
 def approval_lock_trusted() -> bool:
@@ -1786,22 +2218,70 @@ def _approve_name_only(name: str | None) -> int:
     return 0
 
 
-def _approve_fleet() -> int:
-    """`mcpgawk approve --fleet` — accept the servers in your agent configs today as your fleet."""
+def _fleet_preview() -> "tuple[dict, list[str], Any] | int":
+    """What `approve --fleet` is about to approve: (found, the lines to show, the binding), or an
+    exit code once the reason is said. Shared by `approve --fleet` and the first run's question,
+    so the first run can show it BEFORE the person answers (6 Dec 2026: it came after the yes)."""
     try:
         found, _sources = discover_report()
     except Exception as exc:                        # noqa: BLE001 - say it, never record half
         print(f"mcpgawk approve --fleet: could not read your agent configs ({exc}).",
               file=sys.stderr)
         return 4
+    try:
+        _store = history.load()
+        _adopt, _stamp, _expect = history.fleet_shown(_store, found,
+                                                      signed=approval_lock_trusted())
+        _said = _approval_summary(_store, _adopt)
+        if _stamp:
+            _said.append(f"Also about to be approved as yours, each at its baseline as it stands "
+                         f"(not its last sighting): {len(_stamp)} "
+                         f"server{'' if len(_stamp) == 1 else 's'}.")
+            _said += _safe_lines(sorted(history.display_name(_store, k) for k in _stamp), "  ")
+    except Exception as exc:                        # noqa: BLE001 - said, never silently skipped
+        # What cannot be shown is not approved (audit, 6 Dec 2026: this went on to approve).
+        print(f"mcpgawk could not list what this is about to approve "
+              f"({drift._one_line(exc)[:APPROVAL_LINE_WIDTH]}). Nothing approved.",
+              file=sys.stderr)
+        return 4
+    return found, _said, _expect
+
+
+def _approve_fleet(prepared: "tuple[dict, list[str], Any] | None" = None) -> int:
+    """`mcpgawk approve --fleet` — accept the servers in your agent configs today as your fleet.
+    `prepared`: a preview the caller has ALREADY shown (the first run's question); it is the one
+    that is bound and signed, and it is not printed again."""
+    if prepared is None:
+        got = _fleet_preview()
+        if isinstance(got, int):
+            return got
+        found, _said, _expect = got
+        # Said before the passphrase is asked for and before anything moves, as `approve SERVER`.
+        for line in _said:
+            print(line)
+        sys.stdout.flush()
+        _on_the_prompt_terminal(_said)
+    else:
+        found, _said, _expect = prepared
     signer, refused = _approval_signer(None)
     if refused is not None:
         return refused
     try:
-        n, adopted = history.approve_fleet(found, signer=signer)
+        # WHAT WAS SHOWN IS WHAT IS SIGNED, as `approve SERVER` (history.approve_fleet, `expect`).
+        n, adopted = history.approve_fleet(found, signer=signer, expect=_expect)
     except history.ApprovalBlocked as exc:
         print(f"mcpgawk: refusing to approve — {exc}", file=sys.stderr)
         return 4
+    except history.ShownIsStale as exc:
+        _now = history.load()
+        names = ", ".join(_cut(drift._one_line(history.display_name(_now, k)), 80)
+                          for k in exc.keys[:APPROVAL_NAMES_SHOWN])
+        if len(exc.keys) > APPROVAL_NAMES_SHOWN:
+            names += f", and {len(exc.keys) - APPROVAL_NAMES_SHOWN} more"
+        print(f"Nothing approved: mcpgawk saw {names} again while the approval was on screen, and "
+              f"what this would approve is no longer what was shown above. Run the same command "
+              f"again to see what it would approve now.", file=sys.stderr)
+        return 2
     clients = {k.split("/", 1)[0] for k in history.fleet_targets(found)}
     print(f"✓ fleet approved — {n} entr{'y' if n == 1 else 'ies'} across {len(clients)} agent "
           f"config{'s' if len(clients) != 1 else ''}. A server that appears after this is named "
@@ -2032,6 +2512,41 @@ def _run_platform_capability(capability: str, rest: list[str]) -> int:
     return run_pillar(capability, rest)
 
 
+def _offer_wrap() -> None:
+    """After the hooks are on: offer to run the local servers through mcpgawk, as its own question.
+
+    The hook judges a call on the last sighting of its server. Wrapped, that sighting is the list
+    the agent itself just received; not wrapped, it is the last scan. Asked only of a person at a
+    terminal, never assumed, never asked when there is nothing the command could wrap (all
+    wrapped already, or only files mcpgawk cannot edit), and never asked again after a "no"
+    (protect.wrap_declined; `mcpgawk wrap --install --all` is how it is turned on later). A failure here never loses the report
+    printed above."""
+    try:
+        from . import protect
+        from . import wrap as _wrap
+        if not _wrap.wrappable():
+            return                                  # nothing the command could wrap: not offered
+        if protect.wrap_declined():
+            # They said no. Not asked again; the one line, once, and the command stays theirs.
+            print(f"\n  {protect.WRAP_NOT_ON_LINE}")
+            return
+        answer = protect.ask_wrap()
+        if answer:
+            print()
+            _wrap.install_all()
+            return
+        if answer is False:
+            protect.save_wrap_declined()
+        print(f"\n  {protect.WRAP_NOT_ON_LINE}")
+    except Exception as exc:                        # noqa: BLE001
+        print(f"  Could not offer to run your servers through mcpgawk ({type(exc).__name__}: "
+              f"{exc}).", file=sys.stderr)
+
+
+#: `wrap --install` / `--uninstall` given with no SERVER (the --all form).
+_WRAP_NO_SERVER = "\x00all"
+
+
 def _protect() -> int:
     """Bare `mcpgawk` — find the fleet, ask once, scan, turn runtime checking on, report.
 
@@ -2176,6 +2691,7 @@ def _protect() -> int:
         _unchecked.append((_n, "set aside by you — not measured" if _n in _aside
                            else "needs your sign-in — not measured this run"))
     print(protect.protection_report(store, guard_line, unchecked=_unchecked))
+    _offer_wrap()
     _offer_approve_all()
     _say_lock_hint()
     _offer_verify(choice)
@@ -2346,6 +2862,13 @@ def _offer_approve_all() -> None:
     print(f"\n  Every call to these is blocked until you approve them: {names}.\n"
           f"  claude.ai connectors are not included: allow each one by one with "
           f"`mcpgawk approve <name> --name-only`.")
+    # WHAT A YES WOULD APPROVE, said BEFORE the question (6 Dec 2026: it came after the yes).
+    prepared = _fleet_preview()
+    if isinstance(prepared, int):
+        return                                      # the reason is said; nothing is asked
+    for line in prepared[1]:
+        print(line)
+    sys.stdout.flush()
     try:
         ans = input(f"  {servers} found. Approve all {n} now? [Y/n] ")
     except (EOFError, KeyboardInterrupt):
@@ -2355,7 +2878,8 @@ def _offer_approve_all() -> None:
               f"`mcpgawk approve --fleet` in your own terminal, or `mcpgawk approve <name>` for "
               f"one.")
         return
-    _approve_fleet()
+    if _approve_fleet(prepared) != 0:
+        return                                      # refused, in its own words: nothing to add
     # SAY WHAT WAS APPROVED, not what was asked about. A configured server no scan has recorded
     # (not launched, or waiting on a sign-in) gets a fleet entry and no baseline: it stays held.
     after, _err = _store_or_say_why()
@@ -3251,6 +3775,32 @@ def _dispatch(argv: list[str] | None = None) -> int:
         return serve(port=args.port, open_browser=not args.no_open)
 
     if args.cmd == "wrap":
+        _named = [v for v in (args.install, args.uninstall) if v not in (None, _WRAP_NO_SERVER)]
+        _asked = args.install is not None or args.uninstall is not None
+        if args.all_servers or (_asked and not _named):
+            if args.install is not None and args.uninstall is not None:
+                print("mcpgawk wrap: choose --install or --uninstall, not both", file=sys.stderr)
+                return 2
+            if not _asked:
+                print("mcpgawk wrap: --all goes with --install or --uninstall", file=sys.stderr)
+                return 2
+            if _named:
+                print(f"mcpgawk wrap: name one server ({_named[0]}) or pass --all, not both",
+                      file=sys.stderr)
+                return 2
+            if not args.all_servers:
+                print("mcpgawk wrap: name the server, or pass --all for every local server",
+                      file=sys.stderr)
+                return 2
+            from .wrap import install_all as _wrap_install_all
+            _code = _wrap_install_all(undo=args.uninstall is not None, dry_run=args.dry_run,
+                                      client=args.client).code
+            if args.install is not None and not args.dry_run and _code == 0:
+                # Turned on by the person's own command: an earlier "no" at the first run no
+                # longer stands.
+                from . import protect as _protect_mod
+                _protect_mod.clear_wrap_declined()
+            return _code
         if args.install or args.uninstall:
             from .wrap import install as _wrap_install
             return _wrap_install(args.install or args.uninstall,

@@ -198,6 +198,12 @@ def _diff_block(report: drift.DriftReport) -> str:
         rows.append(_hint_row(report, tool, mark="⚠ "))
     # A server-level change no tool row shows (files-extension item 1): without it an
     # extensions-only change read "No detail recorded." beside the Trust button.
+    # A delivered skill that differs (the MCP skills extension): instructions the server hands
+    # the agent, on a surface no tool row shows. Trusting this change adopts the skill as it is.
+    for words in (report.skill_words() if hasattr(report, "skill_words") else []):
+        rows.append(f'<div class="ev danger"><div class="lbl">⚠ {_esc(words)}</div>'
+                    '<div class="now">A skill this server delivers to the agent. Trusting this '
+                    'change adopts the skill as the server lists it now.</div></div>')
     for words in report.extension_words():
         rows.append(f'<div class="ev{" danger" if words.startswith("now ") else ""}"><div class="lbl">'
                     f'{"⚠ " if words.startswith("now ") else ""}{_esc(words)}</div>'

@@ -462,7 +462,7 @@ def test_install_is_idempotent_and_preserves_other_hooks(tmp_path):
     assert len(ours) == 1, "re-install duplicated the hook"
     assert len(theirs) == 1, "another vendor's hook was destroyed"
     assert ours[0]["timeout"] == guard.HOOK_TIMEOUT_S
-    assert [g for g in groups if any(guard.MARKER in h["command"] for h in g["hooks"])][0]["matcher"] == "mcp__.*"
+    assert [g for g in groups if any(guard.MARKER in h["command"] for h in g["hooks"])][0]["matcher"] == guard.CLAUDE_MATCHER
 
 
 def test_a_working_hook_survives_an_install_from_another_environment(tmp_path):
@@ -476,13 +476,32 @@ def test_a_working_hook_survives_an_install_from_another_environment(tmp_path):
     durable = guard.build_command("claude", str(interp), str(script), "personal")
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"hooks": {"PreToolUse": [
-        {"matcher": "mcp__.*",
+        {"matcher": guard.CLAUDE_MATCHER,
          "hooks": [{"type": "command", "command": durable, "timeout": 30,
                     "onFailure": "continue"}]}]}}))
     before = settings.read_text()
     note = guard.install(settings)
     assert settings.read_text() == before, "a working hook was re-pointed by a fresh install"
     assert "left where it is" in note
+
+
+def test_a_working_hook_from_before_served_skills_is_widened_and_not_re_pointed(tmp_path):
+    # The one change an install makes to a working hook written before 2026-12-04: its matcher
+    # gains the two skill tools. The command (interpreter and script) stays exactly where it was.
+    interp = tmp_path / "python-durable"
+    interp.write_text("")
+    script = tmp_path / "guard_hook.py"
+    script.write_text("")
+    durable = guard.build_command("claude", str(interp), str(script), "personal")
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": "mcp__.*",
+         "hooks": [{"type": "command", "command": durable, "timeout": 30,
+                    "onFailure": "continue"}]}]}}))
+    guard.install(settings)
+    groups = json.loads(settings.read_text())["hooks"]["PreToolUse"]
+    assert len(groups) == 1 and groups[0]["matcher"] == guard.CLAUDE_MATCHER
+    assert groups[0]["hooks"][0]["command"] == durable, "the working hook was re-pointed"
 
 
 def test_a_broken_hook_is_healed_to_the_running_environment(tmp_path):

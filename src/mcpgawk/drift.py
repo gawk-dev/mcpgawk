@@ -43,6 +43,52 @@ def _tool_hashes(snap: ServerSnapshot) -> dict[str, str]:
 ITEM_KINDS = ("tool", "prompt", "resource")
 
 
+#: The MCP extension a server advertises when it delivers skills (2026-07-28 revision).
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+
+#: Which RULE wrote a record's `skills` map. 1 = `_skill_records` below. Two records are compared
+#: on skills only when both carry this stamp: a map from another rule is not a changed skill.
+SKILLS_BASIS = 1
+
+
+def _skill_records(snap: ServerSnapshot) -> dict[str, dict[str, Any]]:
+    """The skills a server DELIVERS (`skills/list`), keyed by the skill's URI. THE ONE RULE: wrap
+    and scan both hand the wire entries to this function, so they cannot disagree about a hash.
+
+    Per skill: `name` and `description` from the frontmatter (the words the model reads when it
+    chooses a skill), `frontmatter` = a hash of the whole frontmatter, and `files` = the server's
+    own manifest, `{uri: {"digest", "size"}}`, or the string "dynamic" when the server states no
+    manifest. A digest is the SERVER's statement about its bytes (`sha256:<hex>`): equal digests
+    mean the server says nothing changed, not that mcpgawk read the bytes. A skill is a separate
+    surface from tools: nothing here enters `pin`, `tools` or `items`, so no approval made before
+    this field existed moves because of it."""
+    out: dict[str, dict[str, Any]] = {}
+    for entry in getattr(snap, "skills", None) or ():
+        if not isinstance(entry, dict) or not isinstance(entry.get("uri"), str):
+            continue
+        fm = entry.get("frontmatter") if isinstance(entry.get("frontmatter"), dict) else {}
+        res = entry.get("resources")
+        files: Any = "dynamic"
+        if isinstance(res, list):
+            files = {}
+            for r in res:
+                if isinstance(r, dict) and isinstance(r.get("uri"), str):
+                    size = r.get("size")
+                    files[r["uri"][:500]] = {
+                        "digest": str(r.get("digest") or "")[:200],
+                        "size": size if isinstance(size, int) and not isinstance(size, bool) else None}
+        uri, n = entry["uri"][:500], 1
+        while (uri if n == 1 else f"{uri}#{n}") in out:      # a repeated URI keeps its own key
+            n += 1
+        out[uri if n == 1 else f"{uri}#{n}"] = {
+            "name": str(fm.get("name") or "")[:200],
+            "description": (redact(str(fm.get("description") or "")) or "")[:MAX_TEXT],
+            "frontmatter": _hash(_canonical(fm)),
+            "files": files,
+        }
+    return out
+
+
 def _item_hashes(snap: ServerSnapshot) -> dict[str, str]:
     """`{type}.{name}` -> hash(description), across tools AND prompts AND resources.
 
@@ -476,6 +522,11 @@ def build_record(snap: ServerSnapshot, m: Measurement, measured_at: str | None =
         "params_basis": PARAMS_BASIS,      # which words `params` knows — see PARAMS_BASIS
         "items_basis": ITEMS_BASIS,        # how a REPEATED item name is keyed — see ITEMS_BASIS
         "annotations": _item_annotations(snap),
+        # DELIVERED SKILLS, only when this writer asked `skills/list` and got a complete answer.
+        # Absent = NOT ASKED (an older record, a server without the extension, a client that never
+        # listed them): never "none". An empty map = asked, the server delivers none.
+        **({"skills": _skill_records(snap), "skills_basis": SKILLS_BASIS}
+           if getattr(snap, "skills_asked", False) else {}),
     }
 
 
@@ -556,6 +607,13 @@ class DriftReport:
     #: (before, after) sorted extension identifiers a server ADVERTISES, when they differ. None when
     #: either record did not ask (`extensions` absent): unknown must never render as changed.
     extensions_changed: tuple[list[str], list[str]] | None = None
+    #: Delivered skills, compared only when BOTH records asked `skills/list` under one rule:
+    #: `{"added": [uri], "removed": [uri], "changed": {uri: [what changed]}}`. None = not compared
+    #: or nothing differs.
+    skills_changed: dict[str, Any] | None = None
+    #: Words for what could NOT be compared about skills (the baseline never looked at them, or a
+    #: skill states no manifest). Shown, never counted as a change: an unknown is not a fact.
+    skills_not_compared: list[str] = field(default_factory=list)
 
     def insertion(self, key: str) -> str | None:
         """What the new description GAINED, if the change was purely additive.
@@ -626,6 +684,7 @@ class DriftReport:
                                          or self.schema_changed or self.annotation_changed)
                 or self.transport_changed is not None
                 or self.extensions_changed is not None
+                or self.skills_changed is not None
                 or (self.protocol_changed is not None and not self.protocol_migration))
 
     def extensions_gained(self) -> list[str]:
@@ -640,6 +699,15 @@ class DriftReport:
         """["now advertises X", "no longer advertises Y"], the one phrasing every output uses."""
         return ([f"now advertises {x}" for x in self.extensions_gained()]
                 + [f"no longer advertises {x}" for x in self.extensions_lost()])
+
+    def skill_words(self) -> list[str]:
+        """One line per delivered skill that differs from the baseline: the one phrasing every
+        output uses. Names the skill by its URI, as the server lists it."""
+        sc = self.skills_changed or {}
+        return ([f"skill not yet approved: {u}" for u in sc.get("unapproved") or ()]
+                + [f"skill added: {u}" for u in sc.get("added") or ()]
+                + [f"skill removed: {u}" for u in sc.get("removed") or ()]
+                + [f"skill changed: {u} ({'; '.join(why)})" for u, why in (sc.get("changed") or {}).items()])
 
     def surface_changed(self) -> bool:
         """`any()` minus the login, transport and protocol arms — did the SERVER's TOOL SURFACE
@@ -963,6 +1031,91 @@ def _fingerprints(rec: dict[str, Any]) -> tuple[dict[str, str], bool]:
     return {f"tool.{n}": h for n, h in (rec.get("tools") or {}).items()}, True
 
 
+def _compare_skills(prev: dict[str, Any], curr: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    """(what changed, what could not be compared) between two records' delivered skills.
+
+    Two witnesses, as everywhere in this file: a skill is "added" or "removed" only when BOTH
+    records asked `skills/list` under the same rule. A baseline that never looked at skills cannot
+    say one is new, so that case is words in the second list and never a change."""
+    ps, cs = prev.get("skills"), curr.get("skills")
+    if not isinstance(cs, dict):
+        return None, []                      # this sighting did not ask: nothing to say either way
+    if not isinstance(ps, dict):
+        # The baseline never looked at skills, so nothing here is "added" or "changed". But
+        # nobody approved these skills either, and an unknown is not a pass: they are named as
+        # not yet approved (and the guard holds them) until the person approves this server.
+        return ({"added": [], "removed": [], "changed": {}, "unapproved": sorted(cs)}
+                if cs else None), []
+    if prev.get("skills_basis") != curr.get("skills_basis"):
+        return None, ["delivered skills were recorded under a different rule; not compared"]
+    added = sorted(u for u in cs if u not in ps)
+    removed = sorted(u for u in ps if u not in cs)
+    changed: dict[str, list[str]] = {}
+    unknown: list[str] = []
+    for uri in sorted(u for u in cs if u in ps):
+        a, b = ps[uri] if isinstance(ps[uri], dict) else {}, cs[uri] if isinstance(cs[uri], dict) else {}
+        why: list[str] = []
+        if a.get("frontmatter") != b.get("frontmatter"):
+            why.append("its name or description changed")
+        fa, fb = a.get("files"), b.get("files")
+        if isinstance(fa, dict) and isinstance(fb, dict):
+            new = sorted(f for f in fb if f not in fa)
+            gone = sorted(f for f in fa if f not in fb)
+            diff = sorted(f for f in fb if f in fa and fa[f] != fb[f])
+            why += [f"file changed: {f}" for f in diff]
+            why += [f"file added: {f}" for f in new]
+            why += [f"file removed: {f}" for f in gone]
+        elif isinstance(fa, dict) != isinstance(fb, dict):
+            why.append("the server no longer states its files" if isinstance(fa, dict)
+                       else "the server now states its files")
+        else:
+            unknown.append(f"skill {uri}: the server states no file list, so its content "
+                           f"cannot be compared")
+        if why:
+            changed[uri] = why
+    if not (added or removed or changed):
+        return None, unknown
+    return {"added": added, "removed": removed, "changed": changed}, unknown
+
+
+def skills_held(approved: dict[str, Any], last: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """For the guard: the delivered skills in the LAST SIGHTING that are not the ones approved.
+    `{skill uri: {"name", "why": [words], "files": [file uris]}}`, from `_compare_skills` (the one
+    rule), so the guard holds exactly what the report names: a changed skill and a skill that
+    appeared since approval, and every skill of a server whose approval never looked at skills
+    (nobody approved those). Empty when the last sighting did not ask, or the two records were
+    written under different rules. A removed skill is not here: there is nothing left to load."""
+    changed, _unknown = _compare_skills(approved, last)
+    if not changed:
+        return {}
+    now = last.get("skills") if isinstance(last.get("skills"), dict) else {}
+    was = approved.get("skills") if isinstance(approved.get("skills"), dict) else {}
+    out: dict[str, dict[str, Any]] = {}
+    why_of = {**{u: ["this server's skills were not part of what was approved"]
+                 for u in changed.get("unapproved") or ()},
+              **{u: ["it was not there when this server was approved"] for u in changed.get("added") or ()},
+              **(changed.get("changed") or {})}
+    for uri, why in why_of.items():
+        skill = now.get(uri) if isinstance(now.get(uri), dict) else {}
+        files: set[str] = {uri}
+        for rec in (skill, was.get(uri) if isinstance(was.get(uri), dict) else {}):
+            if isinstance(rec.get("files"), dict):
+                files.update(str(f) for f in rec["files"])
+        out[uri] = {"name": str(skill.get("name") or ""), "why": [str(w) for w in why][:8],
+                    "files": sorted(files)[:600]}
+    return out
+
+
+def skill_names(approved: dict[str, Any], last: dict[str, Any] | None) -> list[str]:
+    """Every delivered-skill URI either record holds, for the guard to tell "a skill of this
+    server I know and it is unchanged" from "a name I have never seen"."""
+    out: set[str] = set()
+    for rec in (approved, last or {}):
+        if isinstance(rec, dict) and isinstance(rec.get("skills"), dict):
+            out.update(str(u) for u in rec["skills"])
+    return sorted(out)
+
+
 def kinds_spoken_for(rec: dict[str, Any]) -> set[str] | None:
     """Which item kinds this record can vouch for, or None when it cannot say.
 
@@ -1158,8 +1311,12 @@ def compare(prev: dict[str, Any] | None, curr: dict[str, Any]) -> DriftReport | 
                           if isinstance(pe, list) and isinstance(ce, list) and sorted(pe) != sorted(ce)
                           else None)
 
+    skills_changed, skills_not_compared = _compare_skills(prev, curr)
+
     return _with_severity(DriftReport(
         login_changed=login_changed,
+        skills_changed=skills_changed,
+        skills_not_compared=skills_not_compared,
         pin_changed=pin_comparable and prev.get("pin") != curr.get("pin"),
         pin_not_compared=pin_not_compared,
         added=added, removed=removed, changed=changed,
@@ -1478,6 +1635,12 @@ def render(name: str, r: DriftReport, head: str | None = None) -> str:
         # URL named at call time). Shown the same way for an approval and a changelog: only the
         # discover path records it, so two writers cannot disagree about it.
         lines.append(f"        ! {words} (an MCP extension: an ability no tool definition shows)")
+    for words in r.skill_words():
+        # A skill is instructions the server hands the agent to follow: a changed one is the same
+        # event as a changed tool description, on a surface the tool list never shows.
+        lines.append(f"        ! {words}")
+    for words in r.skills_not_compared:
+        lines.append(f"        · {words}")
     if r.token_delta:
         lines.append(f"        Δ cost index: {r.token_delta:+d} tok")
     if r.login_changed and approval:

@@ -275,10 +275,25 @@ def needs_signature(store: dict[str, Any]) -> list[str]:
                   and signature_state(store, k) != "valid")
 
 
-def sign_approvals(keys: "list[str]", signer: Any, path: str | None = None) -> list[str]:
+def approval_mark(entry: Any) -> str:
+    """A digest of one server's approval as recorded: the whole approved record and when it was
+    approved. What `approvals lock` lists is bound to what it signs by this (`sign_approvals`,
+    `expect`). The whole record, not its pin: a record edited by hand may keep its pin."""
+    if not (isinstance(entry, dict) and isinstance(entry.get("approved"), dict)):
+        return ""
+    raw = json.dumps([entry["approved"], entry.get("approved_at")], sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def sign_approvals(keys: "list[str]", signer: Any, path: str | None = None, *,
+                   expect: "dict[str, str] | None" = None) -> list[str]:
     """Sign the CURRENT approved baseline of each key, moving nothing. Used once, by
     `approvals lock`, for approvals made before the lock: the person lists them and says yes.
-    Gated like every approval, because a signature is what a locked machine trusts."""
+    Gated like every approval, because a signature is what a locked machine trusts.
+
+    `expect` is key -> `approval_mark` as it was LISTED. An approval that is no longer that one
+    when the lock is taken here is not signed (6 Dec 2026: what was shown is what is signed, on
+    every path); the caller says which, from the keys missing in the return."""
     require_human_approval(signer=signer)
     path = path or default_path()
     signed: list[str] = []
@@ -287,6 +302,8 @@ def sign_approvals(keys: "list[str]", signer: Any, path: str | None = None) -> l
         for key in keys:
             entry = (store.get("servers") or {}).get(key)
             if not (isinstance(entry, dict) and isinstance(entry.get("approved"), dict)):
+                continue
+            if expect is not None and approval_mark(entry) != expect.get(key):
                 continue
             # A PERSON'S APPROVAL only. A first sighting has no approval to vouch for, and giving
             # it an `approved_at` here would turn it into "you approved it" with no decision made;
@@ -895,6 +912,22 @@ def _write_projection(store: dict[str, Any], path: str,
                         row["reverted"] = reverted
                 else:
                     row["seen_not_compared"] = drift.TOOLS_NOT_COMPARED.format(server=key)
+            # DELIVERED SKILLS (the MCP skills extension, slice D 2026-12-04). The hook cannot ask
+            # a server what it serves, so, as with `seen`, the last sighting stands in: the
+            # skills in it that differ from the approved ones, judged by `drift._compare_skills`
+            # (the rule the report uses), ride along as `skills_held`. Absent = nothing differs,
+            # or one of the two records never looked: the hook then holds nothing. NOT part of
+            # the signed approval payload: an older or newer reader ignores or lacks these keys.
+            if isinstance(last, dict):
+                held = drift.skills_held(rec, last)
+                if held:
+                    row["skills_held"] = held
+                    measured = last.get("measured_at")
+                    if isinstance(measured, str):
+                        row["skills_seen_at"] = measured
+            known = drift.skill_names(rec, last if isinstance(last, dict) else None)
+            if known:
+                row["skill_uris"] = known
             # The APPROVED parameter names per tool, so the hook can catch the smuggled-field
             # rug-pull at call time: a schema widened after approval breaks nothing by itself,
             # but an agent FILLING a parameter the human never approved — and one shaped like a
@@ -1337,6 +1370,52 @@ def approve_name_only(name: str, signer: Any, path: str | None = None) -> dict[s
         store.setdefault("name_only", {})[name] = row
         save(store, path)
     return row
+
+
+def name_only_in_force(store: dict[str, Any]) -> "tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]":
+    """The name-only approvals, split by whether the guard hook accepts them HERE: (in force, not
+    in force). Unlocked: every row is in force (the hook reads no signature). Locked: only a row
+    whose signature verifies under the key this machine's anchor trusts
+    (guard_hook._name_only_signed's rule); one allowed before this lock, with another key or with
+    none, is not. Every listing reads this (measured 5 Dec 2026: after a re-lock two listings
+    showed a name as allowed while the hook blocked it)."""
+    from . import approval_lock
+    rows = name_only_approvals(store)
+    public_key = approval_lock.trusted_public_key()
+    if public_key is None:
+        return rows, {}
+    ok = {n: r for n, r in rows.items()
+          if approval_lock.verify(public_key,
+                                  approval_lock.name_only_payload(n, r.get("approved_at")),
+                                  r.get("sig"))}
+    return ok, {n: r for n, r in rows.items() if n not in ok}
+
+
+def sign_name_only(names: "list[str]", signer: Any, path: str | None = None, *,
+                   expect: "dict[str, Any] | None" = None) -> list[str]:
+    """Sign each EXISTING name-only approval as it stands, moving nothing else: `sign_approvals`
+    for name-only rows. Used by `approvals lock` for names allowed before the lock (under an
+    earlier key, or with no lock): the person is shown them and says yes. `approved_at` is kept,
+    so the row still says when the person allowed the name. Gated like every approval."""
+    require_human_approval(signer=signer)
+    from . import approval_lock
+    path = path or default_path()
+    signed: list[str] = []
+    with locked(path):
+        store = load(path)
+        rows = name_only_approvals(store)
+        for name in names:
+            row = rows.get(name)
+            if row is None:
+                continue
+            # `expect` is name -> `approved_at` as LISTED: the two things the signature covers.
+            if expect is not None and (name not in expect
+                                       or row.get("approved_at") != expect[name]):
+                continue
+            row["sig"] = signer.sign(approval_lock.name_only_payload(name, row.get("approved_at")))
+            signed.append(name)
+        save(store, path)
+    return signed
 
 
 def review_pin(rec: Any) -> str:
@@ -2277,7 +2356,13 @@ def _reviewable(r: Any) -> bool:
     compared only between two records that asked (drift.build_record), so writers cannot flap it."""
     return bool(r is not None and (r.added or r.removed or r.changed or r.schema_changed
                                    or r.annotation_changed
-                                   or getattr(r, "extensions_changed", None) is not None))
+                                   or getattr(r, "extensions_changed", None) is not None
+                                   # A DELIVERED-SKILL change counts too (skills slice D: the guard
+                                   # blocks it, so the person must be able to review it). Compared
+                                   # only between two records of the same skills basis
+                                   # (drift._compare_skills), so writers cannot flap it. Release
+                                   # 0.1.96 proof row 12c: a skill-only change never reached decide.
+                                   or getattr(r, "skills_changed", None) is not None))
 
 
 def _approval_anchor(entry: dict[str, Any], base: dict[str, Any]):
@@ -2751,11 +2836,106 @@ def outside_config(store: dict[str, Any], discovered: dict[str, Any]) -> list[st
     return [k for k in unapproved(store) if not in_config(store, k, configured)]
 
 
+def fleet_adoptions(store: dict[str, Any], discovered: dict[str, Any], *,
+                    signed: bool) -> tuple[list[str], list[str]]:
+    """WHICH servers `approve_fleet` moves, decided before anything is written: (keys whose last
+    sighting becomes the baseline, keys whose baseline is stamped as the person's as it stands).
+    One selection for the write and for what `approve --fleet` shows before it signs (5 Dec 2026:
+    an approval must say what it is about to approve). `signed` is a locked machine: nothing is
+    stamped in bulk there (see `approve_fleet`). Reads only; `store` is not changed."""
+    configured = config_names(discovered)
+    adopt = [k for k in held(store)
+             if in_config(store, k, configured) and last(store, k) is not None]
+    stamp = [] if signed else [
+        k for k, e in sorted((store.get("servers") or {}).items())
+        if k not in adopt and isinstance(e, dict) and in_config(store, k, configured)
+        and isinstance(e.get("approved"), dict)
+        and baseline_origin(store, k) not in VOUCHED_ORIGINS]
+    return adopt, stamp
+
+
+def fleet_covered(store: dict[str, Any], discovered: dict[str, Any], taken: "list[str]", *,
+                  signed: bool) -> list[str]:
+    """Servers the fleet RECORD in `store` approves by covering them, with nothing written to
+    their own entry: a configured first-sighting baseline reads as approved by the fleet from the
+    moment the record is dated after it (`fleet_covers`). Not on a locked machine, where only a
+    signature vouches. `taken` are the keys already adopted or stamped. An approval of several
+    names and binds these too (audit, 6 Dec 2026: `approve --fleet` said nothing about them)."""
+    if signed:
+        return []
+    configured, skip = config_names(discovered), set(taken)
+    return [k for k, e in sorted((store.get("servers") or {}).items())
+            if k not in skip and isinstance(e, dict) and in_config(store, k, configured)
+            and isinstance(e.get("approved"), dict)
+            and _baseline_origin_unsigned_blind(store, k) == "fleet"]
+
+
+def fleet_shown(store: dict[str, Any], discovered: dict[str, Any], *,
+                signed: bool) -> "tuple[list[str], list[str], dict[str, str]]":
+    """For showing before `approve_fleet` runs: (keys whose last sighting it adopts, keys it
+    approves at their baseline as it stands, `fleet_marks` of both to pass back as `expect`)."""
+    as_if = _as_if_fleet(store, discovered)
+    adopt, stamp = fleet_adoptions(as_if, discovered, signed=signed)
+    as_stands = sorted(stamp + fleet_covered(as_if, discovered, adopt + stamp, signed=signed))
+    return adopt, as_stands, fleet_marks(as_if, adopt, as_stands)
+
+
+def fleet_adoptions_now(store: dict[str, Any], discovered: dict[str, Any], *,
+                        signed: bool) -> tuple[list[str], list[str]]:
+    """`fleet_adoptions` as `approve_fleet` would decide it if it ran now, for showing before it
+    runs. The fleet record is part of the rule (`baseline_origin` reads it), so the selection is
+    made against a copy that already holds the record this run would write. Nothing is saved."""
+    return fleet_adoptions(_as_if_fleet(store, discovered), discovered, signed=signed)
+
+
+def _as_if_fleet(store: dict[str, Any], discovered: dict[str, Any]) -> dict[str, Any]:
+    as_if = dict(store)
+    # The evidence too: `baseline_origin` words a fleet-covered baseline from it, so without it
+    # an approval made with no person present was shown one selection and wrote another (found
+    # by the binding in `approve_fleet`, 6 Dec 2026).
+    as_if[FLEET_KEY] = {"approved_at": _now_iso(), "entries": fleet_targets(discovered),
+                        "evidence": approval_evidence()}
+    return as_if
+
+
+class ShownIsStale(RuntimeError):
+    """What an approval of several was about to move is no longer what the person was shown.
+    Nothing was written. `keys` are the servers that differ."""
+
+    def __init__(self, keys: "list[str]"):
+        super().__init__(", ".join(keys))
+        self.keys = keys
+
+
+def _mark(rec: Any) -> str:
+    """`review_pin`, or a digest of the whole record when it carries no pin: never empty for a
+    record, so two different records never compare as the same."""
+    if not isinstance(rec, dict):
+        return ""
+    return review_pin(rec) or hashlib.sha256(
+        json.dumps(rec, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def fleet_marks(store: dict[str, Any], adopt: "list[str]", stamp: "list[str]") -> dict[str, str]:
+    """What a fleet approval is about to move, as one comparable value per server: the sighting it
+    would adopt, or the baseline it would stamp as the person's. Taken when the summary is drawn
+    and again under the lock (`approve_fleet`, `expect`)."""
+    marks = {k: "adopt:" + _mark(last(store, k)) for k in adopt}
+    marks.update({k: "stamp:" + _mark(((store.get("servers") or {}).get(k) or {}).get("approved"))
+                  for k in stamp})
+    return marks
+
+
 def approve_fleet(discovered: dict[str, Any],
-                  path: str | None = None, *, signer: Any = None) -> tuple[int, list[str]]:
+                  path: str | None = None, *, signer: Any = None,
+                  expect: "dict[str, str] | None" = None) -> tuple[int, list[str]]:
     """Record `discovered` as the approved fleet, and adopt every held sighting. Returns (number of
     fleet entries, keys adopted). Gated exactly like `approve`: this moves trust — and on a locked
-    machine each adopted server's approval is signed, as `approve` signs."""
+    machine each adopted server's approval is signed, as `approve` signs.
+
+    `expect` is `fleet_marks` as the person was SHOWN it. If what this run would move differs when
+    the lock is taken (a server seen again, one more server, one fewer), `ShownIsStale` is raised
+    and nothing is written, the fleet record included: `approve`'s `expect_pin`, for a batch."""
     require_human_approval(signer=signer)
     evidence = approval_evidence()
     path = path or default_path()
@@ -2768,13 +2948,16 @@ def approve_fleet(discovered: dict[str, Any],
                             "evidence": evidence}
         # ONLY WHAT AN AGENT CONFIG NAMES (review 2026-11-23): a sighting from an ad-hoc scan — which
         # an agent can run — is approved by name, never swept in by one keypress (`outside_config`).
-        configured = config_names(discovered)
-        for key in held(store):
-            if not in_config(store, key, configured):
-                continue
+        to_adopt, to_stamp = fleet_adoptions(store, discovered, signed=signer is not None)
+        if expect is not None:
+            now_marks = fleet_marks(store, to_adopt, to_stamp + fleet_covered(
+                store, discovered, to_adopt + to_stamp, signed=signer is not None))
+            moved = sorted(k for k in set(now_marks) | set(expect)
+                           if now_marks.get(k) != expect.get(k))
+            if moved:
+                raise ShownIsStale(moved)              # before save(): nothing is written
+        for key in to_adopt:
             latest = last(store, key)
-            if latest is None:
-                continue
             entry = server_entry(store, key)
             keep_original(entry, latest, "approve")
             entry["approved"] = latest
@@ -2796,12 +2979,8 @@ def approve_fleet(discovered: dict[str, Any],
         # stands. On a personal machine the guard holds these until this happens (class G). Not on
         # a LOCKED machine (`signer` set): there an unsigned baseline is signed one by one, after the
         # person is shown it (`approve` with no arguments), never in bulk by a fleet run.
-        for key, entry in sorted((store.get("servers") or {}).items()):
-            if signer is not None or key in adopted or not isinstance(entry, dict) \
-                    or not in_config(store, key, configured) \
-                    or not isinstance(entry.get("approved"), dict) \
-                    or baseline_origin(store, key) in VOUCHED_ORIGINS:
-                continue
+        for key in to_stamp:
+            entry = store["servers"][key]
             entry["approved_at"] = now
             entry["approved_by"] = _operator()
             entry["approved_via"] = "approve"
