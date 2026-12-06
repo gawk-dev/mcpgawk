@@ -8,8 +8,8 @@ import os
 
 from mcpgawk import approval_lock as al
 from mcpgawk import cli, history
-from tests.test_approval_lock import PASS, _lock
-from tests.test_approval_lock import anchor_dir, person, store  # noqa: F401  (fixtures)
+from test_approval_lock import PASS, _lock
+from test_approval_lock import anchor_dir, person, store  # noqa: F401  (fixtures)
 
 
 def _prompt_must_not_run(*_a, **_k):
