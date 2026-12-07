@@ -203,10 +203,27 @@ def send(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
         return {"result": "failed"}
 
 
-def notice(*, always: bool = False) -> str:
+def _no_list_words(cover: str | None) -> str:
+    """No list arrived: the hook blocks every call, as far as a hook is installed. The no-hook
+    and cannot-say words are hold.py's (FOUNDER 7 Dec 2026, the cover rule), not new ones."""
+    from . import hold
+    lead = "No usable list is stored here yet"
+    return hold.blocked_here(
+        f"{lead}, so every call to an MCP server is blocked.", cover,
+        at="every call to an MCP server is blocked",
+        none=f"{lead}; no call is blocked, because no guard hook is installed here (run `mcpgawk` to add it).",
+        other=f"{lead}; mcpgawk cannot say here which calls are blocked.")
+
+
+def notice(*, always: bool = False, cover: str | None = None) -> str:
     """What a person should know from the last reply, in our words; "" when nothing. With
     `always` (the `org` commands) every state is said; without it (everyday `status`) only a
-    refusal, an ended agreement, or a band that has been over for 28 days."""
+    refusal, an ended agreement, or a band that has been over for 28 days.
+
+    `cover` is the caller's `status.hold_cover_here`: org mode installs no guard hook itself
+    (managed_policy.py only reads managed settings), so "every call ... is blocked" is said only
+    as far as a hook is installed (hold.blocked_here). None given claims "where the guard hook is
+    installed"."""
     st = state()
     if st.get("result") == "refused":
         return _REFUSALS.get(str(st.get("refusal")), "")
@@ -238,7 +255,7 @@ def notice(*, always: bool = False) -> str:
         lines.append(f"Your organisation's new approved list was refused: {why}. "
                      + (f"The list you already had (version {kept}) stays in use."
                         if isinstance(kept, int) and not isinstance(kept, bool) else
-                        "No usable list is stored here yet, so every call to an MCP server is blocked."))
+                        _no_list_words(cover)))
     if st.get("expired") is True:
         lines.append("Your organisation's agreement is past its renewal date"
                      + (f" ({_date(st.get('renews_at'))})" if _date(st.get("renews_at")) else "")

@@ -438,6 +438,9 @@ def install(path: Path | None = None, *, python: str | None = None) -> str:
     settings = _load_settings(target)
     already = is_installed(settings)
     script: str | None = None
+    # As install_for: the organisation's managed hook already covers Claude Code (S6).
+    if path is None and not already and managed_hook_covers_claude():
+        return f"mcpgawk guard: {MANAGED_COVERS}."
     # A WORKING hook is never re-pointed by whoever happened to run this. The scan arms
     # protection on every run, so a run from a throwaway venv (pipx run, CI, a scratch env)
     # used to aim the hook at an interpreter that dies with that venv — protection that looks
@@ -761,7 +764,8 @@ def main(argv: list[str] | None = None) -> int:
                 except history.ApprovalBlocked as exc:
                     print(f"mcpgawk guard: refusing — {exc}", file=sys.stderr)
                     return 4
-            print(install(override))
+            said = install(override)
+            print(said)
             if override is None:
                 _record_claude_protected()
                 for line in _rewrite_hooked_agents():
@@ -769,7 +773,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  strict: {'on' if _strict_now() else 'off'}"
                   + (" — a call to a server with no baseline on this machine is blocked."
                      if _strict_now() else ""))
-            print("  Claude Code picks this up without a restart.")
+            # Nothing was added where the organisation's managed hook covers Claude Code (S6), so
+            # there is nothing for it to pick up.
+            if MANAGED_COVERS not in said:
+                print("  Claude Code picks this up without a restart.")
             if override is None:
                 hint = _wrap_hint()
                 if hint:
@@ -1070,6 +1077,23 @@ def configured_commands(adapter) -> list[str]:
         return []
 
 
+def managed_hook_covers_claude() -> bool:
+    """True when Claude Code's managed settings carry OUR hook and every such entry can run
+    (`mcpgawk org managed-files`, plan S6). Never raises: unreadable is not cover."""
+    try:
+        from . import managed_policy
+        managed = managed_policy.our_hook_commands()
+    except Exception:                              # noqa: BLE001
+        return False
+    return bool(managed) and all(_still_runs(c) for c in managed)
+
+
+#: What an install says when the organisation's hook already covers Claude Code.
+#: FOUNDER "go" 7 Dec 2026 (0.1.98 changelog and its new words).
+MANAGED_COVERS = ("Claude Code: your organisation's managed settings already run mcpgawk's guard "
+                  "hook, so no user-level hook was added")
+
+
 def hook_health_for(adapter) -> str:
     """`"absent"`, `"broken"` or `"ok"` for ONE agent — the single definition of "am I protected?".
 
@@ -1081,6 +1105,11 @@ def hook_health_for(adapter) -> str:
     `broken` is reachable in ordinary use — `uv tool install --force`, moving the venv, deleting the
     script — so it is not an attacker-only branch.
     """
+    # Claude Code also runs OUR hook from its managed settings (`mcpgawk org managed-files`, plan
+    # S6, FOUNDER 7 Dec 2026): a user's settings cannot turn that one off, so a runnable managed
+    # entry covers this agent whatever the user-level file says.
+    if adapter.fmt == "claude" and managed_hook_covers_claude():
+        return "ok"
     cmds = configured_commands(adapter)
     if not cmds:
         return "absent"
@@ -1161,6 +1190,11 @@ def install_for(adapter, *, python: str | None = None) -> str:
     # environment of whoever ran the scan; only a deliberate `python=` moves it, and a hook
     # whose interpreter or script has vanished is still healed.
     script: str | None = None
+    # MEASURED 2026-12-07: a user-level hook beside the organisation's managed one made Claude Code
+    # run the guard twice per call. Where the managed hook covers Claude Code, none is added (one
+    # already there is left as it is: the hook logs a call once either way).
+    if adapter.fmt == "claude" and not is_installed_for(adapter) and managed_hook_covers_claude():
+        return f"  {MANAGED_COVERS}"
     if is_installed_for(adapter) and python is None:
         if adapter.fmt == "kimi":
             cmds = [c for c in re.findall(r"command\s*=\s*'([^']*)'",

@@ -2556,9 +2556,66 @@ def _spool_target() -> str:
         os.path.dirname(os.path.abspath(str(history_path()))), "calls.jsonl")
 
 
+#: Claims older than this are swept: the two copies of one call run within the agent's hook timeout.
+CLAIM_KEEP_S = 3600
+
+
+def _claim_dir(where: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(where)), ".call-claims")
+
+
+def _first_for_this_call(row: dict, where: str) -> bool:
+    """False when another copy of this hook already logged this call (same `tool_use_id`).
+
+    MEASURED 2026-12-07 on the founder's Mac: with mcpgawk's user-level hook AND the organisation's
+    managed one (`mcpgawk org managed-files`, plan S6), Claude Code ran both for every MCP call (the
+    matchers differ, so it did not merge them) and the call log had every call twice, same id. Both
+    copies decide the same way and both still answer the agent; only the ROW is written once. The
+    claim is a file created with O_EXCL, atomic between two processes. No id (other agents) = no
+    claim, as before. Any failure to claim logs anyway: a duplicate row beats a lost one."""
+    call_id = row.get("tool_use_id")
+    # _tool_use_id already allows only [A-Za-z0-9_.:-]; "." and ".." would name a directory.
+    if not isinstance(call_id, str) or not call_id.strip("."):
+        return True
+    directory = _claim_dir(where)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(os.path.join(directory, call_id), flags | _BINARY, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        return False
+    except OSError:
+        return True
+    _sweep_claims(directory)
+    return True
+
+
+def _sweep_claims(directory: str) -> None:
+    """Remove claims past CLAIM_KEEP_S, about once in 50 calls. Never raises."""
+    import random
+    import time
+    if random.random() >= 0.02:
+        return
+    cutoff = time.time() - CLAIM_KEEP_S
+    try:
+        with os.scandir(directory) as entries:
+            for e in entries:
+                try:
+                    if e.is_file(follow_symlinks=False) and e.stat().st_mtime < cutoff:
+                        os.unlink(e.path)
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
 def _write_row(row: dict) -> tuple[bool, str, str | None]:
     """(written, where, warning). Through spool.record_decision when it loads; through the hook's own
-    fallback writer when it does not, so a broken spool module still leaves the one row."""
+    fallback writer when it does not, so a broken spool module still leaves the one row. A second
+    copy of the hook for the same call writes nothing (`_first_for_this_call`)."""
+    if not _first_for_this_call(row, _spool_target()):
+        return True, _spool_target(), None
     spool = _load_sibling("spool")
     if spool is not None and callable(getattr(spool, "record_decision", None)):
         try:

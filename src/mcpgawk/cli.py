@@ -1031,12 +1031,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     og.add_argument("action", choices=["report", "join", "leave", "status", "send", "key", "sign",
-                                       "machines"],
+                                       "machines", "managed-files"],
                     help="report: build this machine's report. join: start reporting to your "
                          "organisation (asks first). leave: stop. status: is this machine "
                          "joined. send: send one report now. key create: make your approver key. "
                          "sign: approve what the organisation's machines ask for. machines: what "
-                         "each machine last reported")
+                         "each machine last reported. managed-files --print: the Claude Code "
+                         "managed settings file that makes the guard hook the organisation's")
     # ONLY "create": a free-text positional here would take `org join <key>` and put the organisation
     # key on the command line, where any process can read it (test_the_key_cannot_be_given_...).
     og.add_argument("org_sub", nargs="?", default=None, choices=["create"],
@@ -3368,7 +3369,7 @@ def _org(args) -> int:
               f"hostname: {'yes' if doc.get('hostname') else 'no'} · "
               f"label: {doc.get('member') or 'no'}\n"
               f"    last report sent: {last}")
-        said = org_send.notice(always=True)
+        said = org_send.notice(always=True, cover=_cover_here())
         if said:
             print(f"    {said}")
         return 0
@@ -3382,7 +3383,7 @@ def _org(args) -> int:
                  "refused": "  the report was not accepted.", "failed": "  the report could not be sent.",
                  "no-plane": f"  {org_send.NO_PLANE} Nothing was sent."}
         print(words.get(out["result"], "  the report could not be sent."))
-        said = org_send.notice(always=True)
+        said = org_send.notice(always=True, cover=_cover_here())
         if said and out["result"] != "sent":
             print(f"  {said}")
         return 0 if out["result"] in ("sent", "too-soon") else 1
@@ -3443,7 +3444,7 @@ def _org(args) -> int:
               "(MCPGAWK_NO_ORG_SEND), so nothing was sent.")
     else:
         print(f"  joined with key {doc['key_id']}, but the first report did not go through.")
-        said = org_send.notice(always=True)
+        said = org_send.notice(always=True, cover=_cover_here())
         if said:
             print(f"  {said}")
     return 0
@@ -3928,6 +3929,16 @@ def _dispatch(argv: list[str] | None = None) -> int:
     if args.cmd == "runs":
         return _runs(args)
 
+    if args.cmd == "org" and args.action == "managed-files":
+        # Printing only: placing it under the system folder is an administrator's step (S6).
+        from . import org_managed
+        if not args.org_print:
+            print("mcpgawk org managed-files: add --print to see the file. Nothing is written.",
+                  file=sys.stderr)
+            return 2
+        sys.stdout.write(org_managed.text())
+        print(org_managed.notes(), file=sys.stderr)
+        return 0
     if args.cmd == "org" and args.action != "report":
         return _org(args)
 
@@ -4686,7 +4697,11 @@ def _offer_batched_auth(rows: list, args, entries: dict, *,
         # never typed it (the bare command, 2026-10-09) is a dead end.
         step = ("Re-run without --yes to sign in" if getattr(args, "yes", False) and terminal.stdin_is_terminal()
                 else "Run this in a terminal to sign in")
-        print(f"  {len(pending)} server(s) need credentials. {step}, "
+        # The fleet summary above counts every server that needs credentials, set-aside ones
+        # included ("4 need credentials"); this line skips those just named as set aside, so it
+        # says "The other" to agree with the count above it (founder's fleet, 7 Dec 2026: "4 ...",
+        # then "3 server(s) ...", with nothing said between them about the difference).
+        print(f"  {'The other ' if held else ''}{len(pending)} server(s) need credentials. {step}, "
               f"or: mcpgawk scan --http <url> --login\n", file=sys.stderr)
         return {}
 

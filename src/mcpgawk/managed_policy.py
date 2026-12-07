@@ -121,6 +121,34 @@ def sources() -> list[tuple[str, dict[str, Any]]]:
     return out
 
 
+def our_hook_commands() -> list[str]:
+    """OUR guard hook's command strings in Claude Code's managed settings: each managed-settings
+    file and drop-in on its own (Claude Code combines hook lists across them; `_files_merged` keeps
+    single values only), plus the other admin sources. [] when none, or none readable."""
+    return [c for _where, cmds in _our_hooks_by_source() for c in cmds]
+
+
+def our_hook_where() -> list[str]:
+    """Where OUR guard hook sits in Claude Code's managed settings: each file's path, or the name of
+    the admin source (device management profile, remote settings) that carries it. [] when none."""
+    return [where for where, cmds in _our_hooks_by_source() if cmds]
+
+
+def _our_hooks_by_source() -> list[tuple[str, list[str]]]:
+    from . import guard
+    docs: list[tuple[str, dict[str, Any]]] = []
+    for d in _system_dirs():
+        parts = [d / "managed-settings.json"]
+        drop = d / "managed-settings.d"
+        if drop.is_dir():
+            parts += sorted(q for q in drop.glob("*.json") if not q.name.startswith("."))
+        docs += [(str(p), doc) for p, doc in ((p, _json(p)) for p in parts) if doc]
+    docs += [(name, doc) for name, doc in sources() if name != "managed settings file"]
+    return [(where, [c for c in map(guard._entry_command,
+                                    guard._our_entries(doc.get("hooks") or {})) if c])
+            for where, doc in docs]
+
+
 def _ours_in_hooks(hooks: Any) -> bool:
     return MARKER in json.dumps(hooks) if hooks else False
 

@@ -960,7 +960,9 @@ def test_no_agent_writable_file_is_opened_outside_the_safe_reader():
     hook outside that helper, raw `os.open` included."""
     import ast
     tree = ast.parse(HOOK.read_text())
-    allowed = {"_read_agent_file", "_fallback_log"}
+    # _first_for_this_call (2026-12-07) only CREATES an empty claim file, O_CREAT|O_EXCL|O_NOFOLLOW:
+    # it reads nothing, cannot block, and fails on anything already at the path.
+    allowed = {"_read_agent_file", "_fallback_log", "_first_for_this_call"}
     bad = []
     for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
         if fn.name in allowed:

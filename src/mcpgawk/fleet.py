@@ -144,6 +144,24 @@ def _supply_chain_outcome(sc: dict[str, Any] | None) -> str | None:
     return "flagged" if _supply_chain_bits(sc)[1] else "checked"
 
 
+def _approved_findings(x: dict[str, Any], findings: list[dict]) -> list[dict]:
+    """The findings in text the person already approved, from this row's drift record alone.
+
+    The founder's fleet, 7 Dec 2026: youspot's row said "⚠ 3 injection findings" beside a drift
+    block saying nothing in what changed matched a known injection pattern. Both were true: the
+    three sit in text approved a day earlier. A finding counts as approved only when the server's
+    baseline is an approval, this run compared against it, and its tool is neither newly ADDED nor
+    one whose changed text GAINED an injection kind (`drift.injected`). Anything else, including a
+    server never approved or a comparison that failed, returns nothing: the row says no more than
+    the bare count."""
+    d = x.get("drift")
+    if not d or d.get("baseline_origin") != "approve" or d.get("compared") is False:
+        return []
+    # drift keys items as "tool.<name>" (drift.py:1066); a finding names the bare tool.
+    new = set(d.get("added") or ()) | set(d.get("injected") or ())
+    return [s for s in findings if s.get("tool") and f"tool.{s['tool']}" not in new]
+
+
 def _change_bits(x: dict[str, Any]) -> tuple[list[str], list[str], bool]:
     """Drift and its relatives, as (lead bits, trailing bits, is-a-change).
 
@@ -281,6 +299,20 @@ def _measured_state(label: dict[str, Any]) -> tuple[str, str]:
         if x.get("error_kind") == "timed-out":
             # The beta page's "sits there doing nothing", named. It is NOT "no endpoint found":
             # the server is there, it took the connection, and it never spoke.
+            # A local server that hung names the step it stopped at (probe.HUNG_AT_*, FOUNDER
+            # 6 Dec 2026). The founder's dadan (mcp-remote through wrap) printed the line below on
+            # 7 Dec although probe had recorded "it never answered initialize" and what mcp-remote
+            # printed: this row read error_kind only. What the server printed stays off the row
+            # (backed out 2026-07-28, see below); the row points at it, as the FAILED row does.
+            from .probe import HUNG_AT_INITIALIZE, HUNG_AT_TOOLS_LIST
+            # The label keeps the probe's error as a caveat, "probe error: <error>" (label.py).
+            errs = [str(c)[len("probe error: "):] for c in (x.get("caveats") or [])
+                    if str(c).startswith("probe error: ")]
+            err = errs[0] if errs else ""
+            for hung in (HUNG_AT_TOOLS_LIST, HUNG_AT_INITIALIZE):
+                if err.startswith(hung):
+                    said = " — the server said: " in err
+                    return "TIMED-OUT", hung + (" — see its own message with --detail" if said else "")
             return "TIMED-OUT", "accepted the connection, then never answered"
         if x.get("error_kind") == "server-failed":
             # Deliberately NOT the server's own text — see the note below about the 2026-07-28
@@ -329,7 +361,14 @@ def _measured_state(label: dict[str, Any]) -> tuple[str, str]:
     injections = [s for s in (x.get("bounded_signals") or [])
                   if is_instruction_finding(s.get("kind"))]
     if injections:
-        bits.append(f"⚠ {len(injections)} injection finding{'s' if len(injections) != 1 else ''}")
+        word = f"⚠ {len(injections)} injection finding{'s' if len(injections) != 1 else ''}"
+        old = len(_approved_findings(x, injections))
+        # FOUNDER 7 Dec 2026 "yes": the words for a finding in approved text.
+        if old and old == len(injections):
+            word += " (already there when you approved it)"
+        elif old:
+            word += f" ({old} already there when you approved it)"
+        bits.append(word)
     secrets = [s for s in (x.get("bounded_signals") or [])
                if (s.get("kind") or "").startswith("secret:")]
     if secrets:
