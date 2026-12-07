@@ -2,9 +2,11 @@
 
 mcpgawk is a **local-first** tool: your servers, approvals and call log stay on your machine. Nothing
 about them is sent unless you ask for it (`mcpgawk push`, `--supply-chain`). One exception: a machine
-that joined an organisation with `mcpgawk org join` sends its report to the organisation's plane at join,
+that joined an organisation (with `mcpgawk org join`, or by itself on a laptop the organisation
+manages) sends its report to the organisation's plane at join,
 when you run `mcpgawk org send`, and on a check every 15 minutes (off with `MCPGAWK_NO_ORG_SEND=1`);
-`mcpgawk org report --print` shows exactly what it sends. The design and its boundaries are documented in [THREAT-MODEL.md](THREAT-MODEL.md).
+`mcpgawk org report --print` shows exactly what it sends. On a laptop the organisation manages,
+`mcpgawk approve` sends a report too. The design and its boundaries are documented in [THREAT-MODEL.md](THREAT-MODEL.md).
 
 ## Reporting a vulnerability
 

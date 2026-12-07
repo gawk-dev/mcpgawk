@@ -34,7 +34,8 @@ talking to the **server you point it at**; an anonymous PyPI version check about
 `MCPGAWK_NO_UPDATE_CHECK=1`); and, only when you run them, `--supply-chain` package-registry lookups
 (npm / PyPI), `install-node` (downloads Node from nodejs.org), `login` (sends your key to
 mcp.gawk.dev; a paid key is checked with Lemon Squeezy) and `push` (sends a scan report to your
-hosted fleet view). On a machine that joined an organisation with `mcpgawk org join`, its report goes
+hosted fleet view). On a machine that joined an organisation with `mcpgawk org join` (a laptop whose
+organisation anchor carries an enrolment key joins by itself), its report goes
 to the organisation's plane: at join, when you run `mcpgawk org send`, and on the 15-minute background
 check (off with `MCPGAWK_NO_ORG_SEND=1`). `mcpgawk org report --print` shows exactly what it sends. On
 a laptop the organisation manages, `mcpgawk approve` sends a report too, and an approver's `org sign`
@@ -74,7 +75,7 @@ post-approval drift case: a server you already trusted changing later.
 
 On a laptop an organisation manages, the security team decides which servers and tool surfaces are
 approved, not the person at the keyboard. This section applies only where device management has put
-an organisation anchor on the machine; a personal machine never loads this code.
+an organisation anchor on the machine; on a personal machine the guard hook loads none of it.
 
 ### What is protected
 - **The approved list**: which server, with which tool surface, may be called by which group of
@@ -99,7 +100,8 @@ an organisation anchor on the machine; a personal machine never loads this code.
   not expired (at most 90 days), and has a higher version than the one held. The hook re-checks the
   stored list on every call, with 14 days' grace after expiry (`src/mcpgawk/org_sign.py`,
   `src/mcpgawk/org_catalogue.py`).
-- **Machine to plane.** The only module with network code is `src/mcpgawk/org_send.py`. It sends to
+- **Machine to plane.** On a managed laptop the one module that talks to the plane is
+  `src/mcpgawk/org_send.py`. It sends to
   the address in the root-owned anchor, with no environment override; the address must be `https://`
   (plain `http://` only on loopback); a redirect is refused rather than followed with the key. Nothing
   in the plane's reply changes what the laptop allows except a list that verifies against the anchor.
@@ -128,7 +130,7 @@ an organisation anchor on the machine; a personal machine never loads this code.
   that key from the anchor.
 - **Rollback.** An agent that can write the history folder can swap in an older list that is still
   validly signed and unexpired, undoing a later revocation until that list expires. The report
-  carries the version in use so the plane can see it.
+  carries the list version in use.
 - **The laptop's own record is unsigned.** Organisation mode catches a server changing. It does not
   catch an agent forging this machine's last record of a server.
 - **Name plus surface.** An entry binds a server's configured name and its tool fingerprints; a
@@ -136,9 +138,9 @@ an organisation anchor on the machine; a personal machine never loads this code.
 - **Plane availability.** A plane that is down or withholds a newer list leaves laptops on the list
   they hold, until it expires plus the 14 days' grace; after that every call is held.
 - **Older mcpgawk versions** do not read the organisation anchor at all. Each report carries the
-  version, so the plane can name machines below the minimum.
-- **The send switch.** `MCPGAWK_NO_ORG_SEND=1` stops the background report on a machine where the
-  user can set it; the plane then receives no new reports from that machine.
+  mcpgawk version it was built by.
+- **The send switch.** `MCPGAWK_NO_ORG_SEND=1` stops this machine's reports wherever the user can
+  set it; the plane then receives no new reports from that machine.
 - **Hook failure** under managed settings (`onFailure`) has not been measured failing on a real
   machine, and Windows has not been measured since 0.1.95.
 
