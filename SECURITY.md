@@ -1,7 +1,10 @@
 # Security
 
 mcpgawk is a **local-first** tool: your servers, approvals and call log stay on your machine. Nothing
-about them is sent unless you ask for it (`mcpgawk push`, `--supply-chain`). The design and its boundaries are documented in [THREAT-MODEL.md](THREAT-MODEL.md).
+about them is sent unless you ask for it (`mcpgawk push`, `--supply-chain`). One exception: a machine
+that joined an organisation with `mcpgawk org join` sends its report to the organisation's plane at join,
+when you run `mcpgawk org send`, and on a check every 15 minutes (off with `MCPGAWK_NO_ORG_SEND=1`);
+`mcpgawk org report --print` shows exactly what it sends. The design and its boundaries are documented in [THREAT-MODEL.md](THREAT-MODEL.md).
 
 ## Reporting a vulnerability
 
@@ -18,6 +21,8 @@ acknowledge within a few days.
 
 - **In scope:** inventory egress, credential handling (Server Card fetch is deliberately unauthenticated and
   does not follow redirects), the EXACT / BOUNDED / INDEX separation, and any way the tool could be made to
-  act on content from a scanned server.
+  act on content from a scanned server. On an organisation machine, also: anything that makes a laptop
+  accept a list not signed by a key in its organisation anchor, or send its report or organisation key
+  anywhere but the plane that anchor names.
 - **Out of scope:** findings *about a third-party MCP server* that mcpgawk reports on. mcpgawk's signals are
   **bounded pointers for a human to review, never verdicts** — a flagged tool is not a vulnerability report.
