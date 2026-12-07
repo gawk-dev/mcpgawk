@@ -155,18 +155,25 @@ def send(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
         st = state()
         if not force and now - float(st.get("last_try") or 0) < MIN_INTERVAL_S:
             return {"result": "too-soon"}
+        # When ticks a and c were last true is written here, every 15 minutes (org_ticks).
+        from . import org_ticks
+        org_ticks.remember()
         report = org_report.build(tool_names=bool(chosen.get("tool_names")),
                                   hostname=bool(chosen.get("hostname")),
-                                  member=str(chosen.get("member") or ""))
+                                  member=str(chosen.get("member") or ""),
+                                  checks=org.sends_checks(chosen))
         headers = {"Authorization": f"Bearer {chosen['key']}", "Content-Type": "application/json",
                    "User-Agent": "mcpgawk-org"}
         if chosen.get("machine_token"):
             headers["X-Gawk-Machine-Token"] = str(chosen["machine_token"])
         url = endpoint()
+        # The time of the last report that reached the organisation survives a failed one: it is
+        # tick d's "last true" (org_ticks). FOUNDER "yes" 7 Dec 2026.
+        kept = {"last_sent": st["last_sent"]} if st.get("last_sent") else {}
         if url is None:
-            _save_state({"last_try": now, "result": "no-plane"})
+            _save_state({"last_try": now, "result": "no-plane", **kept})
             return {"result": "no-plane"}
-        st = {"last_try": now}
+        st = {"last_try": now, **kept}
         try:
             status, reply = _post(url, headers, json.dumps(report).encode("utf-8"))
         except Exception:                          # noqa: BLE001 - offline is ordinary

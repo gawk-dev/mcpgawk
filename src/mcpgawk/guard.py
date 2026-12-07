@@ -128,8 +128,14 @@ def hook_command(python: str | None = None) -> str:
 #         "Requires Claude Code v2.1.295 or later"): "continue" on personal, written explicitly
 #         because on Windows without Git Bash an unset onFailure BLOCKS a failed PreToolUse hook;
 #         "block" everywhere else.
-#       - Codex (docs at learn.chatgpt.com/docs/hooks, read 2026-11-23): there is no failure
-#         field, so nothing is written; Gemini CLI, Windsurf and Kimi likewise have none here.
+#       - Codex: the hooks page (learn.chatgpt.com/docs/hooks, read 2026-11-23 and 2026-12-07)
+#         still documents no failure field, but the changelog does: Codex CLI 0.173.0 (2 Dec
+#         2026, learn.chatgpt.com/docs/changelog) "Supported synchronous command and MCP tool
+#         hooks can set onFailure to block. A failed PreToolUse check then prevents the tool from
+#         running. (#62831)". Only the organisation's requirements.toml lines carry it
+#         (org_managed.codex_entry); the user-level ~/.codex/hooks.json entry written here does
+#         NOT yet (adding it changes what stale_reason calls current for every installed Codex
+#         hook: a separate step). Gemini CLI, Windsurf and Kimi have no failure field here.
 #   * WINDOWS WITHOUT GIT BASH (row 15, W49). Claude Code runs a shell-form command in PowerShell
 #     there, and a command that starts with a quoted path is printed, not run. On Windows the
 #     Claude Code hook is written in exec form (`command` = the interpreter, `args` = the rest; no
@@ -1094,6 +1100,33 @@ MANAGED_COVERS = ("Claude Code: your organisation's managed settings already run
                   "hook, so no user-level hook was added")
 
 
+def managed_hook_covers_codex() -> bool:
+    """True when Codex's system requirements.toml carries OUR hook with `[features].hooks = true`
+    and every such entry can run (`mcpgawk org managed-files --agent codex`, plan S6). Never
+    raises: unreadable is not cover."""
+    try:
+        from . import managed_policy
+        managed = managed_policy.codex_our_hook_commands()
+    except Exception:                              # noqa: BLE001
+        return False
+    return bool(managed) and all(_still_runs(c) for c in managed)
+
+
+def managed_hook_covers(fmt: str) -> bool:
+    """The organisation's managed hook covers this agent format (Claude Code and Codex only)."""
+    if fmt == "claude":
+        return managed_hook_covers_claude()
+    if fmt == "codex":
+        return managed_hook_covers_codex()
+    return False
+
+
+#: What an install says when the organisation's hook already covers Codex.
+#: FOUNDER "go" 7 Dec 2026 (0.1.99).
+MANAGED_COVERS_CODEX = ("Codex: your organisation's requirements.toml already runs mcpgawk's guard "
+                        "hook, so no user-level hook was added")
+
+
 def hook_health_for(adapter) -> str:
     """`"absent"`, `"broken"` or `"ok"` for ONE agent — the single definition of "am I protected?".
 
@@ -1108,7 +1141,9 @@ def hook_health_for(adapter) -> str:
     # Claude Code also runs OUR hook from its managed settings (`mcpgawk org managed-files`, plan
     # S6, FOUNDER 7 Dec 2026): a user's settings cannot turn that one off, so a runnable managed
     # entry covers this agent whatever the user-level file says.
-    if adapter.fmt == "claude" and managed_hook_covers_claude():
+    # Codex likewise from its system requirements.toml with hooks pinned on (managed hooks "can't
+    # be disabled from the user hook browser", learn.chatgpt.com/docs/hooks, read 7 Dec 2026).
+    if managed_hook_covers(adapter.fmt):
         return "ok"
     cmds = configured_commands(adapter)
     if not cmds:
@@ -1195,6 +1230,10 @@ def install_for(adapter, *, python: str | None = None) -> str:
     # already there is left as it is: the hook logs a call once either way).
     if adapter.fmt == "claude" and not is_installed_for(adapter) and managed_hook_covers_claude():
         return f"  {MANAGED_COVERS}"
+    # Codex the same: it "combines matching hooks across sources. If two files register the same
+    # command for an event, Codex can run it twice" (learn.chatgpt.com/docs/hooks, read 7 Dec 2026).
+    if adapter.fmt == "codex" and not is_installed_for(adapter) and managed_hook_covers_codex():
+        return f"  {MANAGED_COVERS_CODEX}"
     if is_installed_for(adapter) and python is None:
         if adapter.fmt == "kimi":
             cmds = [c for c in re.findall(r"command\s*=\s*'([^']*)'",

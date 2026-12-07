@@ -232,3 +232,70 @@ def _non_managed_disable(user_settings: Path) -> str | None:
                         f"hook, mcpgawk's included. Remove that line to turn the check back on.")
             return None                            # a higher file set it false: hooks run
     return None
+
+
+# ------------------------------------------------------------------ Codex CLI managed hooks (S6) #
+# Codex reads administrator hooks from its system requirements.toml (learn.chatgpt.com/docs/
+# enterprise/managed-configuration, "Locations and precedence", read 7 Dec 2026): "System
+# `requirements.toml` (`/etc/codex/requirements.toml` on Unix systems, including Linux and macOS, or
+# `%ProgramData%\OpenAI\Codex\requirements.toml` on Windows)". The hooks page (learn.chatgpt.com/
+# docs/hooks, "Managed hooks in local Codex", read 7 Dec 2026): "Define local Codex hooks under
+# `[hooks]` in `requirements.toml`. To enforce managed hooks even for users who disabled hooks
+# locally, pin `[features].hooks = true`"; such hooks "can't be disabled from the user hook browser".
+#
+# Read here: the system file only. NOT read: the cloud requirements bundle, the legacy
+# managed_config.toml and the macOS MDM key `requirements_toml_base64`, which all rank ABOVE the
+# system file; so a higher layer that sets `[features].hooks = false` is not seen (stated limit).
+
+def codex_requirements_path(windows: bool, program_data: str | None = None) -> str:
+    """Codex's system requirements.toml, as text, for Windows or for macOS and Linux. The ONE
+    spelling: the reader below and the printed notes (org_managed.codex_notes) both use it."""
+    if windows:
+        root = program_data or os.environ.get("ProgramData", r"C:\ProgramData")
+        return root.rstrip("\\") + r"\OpenAI\Codex\requirements.toml"
+    return "/etc/codex/requirements.toml"
+
+
+def _codex_requirements_files() -> list[Path]:
+    """Codex's system requirements.toml on this platform (patched by tests)."""
+    return [Path(codex_requirements_path(sys.platform.startswith("win")))]
+
+
+def _toml(path: Path) -> dict[str, Any] | None:
+    try:
+        import tomllib
+    except ModuleNotFoundError:                    # Python 3.10: the tomli backport (pyproject)
+        import tomli as tomllib  # type: ignore[no-redef,import-not-found]
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _codex_hooks_by_source() -> list[tuple[str, list[str], bool]]:
+    """(file, OUR command strings in its [hooks], whether it pins `[features].hooks = true`)."""
+    from . import guard
+    out: list[tuple[str, list[str], bool]] = []
+    for path in _codex_requirements_files():
+        doc = _toml(path)
+        if not doc:
+            continue
+        features = doc.get("features")
+        pinned = isinstance(features, dict) and features.get("hooks") is True
+        cmds = [c for c in map(guard._entry_command, guard._our_entries(doc.get("hooks") or {}))
+                if c]
+        out.append((str(path), cmds, pinned))
+    return out
+
+
+def codex_our_hook_commands() -> list[str]:
+    """OUR guard hook's command strings in Codex's system requirements.toml, counted only where
+    that file also pins `[features].hooks = true`: without the pin a user who turned hooks off
+    locally runs none, ours included (hooks page). [] when none, or none readable."""
+    return [c for _where, cmds, pinned in _codex_hooks_by_source() if pinned for c in cmds]
+
+
+def codex_our_hook_where() -> list[str]:
+    """The requirements.toml files that carry OUR hook with hooks pinned on. [] when none."""
+    return [where for where, cmds, pinned in _codex_hooks_by_source() if cmds and pinned]

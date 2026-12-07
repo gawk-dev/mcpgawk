@@ -395,6 +395,27 @@ def managed_hook_where() -> str | None:
         return None
 
 
+def codex_managed_hook_where() -> str | None:
+    """The Codex counterpart: the requirements.toml whose hook covers Codex, or None."""
+    try:
+        from . import guard, managed_policy
+        if not guard.managed_hook_covers_codex():
+            return None
+        found = managed_policy.codex_our_hook_where()
+        return found[0] if found else None
+    except Exception:                              # noqa: BLE001 - the user-level line still prints
+        return None
+
+
+def _managed_by_client(managed_hook: str | None, managed_hooks: dict | None) -> dict[str, str]:
+    """client -> where the organisation's managed hook that covers it sits. `managed_hook` is the
+    Claude Code one (kept for callers written before Codex was covered)."""
+    out = {k: v for k, v in (managed_hooks or {}).items() if v}
+    if managed_hook:
+        out.setdefault("claude-code", managed_hook)
+    return out
+
+
 def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path | None",
            agents: dict[str, int], baseline_total: int, pending: list[str],
            baseline_words: str | None = None,
@@ -415,7 +436,7 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            facts_error: str | None = None, copy_problem: str | None = None,
            org_untrusted: str | None = None, no_key: bool = False,
            gateway: dict | None = None, monitor: dict | None = None,
-           managed_hook: str | None = None) -> str:
+           managed_hook: str | None = None, managed_hooks: dict | None = None) -> str:
     """The whole picture, ordered by what the reader must act on.
 
     `behaviour_tools is None` means "no profile" — distinct from 0, which would mean a profile that
@@ -526,8 +547,9 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
     paths = guard_path if isinstance(guard_path, dict) else (
         {"claude-code": guard_path} if guard_path else {})
     for client in sorted(hook_health):
-        if client == "claude-code" and managed_hook and hook_health[client] == "ok":
-            out.append(f"      {_label(client)} hook: {MANAGED_HOOK_WORDS}, {managed_hook}")
+        managed_where = _managed_by_client(managed_hook, managed_hooks).get(client)
+        if managed_where and hook_health[client] == "ok":
+            out.append(f"      {_label(client)} hook: {MANAGED_HOOK_WORDS}, {managed_where}")
         elif hook_health[client] != "absent" and paths.get(client):
             out.append(f"      {_label(client)} hook: {paths[client]}")
 
@@ -733,6 +755,7 @@ def collect() -> dict:
     except Exception:                              # noqa: BLE001
         hook_health, guard_path = {}, None
     managed_hook = managed_hook_where()
+    managed_hooks = {"codex": codex_managed_hook_where()}
 
     agents_error: str | None
     try:
@@ -935,7 +958,7 @@ def collect() -> dict:
     except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
         connectors = {}
     return dict(hook_health=hook_health, hook_problems=hook_problems, guard_path=guard_path,
-                managed_hook=managed_hook, agents=agents,
+                managed_hook=managed_hook, managed_hooks=managed_hooks, agents=agents,
                 connectors=connectors,
                   agents_error=agents_error,
                   baseline_total=baseline_total, baseline_words=baseline_words,
@@ -1042,7 +1065,7 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
     capable = _hook_capable()
     paths = collected.get("guard_path")
     paths = paths if isinstance(paths, dict) else ({"claude-code": paths} if paths else {})
-    managed = collected.get("managed_hook")
+    managed_by = _managed_by_client(collected.get("managed_hook"), collected.get("managed_hooks"))
     agents_rows = []
     for client, n in sorted((collected.get("agents") or {}).items()):
         hook = hook_health.get(client)
@@ -1051,8 +1074,10 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
         # Additive (S6): the file the hook that covers this agent lives in, and whose it is: the
         # organisation's managed hook for Claude Code where it covers, never then the user-level
         # settings file. FOUNDER "go" 7 Dec 2026 (0.1.98 changelog and its new words).
-        if client == "claude-code" and managed and hook == "ok":
-            hook_file, hook_from = managed, "managed"
+        # Codex likewise from its system requirements.toml (PROPOSED by Claude, NOT a founder
+        # decision).
+        if managed_by.get(client) and hook == "ok":
+            hook_file, hook_from = managed_by[client], "managed"
         elif hook not in ("off", "absent", "unsupported") and paths.get(client):
             hook_file, hook_from = str(paths[client]), "user"
         else:

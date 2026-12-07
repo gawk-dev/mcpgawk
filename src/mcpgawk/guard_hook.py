@@ -2825,6 +2825,21 @@ def _account_user_site(home: str, nt: bool | None = None) -> str | None:
 _HOME_UNKNOWN: str | None = None
 
 
+def _account_history(home: str) -> Path:
+    """The store the INSTALLED hook (-E) uses for an account home: `_not_steered` sets it, and
+    `installed_claim_dir` derives the claim folder from it, so the two never disagree."""
+    return Path(home) / ".mcpgawk" / "history.json"
+
+
+def installed_claim_dir() -> str:
+    """The claim folder (`_first_for_this_call`) of the hook as INSTALLED: run with -E, its store is
+    the OS account's (`_not_steered`), whatever this process's environment says. `mcpgawk org
+    managed-files --check` claims its synthetic call here first, so the hook it runs writes no row.
+    PROPOSED by Claude, NOT a founder decision (FOUNDER chose option A on 2026-12-07)."""
+    history = _account_history(_account_home())
+    return _claim_dir(os.path.join(os.path.dirname(os.path.abspath(str(history))), "calls.jsonl"))
+
+
 def _not_steered() -> None:
     """Under -E: drop the MCPGAWK_*/GAWK_* redirects, put the account's own home in HOME before any
     path is derived, and add the account's own user site (site.addsitedir: its .pth files are
@@ -2845,7 +2860,7 @@ def _not_steered() -> None:
     os.environ["HOME"] = home
     if os.name == "nt":
         os.environ["USERPROFILE"] = home
-    DEFAULT_HISTORY = Path(home) / ".mcpgawk" / "history.json"
+    DEFAULT_HISTORY = _account_history(home)
     DEFAULT_BEHAVIOUR = Path(home) / ".gawk" / "behaviour.json"
     if sys.flags.no_user_site:
         try:

@@ -91,7 +91,7 @@ def _agents() -> list[dict[str, Any]]:
     return out
 
 
-def _machine(hostname: bool, member: str = "") -> dict[str, Any]:
+def _machine(hostname: bool, member: str = "", checks: bool = True) -> dict[str, Any]:
     from . import __version__
     m: dict[str, Any] = {"install_id": install_id(), "version": str(__version__),
                          "os": platform.system().lower(),
@@ -116,10 +116,23 @@ def _machine(hostname: bool, member: str = "") -> dict[str, Any]:
         m["catalogue_version"] = stored_catalogue_version()
     except Exception:                              # noqa: BLE001 - a missing number, never a crash
         m["catalogue_version"] = None
+    if not checks:
+        # A machine that joined before the checks were named, whose person has not seen them yet
+        # (org.sends_checks): it sends exactly what it agreed to.
+        return m
+    try:
+        # The four checks (org_ticks): states and times only. Additive; PROPOSED by Claude, NOT a
+        # founder decision. The plane keeps only the fields it knows (plane/clean.py), so it drops
+        # these until it learns them.
+        from .org_ticks import for_report
+        m["ticks"] = for_report()
+    except Exception:                              # noqa: BLE001 - a missing check, never a crash
+        m["ticks"] = None
     return m
 
 
-def build(*, tool_names: bool = False, hostname: bool = False, member: str = "") -> dict[str, Any]:
+def build(*, tool_names: bool = False, hostname: bool = False, member: str = "",
+          checks: bool = True) -> dict[str, Any]:
     """The report for this machine, as it stands now. Reads the local store; writes only the
     install id, once."""
     from . import decide, history
@@ -177,7 +190,7 @@ def build(*, tool_names: bool = False, hostname: bool = False, member: str = "")
                 sv["approved_surface"] = by_sid[sv["id"]]
             else:
                 sv["state"] = "unchanged"
-    return {"schema": SCHEMA, "machine": _machine(hostname, member), "agents": _agents(),
+    return {"schema": SCHEMA, "machine": _machine(hostname, member, checks), "agents": _agents(),
             "servers": servers, "changes": changes}
 
 

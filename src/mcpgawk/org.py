@@ -60,6 +60,9 @@ def what_is_sent(*, tool_names: bool, hostname: bool, member: str) -> str:
         "    each coding agent here and whether its guard hook is on\n"
         "    each MCP server: its name, how many tools, whether it still matches its baseline\n"
         "    each change waiting for you: what kind and how many tools, not their text\n"
+        # The four checks (org_ticks): FOUNDER "yes" 7 Dec 2026.
+        "    four checks: is the managed hook file in place, when the guard hook last checked a\n"
+        "      call from each agent, is the approved list current, when a report last arrived\n"
         f"    names of changed tools: {yn(tool_names)}\n"
         f"    this machine's hostname: {yn(hostname)}\n"
         f"    a label for you: {member or 'no'}\n"
@@ -68,6 +71,21 @@ def what_is_sent(*, tool_names: bool, hostname: bool, member: str) -> str:
         "\n  See the exact report any time:  mcpgawk org report --print\n"
         "  Stop any time:                  mcpgawk org leave\n"
     )
+
+
+#: Said once to a person on a machine that joined before the report carried the four checks
+#: (org_ticks); the checks are sent from the next report after it is seen (FOUNDER 2026-12-07,
+#: option "a"). FOUNDER "yes" 7 Dec 2026: the wording.
+CHECKS_NOTICE = ("Reports from this machine now also carry four checks: is the managed hook file in "
+                 "place, when the guard hook last checked a call from each agent, is the approved "
+                 "list current, when a report last arrived. They are sent from the next report on. "
+                 "`mcpgawk org report --print` shows them; `mcpgawk org leave` stops all reporting.")
+
+
+def sends_checks(doc: dict[str, Any] | None) -> bool:
+    """Whether this joined machine's report carries the four checks: joined with the screen that
+    named them, or its person has seen CHECKS_NOTICE since."""
+    return isinstance(doc, dict) and doc.get("checks") is True
 
 
 def _confirm(question: str) -> bool:
@@ -92,7 +110,9 @@ def join(key: str, *, tool_names: bool = False, hostname: bool = False, member: 
     doc = {"v": VERSION, "key": key, "key_id": kid, "tool_names": bool(tool_names),
            "hostname": bool(hostname), "member": str(member or "")[:200],
            "joined_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-           "via": via if via in ("person", "device-management") else "person"}
+           "via": via if via in ("person", "device-management") else "person",
+           # This join's consent screen (what_is_sent) carried the four checks, so they are sent.
+           "checks": True}
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + f".{os.getpid()}.tmp")

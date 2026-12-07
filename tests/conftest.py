@@ -198,6 +198,15 @@ def _no_real_signin_child(monkeypatch):
     monkeypatch.setattr(panel, "_run_signin_cli", _refuse)
 
 
+def _real_codex_requirements_files():
+    from mcpgawk import managed_policy
+    return managed_policy._codex_requirements_files
+
+
+#: The shipped Codex reader, as imported, before `_never_the_real_managed_settings` replaces it.
+REAL_CODEX_REQUIREMENTS_FILES = _real_codex_requirements_files()
+
+
 @pytest.fixture(autouse=True)
 def _never_the_real_managed_settings(monkeypatch):
     """No test reads this machine's Claude Code managed settings (managed_policy, 2026-11-21).
@@ -210,6 +219,8 @@ def _never_the_real_managed_settings(monkeypatch):
     monkeypatch.setattr(managed_policy, "_system_dirs", lambda: [])
     monkeypatch.setattr(managed_policy, "_mdm_plists", lambda: [])
     monkeypatch.setattr(managed_policy, "_windows_registry", lambda: [])
+    # Codex's system requirements.toml (/etc/codex, %ProgramData%\OpenAI\Codex), 2026-12-07.
+    monkeypatch.setattr(managed_policy, "_codex_requirements_files", lambda: [])
     monkeypatch.setattr(managed_policy, "_remote_cache",
                         lambda: Path("/nonexistent/mcpgawk-test/remote-settings.json"))
 

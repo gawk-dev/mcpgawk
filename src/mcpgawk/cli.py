@@ -724,7 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "client id. Register the pinned redirect URI mcpgawk prints with the "
                         "provider first")
     s.add_argument("--oauth-client-secret-env", metavar="VAR",
-                   help="environment variable holding the pre-registered client's secret "
+                   help="environment variable that contains the pre-registered client's secret "
                         "(never passed on the command line; omit for a public client + PKCE)")
     s.add_argument("--oauth-redirect-uri",
                    help="override the pinned redirect URI (must match the provider's "
@@ -1023,8 +1023,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "For teams. `mcpgawk org report --print` shows the exact report this machine would "
             "send to your organisation's page: its agents and whether the guard hook is on, its "
-            "MCP servers and whether each still matches its baseline, and changes waiting for a "
-            "person. It never contains tool descriptions, arguments, environment values, "
+            "MCP servers and whether each still matches its baseline, changes waiting for a "
+            "person, and four checks on whether the guard hook is set up and working (`org status` "
+            "shows them). It never contains tool descriptions, arguments, environment values, "
             "credentials or file paths. A managed laptop sends it to the organisation plane its "
             "administrator set up. Approvers use `org key create`, `org sign` and `org machines` "
             "on their own machine."
@@ -1037,7 +1038,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "joined. send: send one report now. key create: make your approver key. "
                          "sign: approve what the organisation's machines ask for. machines: what "
                          "each machine last reported. managed-files --print: the Claude Code "
-                         "managed settings file that makes the guard hook the organisation's")
+                         "managed settings file that makes the guard hook the organisation's (--agent "
+                         "codex: the Codex requirements.toml lines)")
     # ONLY "create": a free-text positional here would take `org join <key>` and put the organisation
     # key on the command line, where any process can read it (test_the_key_cannot_be_given_...).
     og.add_argument("org_sub", nargs="?", default=None, choices=["create"],
@@ -1047,7 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
     og.add_argument("--plane", dest="org_plane", metavar="URL",
                     help="with sign or machines: your organisation's plane")
     og.add_argument("--json", dest="org_json", action="store_true",
-                    help="with machines: print JSON")
+                    help="with machines or status: print JSON")
     og.add_argument("--renew", dest="org_renew", action="store_true",
                     help="with sign: re-sign the current list as the next version even when nothing "
                          "new is approved (lists expire)")
@@ -1062,6 +1064,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "that count people; off by default")
     og.add_argument("--print", dest="org_print", action="store_true",
                     help="show the report and send nothing")
+    og.add_argument("--check", dest="org_check", action="store_true",
+                    help="with managed-files: run the hook command of the file placed on this "
+                         "machine once, for a server nobody can have approved, and say whether it "
+                         "blocked (no call-log row is written)")
+    og.add_argument("--agent", dest="org_agent", choices=["claude-code", "codex"],
+                    default="claude-code",
+                    help="with managed-files: which agent's file (default claude-code; codex "
+                         "prints requirements.toml lines)")
     og.add_argument("--tool-names", action="store_true",
                     help="include the names of changed tools (off by default)")
     og.add_argument("--hostname", action="store_true",
@@ -3356,9 +3366,19 @@ def _org(args) -> int:
     """`mcpgawk org join | leave | status | send`, and the approver's key, sign and machines."""
     from . import history, org
     if args.action == "status":
+        # The four checks (org_ticks, FOUNDER 2026-12-07 "1 and 2", item 2) are said whether or
+        # not this machine joined: a and b are about this machine's agents. PROPOSED by Claude,
+        # NOT a founder decision: their place here and the --json shape.
+        from . import org_ticks
         doc = org.joined()
+        checks = org_ticks.ticks()
+        if args.org_json:
+            import json as _json
+            print(_json.dumps({"joined": doc is not None, "ticks": checks}, sort_keys=True))
+            return 0
         if doc is None:
             print("  organisation: not joined. This machine reports to nobody.")
+            print("\n".join(org_ticks.lines(checks)))
             return 0
         from . import org_send
         st = org_send.state()
@@ -3372,6 +3392,18 @@ def _org(args) -> int:
         said = org_send.notice(always=True, cover=_cover_here())
         if said:
             print(f"    {said}")
+        if not org.sends_checks(doc):
+            # Joined before the report carried the checks: said here, and sent from the next
+            # report once a PERSON has seen it (FOUNDER 2026-12-07, option "a"). Not from an agent
+            # session: seeing it there is not the person seeing it.
+            print(f"    {org.CHECKS_NOTICE}")
+            if history.approval_blocked_reason("Agreeing to send the checks") is None:
+                org.remember(checks=True,
+                             checks_seen_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            else:
+                print("    They start once you run `mcpgawk org status` yourself, in your own "
+                      "terminal.")
+        print("\n".join(org_ticks.lines(checks)))
         return 0
     if args.action == "send":
         from . import org_send
@@ -3932,10 +3964,21 @@ def _dispatch(argv: list[str] | None = None) -> int:
     if args.cmd == "org" and args.action == "managed-files":
         # Printing only: placing it under the system folder is an administrator's step (S6).
         from . import org_managed
-        if not args.org_print:
-            print("mcpgawk org managed-files: add --print to see the file. Nothing is written.",
-                  file=sys.stderr)
+        if args.org_check and args.org_print:
+            print("mcpgawk org managed-files: use --print or --check, not both.", file=sys.stderr)
             return 2
+        if args.org_check:
+            # Runs the PLACED file's hook once (org_check, FOUNDER 2026-12-07 option A).
+            from . import org_check
+            return org_check.check(args.org_agent)
+        if not args.org_print:
+            print("mcpgawk org managed-files: add --print to see the file, or --check to test the "
+                  "one placed on this machine. Nothing is written.", file=sys.stderr)
+            return 2
+        if args.org_agent == "codex":
+            sys.stdout.write(org_managed.codex_text())
+            print(org_managed.codex_notes(), file=sys.stderr)
+            return 0
         sys.stdout.write(org_managed.text())
         print(org_managed.notes(), file=sys.stderr)
         return 0
@@ -3957,7 +4000,9 @@ def _dispatch(argv: list[str] | None = None) -> int:
         print(_json.dumps(org_report.build(
             tool_names=args.tool_names or bool(chosen.get("tool_names")),
             hostname=args.hostname or bool(chosen.get("hostname")),
-            member=args.member or str(chosen.get("member") or "")), indent=2, sort_keys=True))
+            member=args.member or str(chosen.get("member") or ""),
+            # Not joined: a join now shows the checks, so they would be sent.
+            checks=org.sends_checks(chosen) if chosen else True), indent=2, sort_keys=True))
         return 0
 
     if args.cmd == "install-node":

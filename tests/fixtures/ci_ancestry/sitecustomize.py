@@ -66,7 +66,21 @@ _anchor_dir = os.environ.get("MCPGAWK_TEST_ANCHOR_DIR")
 _anchor_owner_is_me = os.environ.get("MCPGAWK_TEST_ANCHOR_OWNER") == "me"
 _REAL_UID = os.getuid() if hasattr(os, "getuid") else None
 
-if _anchor_dir:
+# ── the machine's managed settings (2026-12-07) ───────────────────────────────────────────────────
+# Claude Code's managed settings (/Library/Application Support/ClaudeCode, /etc/claude-code,
+# %ProgramFiles%\ClaudeCode, the managed-preferences plists, HKLM) and Codex's system
+# requirements.toml (/etc/codex, %ProgramData%\OpenAI\Codex) are fixed system paths that follow no
+# environment variable in the product (an override would let anyone fake organisation cover). Once
+# the founder placed a real managed drop-in on this Mac, every child the suite spawned saw the
+# organisation's hook: `guard install` added no user-level hook and status named the real file.
+# MCPGAWK_TEST_MANAGED_DIR moves them for THIS test harness only: after any copy of
+# managed_policy.py executes, it reads <dir>/ClaudeCode and <dir>/codex/requirements.toml, and no
+# plist or registry. Unset, it defaults to a sibling of MCPGAWK_TEST_ANCHOR_DIR, so every scratch
+# env that carries the anchor seal carries this one too. Both unset = untouched.
+_managed_dir = os.environ.get("MCPGAWK_TEST_MANAGED_DIR") or (
+    os.path.join(os.path.dirname(_anchor_dir), "no-managed-settings") if _anchor_dir else None)
+
+if _anchor_dir or _managed_dir:
     from importlib.machinery import SourceFileLoader as _SFL
     from pathlib import Path as _Path
 
@@ -81,6 +95,15 @@ if _anchor_dir:
             import time as _t
             _t.sleep(60)
         _run_source(self, module)
+        if _managed_dir and str(getattr(module, "__file__", "") or "").endswith(
+                os.sep + "managed_policy.py") and hasattr(module, "_system_dirs"):
+            _md = _Path(_managed_dir)
+            module._system_dirs = lambda: [_md / "ClaudeCode"]
+            module._mdm_plists = lambda: []
+            module._windows_registry = lambda: []
+            module._codex_requirements_files = lambda: [_md / "codex" / "requirements.toml"]
+        if not _anchor_dir:
+            return
         if str(getattr(module, "__file__", "") or "").endswith(os.sep + "approval_lock.py") \
                 and isinstance(getattr(module, "ANCHOR_DIRS", None), dict):
             module.ANCHOR_DIRS = {p: _Path(_anchor_dir) for p in module.ANCHOR_DIRS}
