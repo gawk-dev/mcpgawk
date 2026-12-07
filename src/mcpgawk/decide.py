@@ -159,8 +159,9 @@ def _esc(text: object) -> str:
     return html.escape(str(text), quote=True)
 
 
-def _diff_block(report: drift.DriftReport) -> str:
-    """The evidence, in the order a person needs it: what is dangerous, then what merely moved."""
+def _diff_block(report: drift.DriftReport, cover: str | None = None) -> str:
+    """The evidence, in the order a person needs it: what is dangerous, then what merely moved.
+    `cover` is status.hold_cover for this machine (render_page's), for `_hint_row`."""
     rows: list[str] = []
     if report.unreadable:
         # There is no evidence to show, and the page must say so rather than fall through to
@@ -195,7 +196,7 @@ def _diff_block(report: drift.DriftReport) -> str:
                     + (f'<div class="was">{_esc(before)}</div><div class="now">{_esc(after)}</div>'
                        if before or after else "") + "</div>")
     for tool in report.annotation_changed:
-        rows.append(_hint_row(report, tool, mark="⚠ "))
+        rows.append(_hint_row(report, tool, mark="⚠ ", cover=cover))
     # A server-level change no tool row shows (files-extension item 1): without it an
     # extensions-only change read "No detail recorded." beside the Trust button.
     # A delivered skill that differs (the MCP skills extension): instructions the server hands
@@ -236,7 +237,8 @@ def _param_row(report: drift.DriftReport, tool: str, mark: str = "") -> str:
             f'{_esc(report.schema_summary(tool))}</div>{body}</div>')
 
 
-def _hint_row(report: drift.DriftReport, tool: str, mark: str = "") -> str:
+def _hint_row(report: drift.DriftReport, tool: str, mark: str = "",
+              cover: str | None = None) -> str:
     """The annotation row with its was/now. Red only when something widened: writing the spec
     defaults down is not a relabel, and calling it one taught approvers to fear honest servers."""
     moves = report.hint_moves(tool)
@@ -254,10 +256,10 @@ def _hint_row(report: drift.DriftReport, tool: str, mark: str = "") -> str:
         body = (f'<div class="moves">'
                 f'{_esc(chr(10).join(f"{n}: {w} → {v}" for n, w, v in moves))}</div>')
     return (f'<div class="{cls}"><div class="lbl">{head}{_esc(tool)} — '
-            f'{_esc(report.hint_summary(tool))}</div>{body}</div>')
+            f'{_esc(report.hint_summary(tool, cover))}</div>{body}</div>')
 
 
-def _unshown_block(unshown: Any) -> str:
+def _unshown_block(unshown: Any, cover: str | None = None) -> str:
     """The changes the diff above leaves out (history.unshown_changes), each with its sighting's own
     diff, or the plain fact that its text is gone. Empty when there are none."""
     if not unshown:
@@ -269,7 +271,7 @@ def _unshown_block(unshown: Any) -> str:
         tools = ", ".join(u.get("tools") or [])
         if u.get("report") is not None:
             parts.append(f'<div class="ev"><div class="lbl">{_esc(tools)} — the sighting of '
-                         f'{_esc(day)}:</div></div>' + _diff_block(u["report"]))
+                         f'{_esc(day)}:</div></div>' + _diff_block(u["report"], cover))
         else:
             parts.append(f'<div class="ev"><div class="lbl">{_esc(tools)} — changed on {_esc(day)}'
                          '</div><div class="now">That sighting is no longer on record (the history '
@@ -372,9 +374,9 @@ def render_page(items: list[dict[str, Any]], token: str, note: str = "",
   </div>
   <p class="sub">{_esc(it.get('head') or 'Changed since its baseline')}{(' · last seen ' + _esc(it['seen_at'])) if it['seen_at'] else ''}.
      {gate}</p>
-  {_diff_block(r)}
+  {_diff_block(r, cover)}
   {_total_line(it.get('since_original'))}
-  {_unshown_block(it.get('unshown'))}
+  {_unshown_block(it.get('unshown'), cover)}
   {(f'''<form method="POST" action="/decide">
     <input type="hidden" name="token" value="{_esc(token)}">
     <input type="hidden" name="key" value="{_esc(it['key'])}">

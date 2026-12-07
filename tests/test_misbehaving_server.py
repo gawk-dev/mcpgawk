@@ -65,7 +65,8 @@ def test_a_server_that_never_answers_is_TIMED_OUT_not_unreachable():
     assert snap.error_kind == "timed-out", (
         f"a server that accepted the connection and went quiet must not read as "
         f"{snap.error_kind!r} — that sends the user to check an address that is correct")
-    assert "no MCP response within" in snap.error
+    # Was "no MCP response within"; the step it hung at is named since 6 Dec 2026 (FOUNDER-approved).
+    assert snap.error == "it never answered initialize"
 
     state, reason = fleet.state_of(label.build_label(snap, measure(snap)))
     assert state == "TIMED-OUT"

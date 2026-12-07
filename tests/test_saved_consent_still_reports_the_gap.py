@@ -26,7 +26,7 @@ def test_a_saved_remote_only_consent_still_names_the_skipped_local_server(monkey
     monkeypatch.setattr(cli, "_store_or_say_why", lambda: ({}, None))
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: False)                 # skip verify
 
-    def _capture(store, guard_line, unchecked=None):
+    def _capture(store, guard_line, unchecked=None, cover=None):
         captured["unchecked"] = unchecked
         return "report"
     monkeypatch.setattr(protect, "protection_report", _capture)

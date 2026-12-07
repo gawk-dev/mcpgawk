@@ -237,7 +237,27 @@ async def list_all_tools(session: Any) -> Any:
     return SimpleNamespace(tools=await _list_all(session, "list_tools", "tools"))
 
 
-async def _snapshot(session: ClientSession, name: str, transport: str) -> ServerSnapshot:
+#: A stdio server that hung, said at the step it stopped (FOUNDER-approved wording, 6 Dec 2026).
+HUNG_AT_INITIALIZE = "it never answered initialize"
+HUNG_AT_TOOLS_LIST = "it answered initialize, then never answered tools/list"
+
+#: A server that answered the handshake and returned JSON-RPC "Method not found" (-32601) to
+#: `tools/list`, as the scan prints it (FOUNDER, 6 Dec 2026).
+REFUSED_TOOL_LIST = "the server refused the tool list (Method not found)"
+_METHOD_NOT_FOUND = -32601
+
+
+def _method_not_found(exc: BaseException) -> bool:
+    """A JSON-RPC "Method not found" error from the server, by its CODE, never its message."""
+    try:
+        from mcp.shared.exceptions import MCPError
+    except ImportError:                                   # pragma: no cover - an mcp dep
+        return False
+    return isinstance(exc, MCPError) and getattr(exc, "code", None) == _METHOD_NOT_FOUND
+
+
+async def _snapshot(session: ClientSession, name: str, transport: str,
+                    answered: list | None = None) -> ServerSnapshot:
     # LEGACY FIRST, modern as the fallback — deliberately, and the order matters twice over.
     # The 2026-07-28 revision replaces `initialize` with a stateless `server/discover`, and the
     # spec is backward-incompatible BOTH ways: a post-upgrade server may refuse `initialize`
@@ -267,6 +287,11 @@ async def _snapshot(session: ClientSession, name: str, transport: str) -> Server
         # extension is advertised nowhere else). Kept as evidence, exactly as on the legacy path.
         capabilities = _capabilities_of(disc)
         extensions_asked = True
+    if answered is not None:
+        # The handshake was answered. A later failure (`tools/list` refused) is NOT a child
+        # that exited before answering initialize, and the stdio wrapper must not say it was.
+        # Each step answered is marked by name, so a hang can be said at the step it stopped.
+        answered.append("initialize")
     snap = ServerSnapshot(
         name=name,
         transport=transport,
@@ -286,12 +311,21 @@ async def _snapshot(session: ClientSession, name: str, transport: str) -> Server
     no_tools: Exception | None = None
     try:
         snap.tools = _dump(await _list_all(session, "list_tools", "tools"))
+        if answered is not None:
+            answered.append("tools/list")
     except ListingIncomplete:
         raise
     except Exception as exc:      # noqa: BLE001 - re-raised below unless skills explain it
+        if answered is not None:
+            answered.append("tools/list")             # answered, with an error
         # A server that DELIVERS SKILLS AND DECLARES NO TOOLS answers `tools/list` with "method
         # not found", as the spec tells it to. That is "asked, none", not an unreachable server,
         # but only once its skills have actually been read (below). Otherwise: the old failure.
+        if _method_not_found(exc):
+            # Said in words where the error is printed (`_bounded`): the server answered the
+            # handshake and refused this one request (FOUNDER, 6 Dec 2026). The exception itself,
+            # and so its classification (`_kind_of`), is unchanged.
+            exc.mcpgawk_refused_tool_list = True
         if "tools" in (capabilities or {}):
             raise
         no_tools = exc
@@ -475,7 +509,8 @@ async def _bounded(coro_factory, name: str, transport: str, timeout: float,
     except Exception as e:  # noqa: BLE001 — surface, never crash the scan
         real = _unwrap(e)
         status = status_hint() if status_hint is not None else None
-        detail = f"{type(real).__name__}: {real}"
+        detail = (REFUSED_TOOL_LIST if getattr(real, "mcpgawk_refused_tool_list", False)
+                  else f"{type(real).__name__}: {real}")
         if status is not None and status >= 400 and str(status) not in detail:
             # The streamable client drops the status from its error; say what the server answered.
             detail += f" (HTTP {status})"
@@ -662,15 +697,24 @@ async def probe_stdio(name: str, command: str, args: list[str] | None = None,
     """
     import tempfile
 
+    answered: list = []
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errlog:
         async def _do():
             params = StdioServerParameters(command=command, args=args or [],
                                            env={**os.environ, **(env or {})})
             async with stdio_client(params, errlog=errlog) as (read, write):
                 async with ClientSession(read, write) as session:
-                    return await _snapshot(session, name, "stdio")
+                    return await _snapshot(session, name, "stdio", answered)
 
         snap = await _bounded(_do, name, "stdio", timeout)
+        if snap.error_kind == "timed-out":
+            # THE STEP IT HUNG AT (FOUNDER-approved wording, 6 Dec 2026), in place of "no MCP
+            # response within Ns": the handshake, or the tool list after it. A hang later still
+            # (prompts, resources, skills) keeps the general words.
+            hung = (HUNG_AT_INITIALIZE if "initialize" not in answered
+                    else HUNG_AT_TOOLS_LIST if "tools/list" not in answered else None)
+            if hung:
+                snap = replace(snap, error=hung)
         if snap.error:
             detail = _stderr_tail(errlog)
             if detail:
@@ -689,7 +733,7 @@ async def probe_stdio(name: str, command: str, args: list[str] | None = None,
                 snap = replace(snap, error=f"{snap.error} — the server said: {detail}"
                                      + (f" — hint: {hint}" if hint else ""),
                                error_kind=kind)
-            elif snap.error_kind == "server-failed":
+            elif snap.error_kind == "server-failed" and not answered:
                 # It spawned and died without a word. Say that, rather than leaving the bare
                 # protocol message ("Connection closed") to be read as a network fault.
                 snap = replace(snap, error=f"{snap.error} — the process exited before answering "

@@ -5209,8 +5209,24 @@ def _render_stored(d: dict[str, Any], token: str = "", action: dict | None = Non
         _esc_ = getattr(rep, "escalated", None)
         if _inj is None and _esc_ is None:
             _inj = list(rep.hostile)
+        def _schema_how(t: str) -> str:
+            _was, _now = (rep.props or {}).get(t, ([], []))
+            _new = [p for p in _now if p not in _was]
+            _gone = [p for p in _was if p not in _now]
+            _pl = lambda xs: "parameter" if len(xs) == 1 else "parameters"  # noqa: E731
+            return "; ".join(([f"new {_pl(_new)}: {', '.join(_new)}"] if _new else [])
+                             + ([f"{_pl(_gone)} removed: {', '.join(_gone)}"] if _gone else []))
+
         for t in (_inj or [])[:2]:
             named.add(t)
+            if t not in rep.changed and t in rep.schema_changed:
+                # The description is as approved; the finding is in the parameters (FOUNDER,
+                # 6 Dec 2026). The schema sentence below, with the rug-pull words.
+                _how = _schema_how(t)
+                bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">changed its '
+                            f'input schema since its baseline{(" — " + _esc(_how)) if _how else ""}'
+                            ' — the rug-pull signature.</span>')
+                continue
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">rewrote its own '
                         'description since its baseline — the rug-pull signature.</span>')
         for t in [x for x in (_esc_ or []) if x not in (_inj or [])][:2]:
@@ -5244,12 +5260,7 @@ def _render_stored(d: dict[str, Any], token: str = "", action: dict | None = Non
         for t in [x for x in rep.schema_changed if x not in named][:2]:
             # A schema change had no sentence at all: it was only ever counted (W18).
             named.add(t)
-            _was, _now = (rep.props or {}).get(t, ([], []))
-            _new = [p for p in _now if p not in _was]
-            _gone = [p for p in _was if p not in _now]
-            _pl = lambda xs: "parameter" if len(xs) == 1 else "parameters"  # noqa: E731
-            _how = "; ".join(([f"new {_pl(_new)}: {', '.join(_new)}"] if _new else [])
-                             + ([f"{_pl(_gone)} removed: {', '.join(_gone)}"] if _gone else []))
+            _how = _schema_how(t)
             bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">changed its input '
                         f'schema{(" — " + _esc(_how)) if _how else ""}.</span>')
         for t in [x for x in rep.annotation_changed
@@ -5257,8 +5268,11 @@ def _render_stored(d: dict[str, Any], token: str = "", action: dict | None = Non
             named.add(t)
             # An escalated key already has its sentence above; this is for a plain relabel.
             _moves = "; ".join(f"{n}: {w} → {v}" for n, w, v in rep.hint_moves(t))
-            bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">changed its safety '
-                        f'hints, nothing widened{(" — " + _esc(_moves)) if _moves else ""}.</span>')
+            from .drift import safer_hints_words as _safer_words
+            _said = (_safer_words(_cover) if rep.safer_claims(t)
+                     else "changed its safety hints, nothing widened")
+            bits.append(f'<span class="nm">{_esc(t)}</span> <span class="dim">{_esc(_said)}'
+                        f'{(" — " + _esc(_moves)) if _moves else ""}.</span>')
         _all = set(rep.hostile) | set(_inj or []) | set(_esc_ or []) | set(rep.added) \
             | set(rep.removed) | set(rep.changed) | set(rep.annotation_changed) \
             | set(rep.schema_changed)
@@ -5306,8 +5320,8 @@ def _render_stored(d: dict[str, Any], token: str = "", action: dict | None = Non
             else:
                 what = (", ".join(f'{t} ({days[t] or "date not recorded"})' for t in sorted(latch))
                         + " changed and changed back")
-            rest = "; ".join(f"{t}: {_hold.TOOL_WHY.get(c, _hold.TOOL_WHY[_hold.UNATTRIBUTED])}"
-                             for t, c in sorted(result.blocked.items()) if t not in latch)
+            rest = "; ".join(f"{t}: {_hold.tool_why(result, t)}"
+                             for t in sorted(result.blocked) if t not in latch)
             why = what + (f"; {rest}" if rest else "")
         return (f'<span class="chip {cls} say"><i></i>{_esc(_hold_row(k))}'
                 f'{" — " + _esc(why) if why else ""}</span>')
@@ -10805,8 +10819,9 @@ def _kinds_phrase(report) -> str:
     return ", ".join(words[:-1]) + " and " + words[-1]
 
 
-def _next_diff(report) -> str:
-    """decide's diff order (dangerous first), with `_change_excerpt` for the text pairs."""
+def _next_diff(report, cover: str | None = None) -> str:
+    """decide's diff order (dangerous first), with `_change_excerpt` for the text pairs. `cover`
+    is `_hold_cover(d)` of the caller, for the annotation row's words (`decide._hint_row`)."""
     rows: list[str] = []
     if getattr(report, "unreadable", None):
         return ('<div class="ev danger"><div class="lbl">This baseline could not be read</div>'
@@ -10819,6 +10834,16 @@ def _next_diff(report) -> str:
     if _injected is None:
         _injected = list(report.hostile)
     for tool in _injected:
+        if tool not in report.changed and tool in report.schema_changed:
+            # The description is as approved; the finding is in the parameters (FOUNDER, 6 Dec
+            # 2026). The panel's schema words; the parameter row below has the was/now.
+            _new = report.gained_params(tool)
+            _how = (f" — new {'parameter' if len(_new) == 1 else 'parameters'}: "
+                    f"{', '.join(_new)}" if _new else "")
+            rows.append(f'<div class="ev danger"><div class="lbl">{_esc(tool)} — changed its '
+                        f'input schema since its baseline{_esc(_how)}: the rug-pull signature'
+                        '</div></div>')
+            continue
         rows.append(f'<div class="ev danger"><div class="lbl">{_esc(tool)} — rewrote its own '
                     'description since its baseline: the rug-pull signature</div>'
                     + _change_excerpt(*texts.get(tool, ("", ""))) + '</div>')
@@ -10838,7 +10863,7 @@ def _next_diff(report) -> str:
         # One row per key, with the was/now (the walk of 0.1.75 showed the escalated tool twice).
         # The same row the decide page writes: a rule in one file is not a rule.
         from .decide import _hint_row
-        rows.append(_hint_row(report, tool))
+        rows.append(_hint_row(report, tool, cover=cover))
     for tool in report.schema_changed:
         # The same row the decide page writes, with each parameter's was/now.
         from .decide import _param_row
@@ -11251,7 +11276,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                       if it["seen_at"] and it["seen_at"] != (it.get("first_seen_at") or "")
                       .removeprefix("by:") else ''))
             evidence = ('<h2>What changed</h2>' + _next_tally(it["report"])
-                        + _next_diff(it["report"]))
+                        + _next_diff(it["report"], _cover))
             acts = (f'<form method="POST" action="/"><input type="hidden" name="token" value="{tok}">'
                     f'<input type="hidden" name="key" value="{_esc(it["key"])}">'
                     f'<input type="hidden" name="back" value="next">{skip_field}'

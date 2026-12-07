@@ -105,6 +105,18 @@ def box(tmp_path, monkeypatch):
     return Box(tmp_path, monkeypatch)
 
 
+@pytest.fixture
+def hooked(box, tmp_path, monkeypatch):
+    """`box` with Claude Code's guard hook installed in its home: the hook these tests run as a
+    process is then the one the machine has, and the first run says calls ARE blocked (FOUNDER,
+    6 Dec 2026, "Ok": only where a guard hook is installed)."""
+    from mcpgawk import agents, guard, status
+    monkeypatch.setenv("MCPGAWK_PROTECTED", str(tmp_path / "protected-agents.json"))
+    guard.install_for(agents.ADAPTERS["claude-code"], python=sys.executable)
+    assert status.hold_cover_here() == "all", "the hooked first run is not hooked"
+    return box
+
+
 def _tty(monkeypatch):
     """A terminal on both ends. Patched INSIDE the test, after capsys has swapped the streams, so
     the check sees the captured ones (tests/test_first_run_offers_verify.py does the same)."""
@@ -137,7 +149,7 @@ def test_yes_approves_all_n_and_then_all_n_calls_pass(box, monkeypatch, capsys):
         assert proc.returncode == 0 and not _held("claude", proc), (n, proc.stdout, proc.stderr)
 
 
-def test_no_leaves_all_n_blocked_each_naming_the_fix_to_the_person(box, monkeypatch, capsys):
+def test_no_leaves_all_n_blocked_each_naming_the_fix_to_the_person(hooked, box, monkeypatch, capsys):
     _tty(monkeypatch)
     monkeypatch.setattr("builtins.input", lambda prompt="": "n")
     cli._offer_approve_all()
@@ -196,7 +208,7 @@ def test_nothing_to_approve_asks_nothing(box, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_a_configured_server_the_scan_never_measured_is_said_and_stays_held(box, monkeypatch,
+def test_a_configured_server_the_scan_never_measured_is_said_and_stays_held(hooked, box, monkeypatch,
                                                                              capsys):
     """Yes can only approve what a scan recorded. A configured server with no sighting gets a fleet
     entry and no baseline, so it stays held; the count must not claim it."""
@@ -380,7 +392,10 @@ def test_a_configured_server_with_no_recorded_tools_says_so(box, monkeypatch, ca
     monkeypatch.setattr("builtins.input", lambda prompt="": "y")
     cli._offer_approve_all()
     out = capsys.readouterr().out
-    assert "Calls to these are still blocked: epsilon" in out and "recorded no tools" in out
+    # `box` has no guard hook, so nothing is blocked and the line says so (FOUNDER, 6 Dec 2026,
+    # "Ok"); the hooked words are tests/test_a_call_is_never_held.py's.
+    assert ("epsilon: none of their calls are blocked, no guard hook is installed here" in out
+            and "recorded no tools" in out), out
     assert "not in an agent config" not in out
 
 

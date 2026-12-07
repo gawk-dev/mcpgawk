@@ -344,28 +344,37 @@ def _declared_defaults():
 
 
 def test_the_scan_prints_each_hint_was_and_now():
-    text = drift.render("tently", _declared_defaults())
-    assert "nothing widened" in text, text
-    assert "openWorldHint: not set (means true) → true" in text, text
+    text = drift.render("tently", _declared_defaults(), cover="all")   # every agent hooked
+    # Tently's three real moves claim the tool is safer (FOUNDER, 6 Dec 2026); was "nothing widened".
+    assert "safety hints changed: it now claims to be safer, so its calls are blocked until you approve it again" in text and "nothing widened" not in text, text
+    # openWorldHint: not set (means true) → true is no move at all and is no longer listed
+    # (FOUNDER, 6 Dec 2026: a default written down is not a change).
+    assert "openWorldHint: not set (means true) → true" not in text, text
     assert "readOnlyHint: not set (means false) → true" in text, text
     assert "relabelled itself" not in text and "ESCALATION" not in text, text
 
 
 def test_the_decide_page_shows_the_was_now_and_is_not_red():
-    block = decide._diff_block(_declared_defaults())
+    block = decide._diff_block(_declared_defaults(), "all")   # every agent hooked
     assert "ev danger" not in block, block
-    assert "nothing widened" in block, block
+    assert "safety hints changed: it now claims to be safer, so its calls are blocked until you approve it again" in block and "nothing widened" not in block, block
     # One plain line per hint, no red "now" under "nothing widened" (walk of 0.1.81).
     assert 'class="moves"' in block and 'class="now"' not in block, block
-    assert "openWorldHint: not set (means true) → true" in block, block
+    # openWorldHint: not set (means true) → true is no move at all and is no longer listed
+    # (FOUNDER, 6 Dec 2026: a default written down is not a change).
+    assert "openWorldHint: not set (means true) → true" not in block, block
+    assert "readOnlyHint: not set (means false) → true" in block, block
 
 
 def test_the_panel_rows_match_the_decide_page():
     from mcpgawk import panel
     r = _declared_defaults()
-    rows = panel._next_diff(r)
-    assert "ev danger" not in rows and "nothing widened" in rows, rows
-    assert 'class="moves"' in rows and "openWorldHint: not set (means true) → true" in rows, rows
+    rows = panel._next_diff(r, "all")                          # every agent hooked
+    assert "ev danger" not in rows and "safety hints changed: it now claims to be safer, so its calls are blocked until you approve it again" in rows and "nothing widened" not in rows, rows
+    # openWorldHint: not set (means true) → true is no move at all and is no longer listed
+    # (FOUNDER, 6 Dec 2026: a default written down is not a change).
+    assert 'class="moves"' in rows and "readOnlyHint: not set (means false) → true" in rows, rows
+    assert "openWorldHint: not set (means true) → true" not in rows, rows
     assert "relabelled itself" not in rows, rows
 
 
@@ -467,7 +476,7 @@ def test_a_record_without_the_summary_still_compares_and_says_inputs_changed():
     assert "input schema CHANGED: send" in drift.render("s", r)
 
 
-@pytest.mark.parametrize("change", ["optional-param", "hint-narrowed"])
+@pytest.mark.parametrize("change", ["optional-param"])
 def test_a_schema_change_still_queues_rather_than_blocks(change, changed_server):
     # FOUNDER 2026-08-15: every other schema change waits for sign-off without blocking; the
     # article's "first group" is unchanged by showing the diff (HANDOFF 2026-10-20). The rule is
@@ -481,6 +490,27 @@ def test_a_schema_change_still_queues_rather_than_blocks(change, changed_server)
     assert status.queued_keys(store, path) == {key}
     page = decide.render_page([item], "T", cover="all")
     assert "Changed, still passing" in page and "Held:" not in page and "tool blocked" not in page
+
+
+def test_a_narrowed_hint_blocks_that_tool(changed_server):
+    # Was "hint-narrowed" in the test above (queued, not blocked) until the FOUNDER's decision of
+    # 6 Dec 2026 ("block it."): a tool that now claims to be safer is blocked like a widening.
+    from mcpgawk import hold
+    key = changed_server.add("six", "hint-narrowed")
+    store, path = changed_server.load(), changed_server.path
+    [item] = decide.pending_decisions(store, path)
+    assert hold.hold_state(item["hold"]) == hold.PARTLY
+    assert set(item["hold"].blocked.values()) == {hold.SAFER}
+    assert item["key"] == key
+    page = decide.render_page([item], "T", cover="all")
+    assert hold.PARTLY_WORDS_ONE in page and "Changed, still passing" not in page
+
+
+@pytest.mark.parametrize("change", ["hint-narrowed", "destination-param"])
+def test_a_blocked_change_is_not_in_the_queued_set(change, changed_server):
+    # status.queued_keys holds changes that still pass; a narrowing now leaves it as a widening does.
+    changed_server.add("six", change)
+    assert status.queued_keys(changed_server.load(), changed_server.path) == set()
 
 
 def test_a_parameter_wording_change_names_what_the_summary_cannot_see():

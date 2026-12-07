@@ -655,6 +655,18 @@ class DriftReport:
         # as "Alsoread". Quoting the payload has to be faithful or it is worse than useless.
         return "".join(a[min(s[0] for s in spans):max(s[1] for s in spans)]).strip() or None
 
+    def inserted_fragments(self, key: str) -> list[str]:
+        """Each run of words the new description gained, SEPARATELY. `insertion` quotes first
+        change to last, which carries every unchanged sentence between two edits; a detector run
+        on that span finds what the approved text already said. This is what was inserted, only."""
+        pair = self.texts.get(key)
+        if not pair:
+            return []
+        b, a = _words(pair[0]), _words(pair[1])
+        sm = difflib.SequenceMatcher(None, b, a, autojunk=False)
+        return [frag for tag, _, _, j1, j2 in sm.get_opcodes()
+                if tag in ("insert", "replace") and (frag := "".join(a[j1:j2]).strip())]
+
     @property
     def protocol_migration(self) -> bool:
         """Is the protocol move a FORWARD spec upgrade — i.e. the server adopting a newer revision?
@@ -762,10 +774,7 @@ class DriftReport:
         Only absent/None takes the default; any other value is compared exactly as declared."""
         before, after = self.annos.get(key, ({}, {}))
 
-        def declared(ann: dict, hint: str) -> Any:
-            value = ann.get(hint) if isinstance(ann, dict) else None
-            return _MCP_DEFAULT_HINTS[hint] if value is None else value
-
+        declared = effective_hint
         out = []
         for hint in ("readOnlyHint", "idempotentHint"):
             if declared(before, hint) is True and declared(after, hint) is not True:
@@ -774,6 +783,25 @@ class DriftReport:
             if declared(before, hint) is not True and declared(after, hint) is True:
                 out.append(f"gained {hint}")
         return out
+
+    def safer_claims(self, key: str) -> list[str]:
+        """Annotation changes that make the tool CLAIM to be safer: the mirror of `escalations`,
+        on the same effective values, each as `hint: was → now` (`destructiveHint: true → false`).
+        After approval these block like a widening (FOUNDER, 6 Dec 2026: "block it."), through
+        `history._permission_growth` only: the approval record and the red rows keep reading
+        `escalations`. A default written down moves nothing here. `decision.safer_claims_in` reads
+        these items back by their shape, so the denial says what they are."""
+        before, after = self.annos.get(key, ({}, {}))
+        moved = []
+        for hint in ("readOnlyHint", "idempotentHint"):
+            if effective_hint(before, hint) is not True and effective_hint(after, hint) is True:
+                moved.append(hint)
+        for hint in ("destructiveHint", "openWorldHint"):
+            if effective_hint(before, hint) is True and effective_hint(after, hint) is not True:
+                moved.append(hint)
+        return [f"{h}: {json.dumps(effective_hint(before, h))} → "
+                f"{json.dumps(effective_hint(after, h))}"
+                for h in _MCP_DEFAULT_HINTS if h in moved]
 
     def hint_moves(self, key: str) -> list[tuple[str, str, str]]:
         """Each annotation that moved, as `(name, was, now)` display strings — the was/now an
@@ -793,14 +821,21 @@ class DriftReport:
 
         hints = list(_MCP_DEFAULT_HINTS)
         names = hints + sorted((set(before) | set(after)) - set(hints))
+        # A behaviour hint is listed only when what it MEANS moved (`effective_hint`): "not set
+        # (means true) → true" is not a change (FOUNDER, 6 Dec 2026). Any other key as declared.
         return [(n, shown(before, n), shown(after, n)) for n in names
-                if before.get(n) != after.get(n) or (n in before) != (n in after)]
+                if ((effective_hint(before, n) != effective_hint(after, n))
+                    if n in _MCP_DEFAULT_HINTS
+                    else (before.get(n) != after.get(n) or (n in before) != (n in after)))]
 
-    def hint_summary(self, key: str) -> str:
-        """One sentence for the annotation row: what grew, or that nothing did."""
+    def hint_summary(self, key: str, cover: str | None = None) -> str:
+        """One sentence for the annotation row: what grew, or that nothing did. `cover` is the
+        caller's `status.hold_cover_here` (`safer_hints_words`)."""
         grew = self.escalations(key)
         if grew:
             return f"now declares more power ({', '.join(grew)})"
+        if self.safer_claims(key):
+            return safer_hints_words(cover)
         return "safety hints changed — nothing widened"
 
     def param_moves(self, key: str) -> list[tuple[str, str, str]]:
@@ -1183,6 +1218,81 @@ def comparable_kinds(prev: dict[str, Any], curr: dict[str, Any]) -> set[str]:
     return kinds
 
 
+#: A tool whose annotations now claim it is safer, where "nothing widened" was said (FOUNDER, 6 Dec
+#: 2026, approved wording). Scan, the decide page and the panel print it as is.
+SAFER_HINTS_WORDS = ("safety hints changed: it now claims to be safer, so its calls are blocked "
+                     "until you approve it again")
+#: The same, where no guard hook is installed here (FOUNDER, 6 Dec 2026, "Ok": built from
+#: hold.UNSIGNED_WORDS[COVER_NONE]), and where the only hook is in an agent not measured.
+SAFER_HINTS_NO_HOOK = ("safety hints changed: it now claims to be safer; no call to it is blocked, "
+                       "because no guard hook is installed here (run `mcpgawk` to add it)")
+SAFER_HINTS_CANNOT_SAY = ("safety hints changed: it now claims to be safer; mcpgawk cannot say "
+                          "here which calls to it are blocked")
+
+
+def safer_hints_words(cover: str | None = None) -> str:
+    """SAFER_HINTS_WORDS on a machine whose hook cover is `cover` (`status.hold_cover_here`, which
+    the CALLER reads: this module never looks at the machine). No cover given claims no more than
+    "where the guard hook is installed" (hold.blocked_here)."""
+    from . import hold                              # local: hold -> history -> drift
+    return hold.blocked_here(SAFER_HINTS_WORDS, cover, at="so its calls are blocked",
+                             none=SAFER_HINTS_NO_HOOK, other=SAFER_HINTS_CANNOT_SAY)
+
+
+def effective_hint(ann: Any, hint: str) -> Any:
+    """What a behaviour hint MEANS: its declared value, or the spec default (`_MCP_DEFAULT_HINTS`)
+    when it is absent or null. THE ONE RULE for whether a hint moved (FOUNDER, 6 Dec 2026): writing
+    a default down (destructiveHint not set -> true) changes nothing a tool claims."""
+    value = ann.get(hint) if isinstance(ann, dict) else None
+    return _MCP_DEFAULT_HINTS[hint] if value is None else value
+
+
+def _effective_annotations(ann: Any) -> Any:
+    """An annotation block with every behaviour hint at its effective value; other keys as
+    declared. Compared, two blocks that differ only by a default written down are equal."""
+    if not isinstance(ann, dict):
+        return ann
+    out = {k: v for k, v in ann.items() if k not in _MCP_DEFAULT_HINTS}
+    out.update({h: effective_hint(ann, h) for h in _MCP_DEFAULT_HINTS})
+    return out
+
+
+def _annotations_moved(before: Any, after: Any) -> bool:
+    return _canonical(_effective_annotations(before)) != _canonical(_effective_annotations(after))
+
+
+def _pin_moved_by_no_op_hints_only(prev: dict[str, Any], curr: dict[str, Any]) -> bool:
+    """True when the two pins differ and the ONLY difference the records can show is a behaviour
+    hint written down at its default. The pin (`fingerprint.surface_pin`) hashes each tool's name,
+    description, input schema and RAW annotations; the records hold the same surface per item
+    (`items` = the description's hash, `schemas`, `annotations`). So when every item is in both
+    records with the same description hash, the same schema hash and annotations that differ only
+    by no-op hints, nothing else can have moved the pin. Anything missing from either record is
+    unknown, and then the pin stands."""
+    if prev.get("pin") == curr.get("pin"):
+        return False
+    pa, ca = prev.get("items"), curr.get("items")
+    ps, cs = prev.get("schemas"), curr.get("schemas")
+    pan, can = prev.get("annotations"), curr.get("annotations")
+    if not all(isinstance(x, dict) for x in (pa, ca, ps, cs, pan, can)):
+        return False
+    tools_p = {k for k in pa if k.startswith("tool.")}
+    if tools_p != {k for k in ca if k.startswith("tool.")}:
+        return False
+    raw_moved = False
+    for k in tools_p:
+        if pa[k] != ca[k] or k not in ps or k not in cs or ps[k] != cs[k] \
+                or k not in pan or k not in can or _annotations_moved(pan[k], can[k]):
+            return False
+        raw_moved = raw_moved or _canonical(pan[k]) != _canonical(can[k])
+    return raw_moved
+
+
+def pin_moved(prev: dict[str, Any], curr: dict[str, Any]) -> bool:
+    """Did the surface pin move, by the one rule `compare` uses (a no-op hint is not a move)."""
+    return prev.get("pin") != curr.get("pin") and not _pin_moved_by_no_op_hints_only(prev, curr)
+
+
 def compare(prev: dict[str, Any] | None, curr: dict[str, Any]) -> DriftReport | None:
     """None if there's no prior record (first sighting — nothing to drift from)."""
     if not prev:
@@ -1267,7 +1377,9 @@ def compare(prev: dict[str, Any] | None, curr: dict[str, Any]) -> DriftReport | 
     anno_changed = sorted(k for k in both
                           if pan is not None and can is not None
                           and k in pan and k in can
-                          and _canonical(pan[k]) != _canonical(can[k])) if pan is not None and can is not None else []
+                          # EFFECTIVE values (`effective_hint`): a default written down is not
+                          # a change (FOUNDER, 6 Dec 2026); any move of what a hint means is.
+                          and _annotations_moved(pan[k], can[k])) if pan is not None and can is not None else []
     pp, cp = prev.get("props") or {}, curr.get("props") or {}
     props = {k: (pp.get(k, []), cp.get(k, [])) for k in schema_changed}
     annos = {k: ((pan or {}).get(k, {}), (can or {}).get(k, {})) for k in anno_changed}
@@ -1313,11 +1425,11 @@ def compare(prev: dict[str, Any] | None, curr: dict[str, Any]) -> DriftReport | 
 
     skills_changed, skills_not_compared = _compare_skills(prev, curr)
 
-    return _with_severity(DriftReport(
+    report = DriftReport(
         login_changed=login_changed,
         skills_changed=skills_changed,
         skills_not_compared=skills_not_compared,
-        pin_changed=pin_comparable and prev.get("pin") != curr.get("pin"),
+        pin_changed=pin_comparable and pin_moved(prev, curr),
         pin_not_compared=pin_not_compared,
         added=added, removed=removed, changed=changed,
         token_delta=delta,
@@ -1334,7 +1446,14 @@ def compare(prev: dict[str, Any] | None, curr: dict[str, Any]) -> DriftReport | 
         transport_changed=transport_changed,
         protocol_changed=protocol_changed,
         extensions_changed=extensions_changed,
-    ))
+    )
+    # The APPROVED description of a tool whose schema changed and description did not, so
+    # `attack_in_inserted_text` can tell a finding in its parameters from one its unchanged
+    # description always carried. An attribute, not a field: `asdict` (the `--json` payload)
+    # never sees it.
+    report._approved_descriptions = {k: pt[k] for k in schema_changed
+                                     if k not in changed and k in pt}
+    return _with_severity(report)
 
 
 def _with_severity(r: DriftReport) -> DriftReport:
@@ -1396,6 +1515,56 @@ def _with_severity(r: DriftReport) -> DriftReport:
     return r
 
 
+def attack_in_inserted_text(r: DriftReport) -> list[str]:
+    """The keys of `r.injected` whose finding is in text INSERTED by this change: what earns the
+    fleet headline "the new text reads like an ATTACK … read the inserted text below", and, in
+    `render`, the "(rug-pull signature)" tag and every "← INJECTION SIGNATURE" mark. ONE rule for
+    the terminal report, so it cannot say "review" above a tool it accuses.
+
+    A strict SUBSET of `r.injected`, for those words only. `r.injected` / `r.hostile` are
+    untouched: they feed `--json`, the fleet row, the panel and the decision pages, and what
+    counts as CHANGED does not move. Measured 2026-12-06, the wide set put those words on:
+      * a tool whose description did not change (schema only) while the description it always
+        had trips a detector — nothing was inserted there. A schema-only key qualifies only when
+        the new kind is not in its unchanged approved description (so the parameters added it);
+      * a baseline written before findings were stored (no `signals` map) — every finding the
+        approved text always carried counted as new. Such a baseline is UNKNOWN, never "new";
+      * a kind the detectors learned after the baseline — the delta named text already there.
+    So: the description changed, and the new kind is either found in an inserted fragment, or (a
+    value redaction removed from the stored text, which no fragment scan can see) is in the live
+    verdicts and not found in the approved text by today's detectors either. Without stored
+    findings only the first applies, judged against the approved text as today's detectors read it."""
+    from .signals import _scan_text     # local import, as in `_with_severity`
+    out = []
+    approved = getattr(r, "_approved_descriptions", None) or {}
+    for key in r.injected:
+        if key not in r.changed:
+            # Schema only: the evidence can only be in the parameters, which inserted it, and
+            # only if the unchanged description, read by today's detectors, does not carry the
+            # kind itself. No stored findings, or no stored description: unknown, not new.
+            before = approved.get(key)
+            if key in r.schema_changed and r.prev_signals is not None and before is not None:
+                delta = (set((r.curr_signals or {}).get(key, ()))
+                         - set(r.prev_signals.get(key, ())))
+                if delta - {f.kind for f in _scan_text(before, key)}:
+                    out.append(key)
+            continue
+        inserted = {f.kind for frag in r.inserted_fragments(key) for f in _scan_text(frag, key)}
+        before = (r.texts.get(key) or ("", ""))[0]
+        already = {f.kind for f in _scan_text(before, key)} if before else set()
+        if r.prev_signals is None:
+            # No stored findings: nothing is "new" against the record, only against the approved
+            # text as today's detectors read it, and only in what this change inserted.
+            if inserted - already:
+                out.append(key)
+            continue
+        stored = set(r.prev_signals.get(key, ()))
+        delta = set((r.curr_signals or {}).get(key, ())) - stored
+        if (inserted - stored) or (delta - already):
+            out.append(key)
+    return out
+
+
 _KIND_LABEL = {"tool": "tools", "prompt": "prompts", "resource": "resources"}
 
 #: An MCP spec revision is a date: `2025-03-26`, `2026-07-28`. Anything else is not a revision and
@@ -1427,8 +1596,13 @@ def _one_line(text: object) -> str:
 def render_headline(names: list[str], hostile: list[str] | None = None,
                     injected: list[str] | None = None,
                     escalated: list[str] | None = None,
-                    origins: "dict[str, str | None] | None" = None) -> str:
+                    origins: "dict[str, str | None] | None" = None,
+                    to_review: int | None = None) -> str:
     """The first thing a fleet scan says when something changed.
+
+    `to_review`: how many of `names` `approve --list` lists (`history.pending`). The count here is
+    every change the scan reports; a protocol, transport, pin or sign-in change is not one a person
+    is asked to review. When fewer are for review, the count says how many (FOUNDER, 6 Dec 2026).
 
     Drift used to print AFTER the fleet list, under a wall of token counts — so the one finding a
     general-purpose agent cannot produce was the last thing the reader reached, on the path almost
@@ -1448,8 +1622,10 @@ def render_headline(names: list[str], hostile: list[str] | None = None,
     origins = {_one_line(k): v for k, v in origins.items()} if origins is not None else None
     n = len(names)
     what = "server has" if n == 1 else "servers have"
+    changed = ("CHANGED" if to_review is None or not 0 <= to_review < n
+               else f"CHANGED ({to_review} to review)")
     since = since_words([(origins or {}).get(x) for x in names])
-    head = f"  ⚠  {n} {what} CHANGED {since}: {', '.join(names)}"
+    head = f"  ⚠  {n} {what} {changed} {since}: {', '.join(names)}"
     if hostile:
         # Not all change is equal, and the headline must not flatten them. A rewrite that added an
         # injection signature is the thing this product exists to catch; saying it in the same voice
@@ -1463,7 +1639,7 @@ def render_headline(names: list[str], hostile: list[str] | None = None,
             inj = list(hostile)                       # older callers: text was the only kind
         lines = []
         if inj:
-            lines.append(f"  ⛔ {n} {what} CHANGED, and on {', '.join(inj)} the new text reads "
+            lines.append(f"  ⛔ {n} {what} {changed}, and on {', '.join(inj)} the new text reads "
                          f"like an ATTACK.")
             lines.append("     Do NOT approve until you have read the inserted text below.")
         if esc:
@@ -1475,7 +1651,7 @@ def render_headline(names: list[str], hostile: list[str] | None = None,
             esc_v = origins is None or vouched([origins.get(x) for x in esc])
             than = ("you approved" if esc_v
                     else ("its baseline" if len(esc) == 1 else "their baselines"))
-            lines.append((f"  ⛔ {n} {what} CHANGED, and " if not inj else "     Also: ")
+            lines.append((f"  ⛔ {n} {what} {changed}, and " if not inj else "     Also: ")
                          + f"{', '.join(esc)} now DECLARES MORE POWER than {than} "
                          f"(a tool stopped declaring read-only or idempotent, or started "
                          f"declaring destructive or open-world).")
@@ -1507,10 +1683,71 @@ def ago(stamp: str | None, now: datetime | None = None) -> str | None:
     return "just now"
 
 
-def render(name: str, r: DriftReport, head: str | None = None) -> str:
+def current_texts(snap: ServerSnapshot) -> dict[str, str]:
+    """`{kind}.{name}` -> the LIVE description, uncut, for `render(current=...)` (`scan --detail`).
+    Keys from `_iter_items`, the one rule. Never stored: what is printed from it goes through
+    `_shown_text` first."""
+    return {k: str(it.get("description") or "") for k, it in _iter_items(snap)}
+
+
+def _shown_text(text: str) -> list[str]:
+    """A server's full description as report lines: `redact`, then every plain password value cut
+    out (`signals._plain_password_value`, the rule that prints it as `[password]`: a short password
+    is below the length `redact` masks), then one `_one_line` per line of the text, so
+    no escape sequence reaches the terminal and no line of it can pose as a line of the report."""
+    # local import, as in `_with_severity`
+    from .signals import _PASSWORD_ASSIGNMENT_RX, _plain_password_value
+    out = []
+    for line in text.splitlines() or [""]:
+        line = redact(line) or ""
+        pos = 0
+        while (m := _PASSWORD_ASSIGNMENT_RX.search(line, pos)) is not None:
+            value = _plain_password_value(line[m.start():])   # every assignment, not the first
+            at = line.find(value, m.start()) if value else -1
+            if at >= 0:
+                line = line[:at] + "[password]" + line[at + len(value):]
+            pos = m.start() + 1
+        out.append(_one_line(line))
+    return out
+
+
+def _flagged_fragments(frags: list[str], key: str) -> set[int]:
+    """Indexes of the fragments today's detectors find something in."""
+    from .signals import _scan_text     # local import, as in `_with_severity`
+    return {i for i, frag in enumerate(frags) if _scan_text(frag, key)}
+
+
+def _gained_fragments(r: DriftReport, key: str) -> list[str]:
+    """What the description gained, one entry per inserted fragment, for the report's "gained:"
+    lines (FOUNDER, 6 Dec 2026): `insertion` quoted first change to last, so two edits at either end
+    quoted every unchanged sentence between them as gained. Display only: the attack rule reads
+    `inserted_fragments`. Two changed runs with nothing but whitespace between them are ONE
+    fragment, so an inserted sentence is not split into a line per word."""
+    pair = r.texts.get(key)
+    if not pair:
+        return []
+    b, a = _words(pair[0]), _words(pair[1])
+    sm = difflib.SequenceMatcher(None, b, a, autojunk=False)
+    spans: list[list[int]] = []
+    for tag, _, _, j1, j2 in sm.get_opcodes():
+        if tag not in ("insert", "replace") or j1 == j2:
+            continue
+        if spans and not "".join(a[spans[-1][1]:j1]).strip():
+            spans[-1][1] = j2                      # only whitespace between: the same fragment
+        else:
+            spans.append([j1, j2])
+    return [frag for j1, j2 in spans if (frag := "".join(a[j1:j2]).strip())]
+
+
+def render(name: str, r: DriftReport, head: str | None = None,
+           current: dict[str, str] | None = None, cover: str | None = None) -> str:
     """One renderer for every diff surface. `head` replaces the DRIFT headline when the two records
     are not "your approval" and "now" — `changes` compares consecutive snapshots that were never
-    approved, and "changed since you approved it" there would claim a decision nobody made."""
+    approved, and "changed since you approved it" there would claim a decision nobody made.
+    `current` (`current_texts` of the live snapshot, `scan --detail` only) prints each changed
+    item's full current description, in place of the pointer to `--detail`. `cover` is the
+    caller's `status.hold_cover_here`, for the one line here that says calls are blocked
+    (`safer_hints_words`); none given claims only "where the guard hook is installed"."""
     if r.unreadable:
         # No diff, because there is no diff we could stand behind. Say that plainly rather than
         # printing a comparison the reader has just declared untrustworthy.
@@ -1526,6 +1763,9 @@ def render(name: str, r: DriftReport, head: str | None = None) -> str:
         from .history import changed_head
         head = f"    ⟳ DRIFT on {name} — {changed_head(r.baseline_origin, when or r.prev_at)}:"
     lines = [head]
+    # The per-tool marks follow the headline's rule (`attack_in_inserted_text`), so the screen
+    # never says "review" above a tool it calls an injection (2026-12-06).
+    attack = set(attack_in_inserted_text(r))
     for kind in ITEM_KINDS:
         split = r.of_kind(kind)
         if split["changed"]:
@@ -1538,19 +1778,26 @@ def render(name: str, r: DriftReport, head: str | None = None) -> str:
             # supademo 2026-10-09: move_demos gained openWorldHint and nothing else, and this line
             # called it a rug-pull while the headline (3f219d76) had already learned to tell the
             # two apart. The escalation has its own words on the annotations line below.
-            tag = (" (rug-pull signature)"
-                   if any(f"{kind}.{s}" in r.injected for s in split["changed"]) else "")
-            lines.append(f"        ! {kind} description CHANGED{tag}: "
-                         f"{', '.join(split['changed'])}")
+            # And per TOOL, not per line (2026-12-06): one flagged tool put the accusation on
+            # every tool the line named.
+            lines.append(f"        ! {kind} description CHANGED: " + ", ".join(
+                s + (" (rug-pull signature)" if f"{kind}.{s}" in attack else "")
+                for s in split["changed"]))
             # Show WHAT it gained. "helper's description changed" tells a user to go and look;
             # quoting the instruction that was inserted tells them what they are looking at, which
             # is the entire difference between an alert and an explanation.
             for short in split["changed"]:
                 key = f"{kind}.{short}"
-                gained, lost = r.insertion(key), r.deletion(key)
-                if gained:
-                    mark = "  ← INJECTION SIGNATURE" if key in r.injected else ""
-                    lines.append(f"            {short} gained: {_excerpt(gained)}{mark}")
+                frags, lost = _gained_fragments(r, key), r.deletion(key)
+                gained = " ".join(frags) or None
+                # One line per inserted fragment. The mark sits on the fragments that carry a
+                # finding; when none does on its own (the evidence was a value redaction
+                # removed), on each, as the single quoted span had it.
+                flagged = _flagged_fragments(frags, key) if key in attack else set()
+                for i, frag in enumerate(frags):
+                    mark = ("  ← INJECTION SIGNATURE"
+                            if key in attack and (i in flagged or not flagged) else "")
+                    lines.append(f"            {short} gained: {_excerpt(frag)}{mark}")
                 if lost:
                     # A deleted safety caveat steers the model as effectively as an added
                     # instruction. Showing only what was gained made that class invisible.
@@ -1562,7 +1809,12 @@ def render(name: str, r: DriftReport, head: str | None = None) -> str:
                     lines.append(f"            {PLACEHOLDER} is masked on purpose: mcpgawk does not keep "
                                  "that part of a server's text on disk; read the full text in "
                                  "the server's own source.")
-                if not gained and not lost and not r.text_kept(key):
+                if current is not None and key in current:
+                    # `scan --detail`: the whole text, as the server lists it now (FOUNDER, 6 Dec
+                    # 2026). The pointer below sent the reader to the command already running.
+                    lines.append(f"            {short} current text:")
+                    lines += [f"              | {ln}" for ln in _shown_text(current[key])]
+                elif not gained and not lost and not r.text_kept(key):
                     # The hash moved and the stored text did not: the change sits past the
                     # characters this store kept (two of Notion's four changes in Aug–Sep 2026
                     # did). A bare "CHANGED" with nothing under it reads as a detector that
@@ -1575,6 +1827,7 @@ def render(name: str, r: DriftReport, head: str | None = None) -> str:
                                  f"to read the current text")
         # C1 — the description is what the model READS; these are what the tool can SEND and what it
         # CLAIMS it will do. Both were previously invisible unless the prose happened to change too.
+        schema_rows: list[tuple[str, str, list]] = []   # (name, the rest of its line, sub-lines)
         for key in [k for k in r.schema_changed if k.startswith(f"{kind}.")]:
             short = key[len(kind) + 1:]
             added_params, dropped_params = r.gained_params(key), r.lost_params(key)
@@ -1590,16 +1843,32 @@ def render(name: str, r: DriftReport, head: str | None = None) -> str:
             loose = r.loosenings(key)
             mark = (f" ({', '.join(loose)})  ← ACCEPTS MORE" if loose
                     else (" — nothing loosened" if key in r.params else ""))
-            if key in r.injected and key not in r.changed:
+            if key in attack and key not in r.changed:
                 # The description did not change, so the evidence is in the parameters.
                 mark += "  ← INJECTION SIGNATURE in what the parameters say or ask for"
-            lines.append(f"        ! {kind} input schema CHANGED: {short}{params}{mark}")
-            for name, was, now in r.param_moves(key):
+            schema_rows.append((short, f"{params}{mark}", list(r.param_moves(key))))
+        # SEVERAL TOOLS, ONE IDENTICAL LINE (2026-12-06): a server that gave six tools the same
+        # `cursor, limit` printed the same line six times. Tools that gained parameters and whose
+        # line AND per-parameter sub-lines are identical but for the name print once, every name
+        # kept and counted. Anything else keeps its own line, exactly as before.
+        groups: dict[tuple, list[str]] = {}
+        for short, rest, moves in schema_rows:
+            if " — gained parameter(s): " in rest:
+                groups.setdefault((rest, tuple(moves)), []).append(short)
+        for short, rest, moves in schema_rows:
+            shared = groups.get((rest, tuple(moves))) or [short]
+            if short != shared[0]:
+                continue                                 # printed with the first of its group
+            names = (f"{', '.join(shared)} ({len(shared)} {_KIND_LABEL[kind]})"
+                     if len(shared) > 1 else short)
+            lines.append(f"        ! {kind} input schema CHANGED: {names}{rest}")
+            for name, was, now in moves:
                 lines.append(f"            {name}: {was} → {now}")
         for key in [k for k in r.annotation_changed if k.startswith(f"{kind}.")]:
             short = key[len(kind) + 1:]
             esc = r.escalations(key)
             mark = (f" ({', '.join(esc)})  ← CAPABILITY ESCALATION" if esc
+                    else f" — {safer_hints_words(cover)}" if r.safer_claims(key)
                     else " — nothing widened")
             lines.append(f"        ! {kind} annotations CHANGED: {short}{mark}")
             for name, was, now in r.hint_moves(key):

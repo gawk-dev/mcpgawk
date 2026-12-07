@@ -415,7 +415,12 @@ def test_a_change_that_came_back_is_said_before_approving(store, person, capsys)
     before = capsys.readouterr().out.partition(APPROVED_LINE)[0]
     assert "The same as what you approved on " in before
     assert f"But it CHANGED on {changed['measured_at'][:10]} and changed back since" in before
-    assert "every call is blocked until you approve it" in before
+    # This machine has no guard hook, so the scan's own words for the state say nothing is
+    # blocked (FOUNDER, 6 Dec 2026, "Ok"); "every call is blocked" was printed here regardless.
+    from mcpgawk import hold, status
+    assert status.hold_cover_here() == "none"
+    assert f"changed back since. {hold.NO_HOOK_WORDS}. What it changed to:" in before, before
+    assert "every call is blocked until you approve it" not in before
     assert "read_file gained:" in before and PLANTED in before
     assert history.REVIEW_KEY not in history.load(store)["servers"][KEY]   # the hold is answered
 

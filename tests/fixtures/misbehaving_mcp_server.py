@@ -11,12 +11,14 @@ lists the first one ("sits there doing nothing") as known:
                          bad interpreter.
   --mode missing-secret  exits deliberately because the credential it needs is not in the
                          environment — the single most common "it doesn't work" in a real fleet.
+  --mode hang-tools      answers `initialize`, then never answers `tools/list`.
 
-Usage: python misbehaving_mcp_server.py --mode hang|crash|missing-secret
+Usage: python misbehaving_mcp_server.py --mode hang|hang-tools|crash|missing-secret
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -26,7 +28,7 @@ SECRET_ENV = "DEMO_API_TOKEN"
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["hang", "crash", "missing-secret"], required=True)
+    ap.add_argument("--mode", choices=["hang", "hang-tools", "crash", "missing-secret"], required=True)
     args = ap.parse_args()
 
     if args.mode == "crash":
@@ -44,6 +46,17 @@ def main() -> None:
             raise SystemExit(2)
         # With the secret present it would serve normally; this fixture never gets that far.
         raise SystemExit(0)
+
+    if args.mode == "hang-tools":
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if msg.get("method") == "initialize":
+                print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "protocolVersion": msg["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "hang-tools", "version": "1"}}}), flush=True)
+        while True:
+            time.sleep(3600)
 
     # hang: hold the pipe open and answer nothing at all. No output, ever — not even a banner,
     # because a banner is already more than the worst real servers give you.

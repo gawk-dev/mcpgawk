@@ -340,7 +340,9 @@ def test_lock_and_status_say_what_is_blocked_by_the_hook(tmp_path, anchor_dir, p
     lock_out = " ".join(capsys.readouterr().out.split())
     assert want in lock_out and never not in lock_out, lock_out
     assert "refuses" not in lock_out and "are refused" not in lock_out, lock_out
-    assert "is blocked until you sign it" in lock_out, lock_out
+    # The intro's own "blocked until you sign it" is said only where a guard hook is installed
+    # (FOUNDER, 6 Dec 2026, "Ok"): with none it said so on a machine that blocks nothing.
+    assert ("is blocked until you sign it" in lock_out) == (held == "all"), lock_out
     assert cli._dispatch(["approvals", "status"]) == 0
     st_out = " ".join(capsys.readouterr().out.split())
     assert "LOCKED" in st_out and want in st_out and never not in st_out, st_out

@@ -46,6 +46,7 @@ NOT_IN_BASELINE = "not-in-baseline"   # added since approval, or never in the ap
 REMOVED = "removed"                   # approved, and the last sighting no longer lists it
 DESCRIPTION = "description"           # same name, different content
 PERMISSIONS = "permissions"           # it can now do more than was approved
+SAFER = "safer"                       # its annotations now claim it is safer (FOUNDER, 6 Dec 2026)
 REVERTED = "reverted"                 # changed at an earlier sighting, back to approved now
 UNATTRIBUTED = "blocked"              # the hook's predicate blocks it; none of the above alone does
 
@@ -90,6 +91,8 @@ class Hold:
     passing: frozenset = frozenset()
     whole_server_cause: str | None = None
     unknown_cause: str | None = None
+    #: `{tool: "destructiveHint: true → false, ..."}` for each tool blocked as SAFER.
+    safer: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def whole_server(self) -> bool:
@@ -130,14 +133,28 @@ def _why(server: str, tool: str, record: dict) -> str | None:
     if not blocks(live_hash=seen_hash, permission_changes=grown, reverted=reverted,
                   removed=removed):
         return None
+    safer = decision.safer_claims_in(grown)
     for cause, evidence in ((NOT_IN_BASELINE, {}),
                             (REMOVED, {"removed": removed}),
                             (DESCRIPTION, {"live_hash": seen_hash}),
                             (PERMISSIONS, {"permission_changes": grown}),
                             (REVERTED, {"reverted": reverted})):
         if blocks(**evidence):
+            # The predicate's own split (`decision.safer_claims_in`): only safer claims, no growth.
+            if cause == PERMISSIONS and safer and len(safer) == len(grown or []):
+                return SAFER
             return cause
     return UNATTRIBUTED
+
+
+def _safer_detail(record: dict, blocked: Mapping[str, str]) -> dict[str, str]:
+    """The moved hints of each tool blocked as SAFER, as the denial lists them."""
+    out = {}
+    for tool, why in blocked.items():
+        if why == SAFER:
+            grown = guard_hook._row_evidence(record, tool)[4]
+            out[tool] = ", ".join(decision.safer_claims_in(grown))
+    return out
 
 
 def _names(store: dict[str, Any], key: str) -> set[str]:
@@ -216,10 +233,12 @@ def blocked_tools(store: dict[str, Any], key: str, *, path: str | os.PathLike | 
     # a baseline whose origin is not a person's blocks every call. A tool the predicate already
     # blocks keeps its own, closer reason, as the hook's own words do.
     if not locked and guard_hook._row_origin(record) not in guard_hook.PERSON_ORIGINS:
-        return Hold(key=key, blocked={t: w or ORIGIN for t, w in why.items()},
-                    whole_server_cause=ORIGIN)
-    return Hold(key=key, blocked={t: w for t, w in why.items() if w},
-                passing=frozenset(t for t, w in why.items() if not w))
+        blocked = {t: w or ORIGIN for t, w in why.items()}
+        return Hold(key=key, blocked=blocked, whole_server_cause=ORIGIN,
+                    safer=_safer_detail(record, blocked))
+    blocked = {t: w for t, w in why.items() if w}
+    return Hold(key=key, blocked=blocked, passing=frozenset(t for t, w in why.items() if not w),
+                safer=_safer_detail(record, blocked))
 
 
 def hold_state(result: Hold) -> str:
@@ -362,9 +381,19 @@ TOOL_WHY = {
     REMOVED: "no longer listed",
     DESCRIPTION: "description changed",
     PERMISSIONS: "can now do more than was approved",
+    SAFER: "now claims to be safer than when it was approved",
     REVERTED: "changed and changed back",
     UNATTRIBUTED: "blocked",
 }
+
+
+def tool_why(result: Hold, tool: str) -> str:
+    """Why ONE blocked tool is blocked, in TOOL_WHY's words; a safer claim names its hints
+    (`decision.SAFER_WORDS`, the hook's own)."""
+    cause = result.blocked.get(tool)
+    if cause == SAFER and result.safer.get(tool):
+        return decision.SAFER_WORDS.format(what=result.safer[tool])
+    return TOOL_WHY.get(cause, TOOL_WHY[UNATTRIBUTED])
 
 
 def why_words(result: Hold | None, cover: str, limit: int = 6) -> str:
@@ -375,8 +404,7 @@ def why_words(result: Hold | None, cover: str, limit: int = 6) -> str:
     if result.whole_server:
         return WHOLE_SERVER_WHY.get(str(result.whole_server_cause), "")
     tools = sorted(result.blocked)
-    said = "; ".join(f"{t}: {TOOL_WHY.get(result.blocked[t], TOOL_WHY[UNATTRIBUTED])}"
-                     for t in tools[:limit])
+    said = "; ".join(f"{t}: {tool_why(result, t)}" for t in tools[:limit])
     return said + (f"; and {len(tools) - limit} more" if len(tools) > limit else "")
 
 
@@ -395,3 +423,33 @@ def unsigned_words(cover: str) -> str:
     """What happens to calls to servers whose baseline carries no valid signature on a locked
     machine (cause `SIGNATURE`: every call), by whether a guard hook is installed here."""
     return UNSIGNED_WORDS.get(cover, UNSIGNED_WORDS[COVER_SOME])
+
+
+# ── any other sentence that says calls ARE blocked (FOUNDER, 6 Dec 2026, "Ok") ──────────────────
+# Every agent hooked: the sentence as it stands. Some: `WHERE_HOOKED` right after its blocking
+# clause (the words `approve --help` already says). None: no call is blocked, said in hold.py's
+# own words. A hook only in an agent this module was not measured through (`COVER_OTHER`), and a
+# cover nobody passed, keep "cannot say" and "where the guard hook is installed" respectively.
+WHERE_HOOKED = "where the guard hook is installed"
+#: NO_HOOK_WORDS / NO_HOOK_COUNT_WORDS without the state's label, for one server and for several.
+NO_HOOK_IT = NO_HOOK_WORDS[len("Changed: "):]
+NO_HOOK_THEM = NO_HOOK_COUNT_WORDS
+#: UNSIGNED_WORDS[COVER_OTHER], for several servers and for one.
+CANNOT_SAY_THEM = UNSIGNED_WORDS[COVER_OTHER]
+CANNOT_SAY_IT = "mcpgawk cannot say here which calls to it are blocked"
+
+
+def blocked_here(words: str, cover: str | None, *, at: str, none: str, other: str) -> str:
+    """`words`, a sentence that says calls ARE blocked, on a machine whose cover is `cover`:
+    unchanged where every agent is hooked, `WHERE_HOOKED` inserted right after `at` (its blocking
+    clause) where only some are or nobody said, `none` where no hook is installed, `other` where
+    the only hook is in an agent the per-tool behaviour was not measured through."""
+    if cover == COVER_ALL:
+        return words
+    if cover == COVER_NONE:
+        return none
+    if cover == COVER_OTHER:
+        return other
+    if at not in words:                             # a caller's bug: never print an unqualified claim
+        raise ValueError(f"blocking clause {at!r} not in {words!r}")
+    return words.replace(at, f"{at} {WHERE_HOOKED}", 1)

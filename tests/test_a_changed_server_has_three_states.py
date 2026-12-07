@@ -134,10 +134,14 @@ CASES = {
     "c1-readOnly-true-to-false(widened)": lambda: (
         [rec(edit(B, "read_note", _ann(readOnlyHint=False)), later())],
         {"read_note": hold.PERMISSIONS}),
+    # A narrowing (the tool now claims to be safer) blocks like a widening since the FOUNDER's
+    # decision of 6 Dec 2026 ("block it."); the repro measured {} for c2, c3 and MIX's send_note.
     "c2-readOnly-false-to-true(narrowed)": lambda: (
-        [rec(edit(B, "send_note", _ann(readOnlyHint=True)), later())], {}),
+        [rec(edit(B, "send_note", _ann(readOnlyHint=True)), later())],
+        {"send_note": hold.SAFER}),
     "c3-destructive-true-to-false(narrowed)": lambda: (
-        [rec(edit(B, "delete_note", _ann(destructiveHint=False)), later())], {}),
+        [rec(edit(B, "delete_note", _ann(destructiveHint=False)), later())],
+        {"delete_note": hold.SAFER}),
     "c4-destructive-false-to-true(widened)": lambda: (
         [rec(edit(B, "list_notes", _ann(destructiveHint=True)), later())],
         {"list_notes": hold.PERMISSIONS}),
@@ -166,7 +170,8 @@ CASES = {
                   _ann(openWorldHint=True, destructiveHint=True))
              + [_t("export_all", "Export every note.", {}), _t("import_all", "Import notes.", {})],
              later())],
-        {"export_all": hold.NOT_IN_BASELINE, "import_all": hold.NOT_IN_BASELINE}),
+        {"export_all": hold.NOT_IN_BASELINE, "import_all": hold.NOT_IN_BASELINE,
+         "send_note": hold.SAFER}),
 }
 BASELINES = {"g1-extension-only": lambda: rec(B, T0, extensions=[])}
 
@@ -206,6 +211,8 @@ def _why(reason: str) -> str:
         return hold.REVERTED
     if "it can now do" in reason:
         return hold.PERMISSIONS
+    if "it now claims to be safer than when it was approved (" in reason:
+        return hold.SAFER
     if "same name, different content" in reason:
         return hold.DESCRIPTION
     if core.reason_code(reason) == core.REASON_TOOL_ADDED:

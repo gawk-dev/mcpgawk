@@ -714,6 +714,7 @@ def detect_skill_malformed(reason: str, origin: str) -> list[Finding]:
 
 def detect_shadowing(snaps: list[ServerSnapshot],
                      clients: "dict[str, list[str] | tuple[str, ...]] | None" = None,
+                     upstream: "dict[str, Any] | None" = None,
                      ) -> dict[str, list[Finding]]:
     """CROSS-SERVER signal: a tool name exposed by more than one server THAT SHARE A CONTEXT. All
     servers one agent connects to share its context, so a malicious server can register the same
@@ -726,6 +727,10 @@ def detect_shadowing(snaps: list[ServerSnapshot],
     shadowing" lines for it (2026-10-09) — the detector was written for one client's inventory
     (83915f48) and the fleet scan (f61c3035) later fed it every client's at once. A server with no
     attribution is taken to share every context, as before: unknown must not mute the signal.
+
+    `upstream` maps a server name to WHAT it reaches (`cli._same_upstream`): two entries that reach
+    one upstream under different config names (kite configured three ways, FOUNDER 6 Dec 2026)
+    are one server, not one shadowing the other. No key (None) is unknown and never mutes.
     """
     tools_of = {s.name: {t.get("name", "?") for t in s.tools} for s in snaps}
 
@@ -742,6 +747,9 @@ def detect_shadowing(snaps: list[ServerSnapshot],
             shared = sorted(tools_of[a] & tools_of[b])
             if not shared or a == b or not shares_context(a, b):
                 continue
+            ua, ub = (upstream or {}).get(a), (upstream or {}).get(b)
+            if ua is not None and ua == ub:
+                continue                     # one upstream under two names: not a shadow
             for mine, theirs in ((a, b), (b, a)):
                 listed = ", ".join(shared[:6]) + (f" (+{len(shared) - 6} more)" if len(shared) > 6 else "")
                 out.setdefault(mine, []).append(Finding(

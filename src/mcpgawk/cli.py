@@ -569,6 +569,38 @@ def bounded_signals_for(sn: ServerSnapshot, entry: dict, shadow: dict | None = N
             + as_dicts(configcheck.check(sn.name, entry)))
 
 
+#: Launchers that proxy a remote server, by their package name (`mcp-remote`, `mcp-remote@0.1.29`).
+_REMOTE_WRAPPERS = ("mcp-remote", "mcp_remote")
+
+
+def _same_upstream(entry: dict) -> tuple | None:
+    """WHAT a config entry reaches, for telling one server under several names from two servers
+    (FOUNDER 6 Dec 2026: kite configured three ways is not shadowing itself). The remote URL, from
+    `url` or from a remote wrapper's argument; else the exact command and arguments. Never the host
+    alone, and env is left out on purpose: the same command with another account's credentials is
+    still the same server software. A wrapper counts only by its package name as a whole argument
+    (`remote_login.wrapped_remote_url` matches the name anywhere in any argument, too loose to mute
+    a finding). None when the entry says neither."""
+    def _url(u: object) -> str | None:
+        return str(u).rstrip("/") if isinstance(u, str) and u.startswith(("http://", "https://")) \
+            else None
+    if not isinstance(entry, dict):
+        return None
+    direct = _url(entry.get("url"))
+    if direct:
+        return ("url", direct)
+    command, args = entry.get("command"), entry.get("args") or []
+    if not isinstance(command, str) or not command or not isinstance(args, list):
+        return None
+    words = [str(a) for a in args]
+    if any(w.split("@", 1)[0] in _REMOTE_WRAPPERS or os.path.basename(w) in _REMOTE_WRAPPERS
+           for w in [command, *words]):
+        url = next((u for u in map(_url, words) if u), None)
+        if url:
+            return ("url", url)
+    return ("command", command, tuple(words))
+
+
 def inventory_shadowing(snaps: list[ServerSnapshot], entries: dict) -> dict:
     """Findings that need the whole inventory. Two DISTINCT techniques:
       name-collision   — two servers expose the same tool name (one shadows the other)
@@ -577,7 +609,8 @@ def inventory_shadowing(snaps: list[ServerSnapshot], entries: dict) -> dict:
     Scoped to servers that share a client (discover's `_clients`): the same server in two agents is
     not shadowing itself (kite / kite#2, 2026-10-09)."""
     shadow = detect_shadowing(snaps, clients={n: (e or {}).get("_clients") or ()
-                                              for n, e in entries.items()})
+                                              for n, e in entries.items()},
+                              upstream={n: _same_upstream(e or {}) for n, e in entries.items()})
     for srv, fs in detect_cross_server_reference(snaps).items():
         shadow.setdefault(srv, []).extend(fs)
     return shadow
@@ -1425,6 +1458,7 @@ def _changes(args) -> int:
     print(f"{len(found)} change{'s' if len(found) != 1 else ''} since {label}"
           f" across {len({f['key'] for f in found})} server"
           f"{'s' if len({f['key'] for f in found}) != 1 else ''}:")
+    changes_cover = _lazy_cover()           # for drift.render's "calls are blocked" line
     for f in found:
         when = str(f["curr"].get("measured_at") or "?")[:16].replace("T", " ")
         before = str(f["prev"].get("measured_at") or "?")[:16].replace("T", " ")
@@ -1435,7 +1469,7 @@ def _changes(args) -> int:
         # fingerprinted in the earlier snapshot)" line from `render`; the footer is for the
         # no-change path, where there is no block to carry it.
         print()
-        print(drift.render(f["name"], f["report"], head=head))
+        print(drift.render(f["name"], f["report"], head=head, cover=changes_cover()))
     return 0
 
 
@@ -1803,7 +1837,7 @@ def _approval_preview(store: dict, key: str, now: "datetime | None" = None) -> l
         lines.append("  First approval: this server has no approved baseline yet.")
         lines += _safe_lines(contents or ["no tools"])
     elif report is not None and report.any:
-        lines += _safe_lines(drift.render(name, report).splitlines(), indent="",
+        lines += _safe_lines(drift.render(name, report, cover=_cover_here()).splitlines(), indent="",
                              cap=APPROVAL_PREVIEW_LINES)
     elif origin in history.VOUCHED_ORIGINS:
         entry = store["servers"][key]
@@ -1828,14 +1862,16 @@ def _changed_and_back_lines(store: dict, key: str, name: str, before: dict) -> l
     if not isinstance(held, dict):
         return []
     at = drift._one_line(str(held.get("measured_at") or "")[:10]) or "an earlier scan"
-    from . import hold                              # the one decided sentence for this state
-    lines = [f"  But it CHANGED on {at} and changed back since. {hold.HELD_WORDS}. "
+    # The scan's own sentence for this state (`_print_held_change`), gated on the guard hook
+    # being installed here (hold.words_here): HELD_WORDS was printed on machines with none.
+    lines = [f"  But it CHANGED on {at} and changed back since. {_hold_words(key)}. "
              f"What it changed to:"]
     try:
         report = drift.compare(before, held)
         if report is not None:
             report.baseline_origin = history.baseline_origin(store, key)
-        shown = drift.render(name, report).splitlines() if report is not None and report.any else []
+        shown = (drift.render(name, report, cover=_cover_here()).splitlines()
+                 if report is not None and report.any else [])
     except Exception:                               # noqa: BLE001 - said below, never skipped
         shown = []
     if not shown:
@@ -1924,7 +1960,7 @@ def _tool_change_lines(before: "dict | None", rec: dict) -> list[str]:
             return []
         # A head of our own: these are two approvals, not "your approval" and "now", so the scan's
         # past-tense wording is used ("not proof it was safe", never "before approving").
-        body = drift.render("", r, head="").splitlines()[1:]
+        body = drift.render("", r, head="", cover=_cover_here()).splitlines()[1:]
         skills = {f"! {drift._one_line(w)}" for w in r.skill_words()}
         return [line[4:] if line.startswith("    ") else line
                 for line in body if line.strip() not in skills]
@@ -1950,6 +1986,28 @@ def _unsigned_words() -> str:
     from . import hold
     from .status import hold_cover_here
     return hold.unsigned_words(hold_cover_here())
+
+
+def _cover_here() -> str:
+    """`status.hold_cover_here`, read when a sentence that says calls ARE blocked is printed
+    (hold.blocked_here): after the first run's hook install, never before it. Never raises."""
+    try:
+        from .status import hold_cover_here
+        return hold_cover_here()
+    except Exception:                               # noqa: BLE001 - cannot tell claims neither
+        from . import hold
+        return hold.COVER_SOME
+
+
+def _lazy_cover():
+    """`_cover_here`, read at most once for one command, and only if something asks."""
+    said: list[str] = []
+
+    def cover() -> str:
+        if not said:
+            said.append(_cover_here())
+        return said[0]
+    return cover
 
 
 def _hold_words(key: str) -> str:
@@ -2032,9 +2090,18 @@ def _approvals(args) -> int:
                                   f"it. Replace it? [y/N] ").lower() not in ("y", "yes"):
             print("Nothing changed.")
             return 1
-        print("Once this machine is locked, your agents can call a server only after you approve "
-              "it with your passphrase. Every call to a server approved before the lock is blocked "
-              "until you sign it (offered at the end).\n")
+        # Whether a call IS blocked is the guard hook's to say (FOUNDER, 6 Dec 2026, "Ok"). With
+        # none installed, both sentences were false; the none and other wording, built from
+        # hold.unsigned_words, is PROPOSED by Claude, NOT a founder decision.
+        from . import hold
+        cover = _cover_here()
+        unsigned = (f"Until you sign the servers approved before the lock (offered at the end), "
+                    f"{hold.unsigned_words(cover)}.")
+        print(hold.blocked_here(
+            "Once this machine is locked, your agents can call a server only after you approve "
+            "it with your passphrase. Every call to a server approved before the lock is blocked "
+            "until you sign it (offered at the end).", cover,
+            at="approved before the lock is blocked", none=unsigned, other=unsigned) + "\n")
         print(f"Choose an approval passphrase (at least {al.MIN_PASSPHRASE} characters). Only "
               f"you should know it: never type it into an agent's chat.")
         first = al.read_passphrase("Approval passphrase: ")
@@ -2690,7 +2757,8 @@ def _protect() -> int:
     for _n in sorted(_rl.auth_needed()):
         _unchecked.append((_n, "set aside by you — not measured" if _n in _aside
                            else "needs your sign-in — not measured this run"))
-    print(protect.protection_report(store, guard_line, unchecked=_unchecked))
+    # Read after the hook install above, which can fail per agent and still reach here.
+    print(protect.protection_report(store, guard_line, unchecked=_unchecked, cover=_cover_here()))
     _offer_wrap()
     _offer_approve_all()
     _say_lock_hint()
@@ -2843,14 +2911,29 @@ def _offer_approve_all() -> None:
     # Read by an agent when one runs this: names no approval command (decision.py's rule).
     aside = (f"\n  Seen by a scan but not in any agent config — approve each by name if you mean "
              f"it: {others}." if outside else "")
+    # WHETHER THEIR CALLS ARE BLOCKED is the guard hook's to say, read NOW: the hook install above
+    # can fail for one agent, or all, and still reach here (FOUNDER, 6 Dec 2026, "Ok"; hold.py).
+    # Where none is installed the sentences say hold.py's none-words; their composition around
+    # the names is PROPOSED by Claude, NOT a founder decision.
+    from . import hold
+    cover = _cover_here()
+    them = {hold.COVER_NONE: hold.NO_HOOK_THEM, hold.COVER_OTHER: hold.CANNOT_SAY_THEM}.get(cover)
     if blocked or not (terminal.stdin_is_terminal() and sys.stdout.isatty()):
         if keys and blocked:
-            print(f"\n  {servers} found ({names}). mcpgawk blocks their calls until the person at "
-                  f"this machine approves them, and approving is refused here: {blocked}\n"
-                  f"  Run `mcpgawk` in your own terminal to approve them.")
+            said = hold.blocked_here(
+                f"{servers} found ({names}). mcpgawk blocks their calls until the person at "
+                f"this machine approves them, and approving is refused here: {blocked}",
+                cover, at="mcpgawk blocks their calls",
+                none=f"{servers} found ({names}); {them}. Approving is refused here: {blocked}",
+                other=f"{servers} found ({names}); {them}. Approving is refused here: {blocked}")
+            print(f"\n  {said}\n  Run `mcpgawk` in your own terminal to approve them.")
         elif keys:
-            print(f"\n  {servers} found ({names}); their calls are blocked until you approve them. "
-                  f"Run `mcpgawk` in your own terminal to approve them.")
+            said = hold.blocked_here(
+                f"{servers} found ({names}); their calls are blocked until you approve them.",
+                cover, at="their calls are blocked",
+                none=f"{servers} found ({names}); {them}.",
+                other=f"{servers} found ({names}); {them}.")
+            print(f"\n  {said} Run `mcpgawk` in your own terminal to approve them.")
         if aside:
             print(aside)
         return
@@ -2859,7 +2942,10 @@ def _offer_approve_all() -> None:
               f"it (`mcpgawk approve <name>`): {others}.")
     if not keys:
         return
-    print(f"\n  Every call to these is blocked until you approve them: {names}.\n"
+    said = hold.blocked_here(f"Every call to these is blocked until you approve them: {names}.",
+                             cover, at="Every call to these is blocked",
+                             none=f"{names}: {them}.", other=f"{names}: {them}.")
+    print(f"\n  {said}\n"
           f"  claude.ai connectors are not included: allow each one by one with "
           f"`mcpgawk approve <name> --name-only`.")
     # WHAT A YES WOULD APPROVE, said BEFORE the question (6 Dec 2026: it came after the yes).
@@ -2874,9 +2960,12 @@ def _offer_approve_all() -> None:
     except (EOFError, KeyboardInterrupt):
         ans = "n"
     if ans.strip().lower() not in ("", "y", "yes"):
-        print(f"  Not approved. Calls to these {servers} are blocked until you approve them: run "
-              f"`mcpgawk approve --fleet` in your own terminal, or `mcpgawk approve <name>` for "
-              f"one.")
+        how = ("`mcpgawk approve --fleet` in your own terminal, or `mcpgawk approve <name>` for "
+               "one.")
+        print("  " + hold.blocked_here(
+            f"Not approved. Calls to these {servers} are blocked until you approve them: run {how}",
+            cover, at=f"Calls to these {servers} are blocked",
+            none=f"Not approved; {them}. Run {how}", other=f"Not approved; {them}. Run {how}"))
         return
     if _approve_fleet(prepared) != 0:
         return                                      # refused, in its own words: nothing to add
@@ -2887,16 +2976,22 @@ def _offer_approve_all() -> None:
     tracked_names = {str(a) for e in (after.get("servers") or {}).values() if isinstance(e, dict)
                      for a in (e.get("aliases") or [])}
     unmeasured = sorted(n for n in (found or {}) if n not in tracked_names)
+    again = "run `mcpgawk` again once it can be scanned."
     if unmeasured:
-        print(f"  Calls to these are still blocked, not measured by a scan yet: "
-              f"{', '.join(unmeasured)}. There is "
-              f"nothing to approve until a scan records it; run `mcpgawk` again once it can be "
-              f"scanned.")
+        listed = ", ".join(unmeasured)
+        print("  " + hold.blocked_here(
+            f"Calls to these are still blocked, not measured by a scan yet: {listed}.",
+            cover, at="Calls to these are still blocked",
+            none=f"Not measured by a scan yet: {listed}; {them}.",
+            other=f"Not measured by a scan yet: {listed}; {them}.")
+            + f" There is nothing to approve until a scan records it; {again}")
     if left:
-        print(f"  Calls to these are still blocked: "
-              f"{', '.join(sorted(history.display_name(after, k) for k in left))} "
-              f"— a scan named it but recorded no tools to approve; run `mcpgawk` again once it "
-              f"can be scanned.")
+        listed = ", ".join(sorted(history.display_name(after, k) for k in left))
+        print("  " + hold.blocked_here(
+            f"Calls to these are still blocked: {listed}", cover,
+            at="Calls to these are still blocked",
+            none=f"{listed}: {them}", other=f"{listed}: {them}")
+            + f" — a scan named it but recorded no tools to approve; {again}")
 
 
 def _offer_verify(choice: str) -> None:
@@ -3527,7 +3622,7 @@ def _print_held_change(shown: str, key: str, held: dict, report) -> None:
     at = str(held.get("measured_at") or "")[:10] or "an earlier scan"
     print(f"\n  ⚠ {shown}: matches your baseline now, but it CHANGED on {at} and changed back "
           f"since. {_hold_words(key)}. What it changed to:")
-    print(drift.render(shown, report))
+    print(drift.render(shown, report, cover=_cover_here()))
     _print_accept(key)
 
 
@@ -3929,6 +4024,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
 
     # --track: record locally and diff against the last sighting (rug-pull detection).
     drift_reports: dict[str, drift.DriftReport] = {}
+    scan_cover = _lazy_cover()              # for drift.render's "calls are blocked" line
     # name -> the store key, so a drift block can print the exact `approve` command: the name shown
     # for an ad-hoc scan ("cli-stdio") is deliberately not resolvable (new-developer walk, 2026-09-26).
     drift_keys: dict[str, str] = {}
@@ -3997,8 +4093,12 @@ def _dispatch(argv: list[str] | None = None) -> int:
     # "✓ no change since your baseline" under status's "changed — blocked; Review: mcpgawk scan"
     # (measured 2026-10-08). Same exit as drift: an unanswered change is not a clean run.
     held_changes: dict[str, tuple] = {}
+    to_review: int | None = None             # of drift_reports, what `approve --list` lists
     if seen_keys:
         _st = history.load()
+        if drift_reports:
+            _pending = set(history.pending(_st))
+            to_review = sum(1 for _nm in drift_reports if drift_keys.get(_nm) in _pending)
         for _nm, _k in seen_keys.items():
             if _nm in drift_reports:
                 continue
@@ -4119,14 +4219,20 @@ def _dispatch(argv: list[str] | None = None) -> int:
                   "Treat this as unreviewed.")
         if drift_reports:
             print()
-            hostile = sorted(n for n, r in drift_reports.items() if r.hostile)
+            # The ATTACK words name text INSERTED by this change, so they read the narrow set
+            # (`drift.attack_in_inserted_text`); `r.injected`/`r.hostile` stay as they are for
+            # --json and every other surface. Hostile here is that set plus escalations, so a
+            # server in neither falls through to the plain CHANGED line rather than to nothing.
+            attack = sorted(n for n, r in drift_reports.items() if drift.attack_in_inserted_text(r))
+            escalated = sorted(n for n, r in drift_reports.items() if r.escalated)
             print(drift.render_headline(
-                sorted(drift_reports), hostile,
-                injected=sorted(n for n, r in drift_reports.items() if r.injected),
-                escalated=sorted(n for n, r in drift_reports.items() if r.escalated),
-                origins={n: r.baseline_origin for n, r in drift_reports.items()}))
+                sorted(drift_reports), sorted({*attack, *escalated}),
+                injected=attack,
+                escalated=escalated,
+                origins={n: r.baseline_origin for n, r in drift_reports.items()},
+                to_review=to_review))
             for name in sorted(drift_reports):
-                print(drift.render(name, drift_reports[name]))
+                print(drift.render(name, drift_reports[name], cover=scan_cover()))
         for name in sorted(held_changes):
             _print_held_change(name, *held_changes[name])
         print()
@@ -4181,7 +4287,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
                     print(f"  ✓ Baseline recorded for {name} — from now on a scan reports what "
                           f"CHANGED.")
                 elif seen_now.report and seen_now.report.any:
-                    print(drift.render(name, seen_now.report))
+                    print(drift.render(name, seen_now.report, cover=scan_cover()))
             if late:
                 print()
             # A server that only became measurable after sign-in can carry findings — those must
@@ -4211,6 +4317,10 @@ def _dispatch(argv: list[str] | None = None) -> int:
     # line saying nothing did — and the full surface sits behind --full. Errors, first sightings
     # and re-identifications always render in full: "not shown" must never read as "checked clean".
     lead_view = args.track and not (args.full or args.verbose or args.detail)
+    # `--detail` prints each changed item's FULL current description (drift.render `current`),
+    # from the live snapshot: the store keeps only the first MAX_TEXT characters.
+    live_texts = ({sn.name: drift.current_texts(sn) for sn in snaps if not sn.is_failure}
+                  if getattr(args, "detail", False) else {})
     for lab in labels:
         name = lab["name"]
         # what a person reads; `name` stays the join key
@@ -4221,7 +4331,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
         if not lead_view:
             print("\n" + render_cli(lab, verbose=args.verbose, shown=shown))
             if rep:
-                print(drift.render(shown, rep))
+                print(drift.render(shown, rep, current=live_texts.get(name), cover=scan_cover()))
                 _print_accept(drift_keys.get(name))
             elif name in held_changes:
                 _print_held_change(shown, *held_changes[name])
@@ -4234,7 +4344,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
         elif rep:
             # The change IS the report. What it gained/lost is quoted in the drift block; the
             # rest of the surface — unchanged since approval — stays behind --full.
-            print("\n" + drift.render(shown, rep))
+            print("\n" + drift.render(shown, rep, cover=scan_cover()))
             _print_accept(drift_keys.get(name))
         elif name in held_changes:
             _print_held_change(shown, *held_changes[name])

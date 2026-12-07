@@ -808,7 +808,9 @@ def _permission_growth(approved: dict[str, Any], last: dict[str, Any]) -> dict[s
     out: dict[str, list[str]] = {}
     for key in keys:
         if isinstance(key, str) and key.startswith("tool."):
-            grown = report.permission_changes(key)
+            # A tool that now CLAIMS to be safer blocks exactly as a widening does (FOUNDER, 6 Dec
+            # 2026: "block it."): same list, same projection key, same deny.
+            grown = report.permission_changes(key) + report.safer_claims(key)
             if grown:
                 out[key[len("tool."):]] = grown
     return out
@@ -1699,6 +1701,11 @@ def at_baseline_words_for(store: dict[str, Any], keys: "list[str]", *, plural: b
     return at_baseline_words([baseline_origin(store, k) for k in keys], plural=plural)
 
 
+def _drift_pin_moved(approved: dict[str, Any], sighting: dict[str, Any]) -> bool:
+    from . import drift as _drift
+    return _drift.pin_moved(approved, sighting)
+
+
 def changed_within(store: dict[str, Any], days: int = 7,
                    now: "float | None" = None) -> list[tuple[str, str]]:
     """Servers whose surface first MOVED from its approved pin within the last `days`, as
@@ -1734,7 +1741,9 @@ def changed_within(store: dict[str, Any], days: int = 7,
             at = str(sighting.get("measured_at") or "")
             if at < since:
                 continue
-            if sighting.get("pin") == approved.get("pin"):
+            # The pin's ONE rule (`drift.pin_moved`): a hint written down at its default is not a
+            # move (FOUNDER, 6 Dec 2026).
+            if not _drift_pin_moved(approved, sighting):
                 seen_at_pin = True
                 continue
             if not seen_at_pin:

@@ -69,7 +69,7 @@ def _drive_protect(monkeypatch, *, choice, blocked=None, on_dispatch=lambda: Non
     monkeypatch.setattr(cli, "_store_or_say_why", lambda: ({}, None))
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: False)                 # skip verify
     monkeypatch.setattr(protect, "protection_report",
-                        lambda store, guard_line, unchecked=None: captured.setdefault("unchecked", unchecked) or "r")
+                        lambda store, guard_line, unchecked=None, cover=None: captured.setdefault("unchecked", unchecked) or "r")
     cli._protect()
     return captured
 

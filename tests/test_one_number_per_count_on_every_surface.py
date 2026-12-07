@@ -361,7 +361,8 @@ def test_x5_the_held_and_changed_chips_are_statuss_own_numbers(hooked):
     said = re.search(r"(\d+) server\(s\) changed since their baseline: (\d+) held, ", text)
     assert said, text
     changed_n, held_n = int(said.group(1)), int(said.group(2))
-    assert (changed_n, held_n) == (5, 1)
+    # 6: the shared fixture gained narrsrv (a safety hint narrowed, partly blocked) on 6 Dec 2026.
+    assert (changed_n, held_n) == (6, 1)
     page = panel.render(d, token="T")
     chips = _chips(page)
     assert "Blocked" not in chips, "a past blocked call is shown as the server's state"
@@ -382,17 +383,18 @@ def test_x5_the_held_and_changed_chips_are_statuss_own_numbers(hooked):
     held_page = _follow(d, chips["of them Held"][1])
     assert _fleet_rows(held_page) == ["heldsrv"]
     changed_page = _follow(d, chips["Changed"][1])
-    assert sorted(_fleet_rows(changed_page)) == ["dup", "heldsrv", "partsrv", "passsrv"]
-    # Two records answer to the one name "dup": five servers in four rows, and the line says why.
+    assert sorted(_fleet_rows(changed_page)) == ["dup", "heldsrv", "narrsrv", "partsrv", "passsrv"]
+    # Two records answer to the one name "dup": six servers in five rows, and the line says why.
     line = _count_line(changed_page)
-    assert "5 servers in 4 rows: two records can answer to one config name" in line, line
+    assert "6 servers in 5 rows: two records can answer to one config name" in line, line
     assert "under several names" not in line, "the explanation is for the other direction"
     # /api/state gives each record the tier its row is filtered by.
     rows = panel.api_state(d)["store"]["servers"]
     assert {k: (r["tier"], r["hold"]) for k, r in rows.items() if r["pending"]} == {
         "mcp:heldsrv": ("changed", "held"), "mcp:partsrv": ("changed", "partly"),
         "mcp:passsrv": ("changed", "passing"), "mcp:dup": ("changed", "unknown"),
-        "mcp:dup#0a1b2c3d": ("changed", "unknown")}
+        "mcp:dup#0a1b2c3d": ("changed", "unknown"),
+        "mcp:narrsrv": ("changed", "partly")}     # one tool blocked: the safer claim (6 Dec 2026)
     counts = panel.state(d)["counts"]
     assert (counts["blocked"], counts["changed"]) == (held_n, changed_n), counts
 

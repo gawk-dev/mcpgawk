@@ -442,7 +442,7 @@ class ChangedServers:
     #: change -> what the guard hook does about it, on a baseline a person approved
     CHANGES = {
         "optional-param": "passing",        # a schema change that widens nothing
-        "hint-narrowed": "passing",         # a safety hint narrowed
+        "hint-narrowed": "partly",          # a safety hint narrowed (FOUNDER 6 Dec 2026: blocks)
         "description": "partly",            # one tool's description changed
         "destination-param": "partly",      # one tool gained a parameter naming a destination
         "tool-added": "partly",             # a tool that is not in the approved baseline

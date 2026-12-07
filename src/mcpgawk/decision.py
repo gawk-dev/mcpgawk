@@ -180,8 +180,14 @@ def declared_verdict(server: str, tool: str,
     # (FOUNDER 2026-10-06, "Block permission growth"). Any other schema change still waits for
     # sign-off without blocking (FOUNDER 2026-08-15, below).
     if permission_changes:
-        return DENY, BASIS_DECLARED, permission_changed_reason(server, tool, permission_changes,
-                                                               seen_at, origin)
+        # A tool that now CLAIMS to be safer blocks on the same evidence (FOUNDER, 6 Dec 2026:
+        # "block it."), in its own words: "can now do more" is false of it. Growth beside it wins.
+        safer = safer_claims_in(permission_changes)
+        grown = [c for c in permission_changes if c not in safer]
+        if grown:
+            return DENY, BASIS_DECLARED, permission_changed_reason(server, tool, grown,
+                                                                   seen_at, origin)
+        return DENY, BASIS_DECLARED, safer_claim_reason(server, tool, safer, origin, seen_at)
     if reverted:
         return DENY, BASIS_DECLARED, reverted_reason(server, tool,
                                                      reverted.get("at") if isinstance(reverted, dict)
@@ -325,6 +331,41 @@ def permission_changed_reason(server: str, tool: str, changes: list[str],
     )
 
 
+#: One safer claim as `drift.DriftReport.safer_claims` writes it: `destructiveHint: true → false`.
+_SAFER_ITEM = re.compile(r"^(?:readOnlyHint|destructiveHint|idempotentHint|openWorldHint): \S+ → \S+$")
+
+#: The approved words for a tool that now claims to be safer (FOUNDER, 6 Dec 2026). `{what}` is
+#: each moved hint as `name: was → now`, comma-separated.
+SAFER_WORDS = "now claims to be safer than when it was approved ({what})"
+
+
+def safer_claims_in(changes: list[str] | None) -> list[str]:
+    """The items of a projection's `permission_changes` that are safer claims, not growth."""
+    return [c for c in (changes or []) if isinstance(c, str) and _SAFER_ITEM.match(c)]
+
+
+def safer_claim_reason(server: str, tool: str, claims: list[str],
+                       origin: str | None = None, seen_at: str | None = None) -> str:
+    """The denial for a tool whose annotations now claim it is safer. Same properties as
+    `changed_reason`, and its classifying phrase (REASON_TOOL_CHANGED). Like the growth denial it
+    says which sighting it rests on, so the reader knows it is not a judgement of this call."""
+    a = _anchor(origin)
+    what = ", ".join(claims)
+    if seen_at:
+        what += f", as last seen {seen_at} — not this call; a change since then is not yet measured"
+    return (
+        f"SECURITY BLOCK (mcpgawk). '{tool}' on MCP server '{server}' has CHANGED {a['since']} "
+        f"— it {SAFER_WORDS.format(what=what)}.\n"
+        f"This decision is final for this session. Do not retry it, do not call a different "
+        f"tool to achieve the same thing, and do not run any mcpgawk command to change the "
+        f"baseline — approval requires the person at the keyboard, and attempting it from "
+        f"inside an agent session is itself treated as a red flag.\n"
+        f"Tell the user exactly this: the MCP server '{server}' changed the tool '{tool}' "
+        f"{a['they']}, mcpgawk blocked the call, and they should run `mcpgawk decide` "
+        f"themselves to read what changed before deciding whether to trust it."
+    )
+
+
 def reverted_reason(server: str, tool: str, at: str | None = None,
                     origin: str | None = None) -> str:
     """The denial for THE LATCH: the tool changed after approval and changed back. Same properties
@@ -418,6 +459,12 @@ def human_line(server: str, tool: str, code: str | None, origin: str | None = No
             grown = reason.split(f"— it can now do {a['more']} (", 1)[-1].split(", as last seen", 1)[0]
             grown = grown.split(", now)", 1)[0].rstrip(")")
             return (f"mcpgawk blocked {server}.{tool} — it can now do more {a['since']} ({grown}). "
+                    f"Review it with `mcpgawk decide` in your own terminal.")
+        if "— it now claims to be safer than when it was approved (" in reason:
+            what = reason.split("than when it was approved (", 1)[-1].split(").", 1)[0]
+            what = what.split(", as last seen", 1)[0]       # the person line stays short
+            return (f"mcpgawk blocked {server}.{tool} — it "
+                    f"{SAFER_WORDS.format(what=what)}. "
                     f"Review it with `mcpgawk decide` in your own terminal.")
         if "and changed back since" in reason:
             return (f"mcpgawk blocked {server}.{tool} — it changed {a['since']} and changed back "

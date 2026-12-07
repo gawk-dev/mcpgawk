@@ -100,11 +100,14 @@ def test_every_annotation_escalation_the_docs_name_is_refused(tmp_path, before, 
     assert named in output["hookSpecificOutput"]["permissionDecisionReason"]
 
 
-def test_an_annotation_that_narrows_is_not_refused(tmp_path):
-    """The reverse direction (openWorldHint true -> false) asks for less; refusing it would be noise."""
+def test_an_annotation_that_narrows_is_refused(tmp_path):
+    """The reverse direction (openWorldHint true -> false): the tool now claims to be safer, and is
+    refused like a widening (FOUNDER, 6 Dec 2026: "block it."; tests/test_a_safer_claim_is_blocked.py).
+    Before that decision this asserted the call was allowed."""
     a, b = _tool(), _tool()
     a["annotations"], b["annotations"] = {"openWorldHint": True}, {"openWorldHint": False}
-    assert _call(_store(tmp_path, a, b, strict=False)) is None
+    output = _call(_store(tmp_path, a, b, strict=False))
+    assert output is not None and "openWorldHint" in output["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 _DEFAULT_FILL = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False,
@@ -112,17 +115,33 @@ _DEFAULT_FILL = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint
 
 
 @pytest.mark.parametrize("after", [
-    # Tently @tently/mcp 0.1.1 -> 0.1.2 (npm, 2026-10-26): no annotations -> openWorldHint true.
-    {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    # Tently @tently/mcp 0.1.1 -> 0.1.2 (npm, 2026-10-26) was here: no annotations -> readOnlyHint
+    # true, destructiveHint false, idempotentHint true, openWorldHint true. Its openWorldHint is a
+    # default written down, but the other three claim the tool is safer, which is refused since the
+    # FOUNDER's decision of 6 Dec 2026 (tests/test_a_safer_claim_is_blocked.py). Kept below as the
+    # default it wrote down alone.
+    {"openWorldHint": True},
     {"destructiveHint": True},
     _DEFAULT_FILL,
-], ids=["tently-0.1.2", "destructive-default", "default-fill"])
+], ids=["tently-0.1.2-openWorld", "destructive-default", "default-fill"])
 def test_writing_down_a_spec_default_is_not_refused(tmp_path, after):
     """An absent hint already MEANS the spec default (MCP 2025-06-18: openWorldHint and
     destructiveHint default to true). Declaring it widens nothing, so the call is not refused."""
     b = _tool()
     b["annotations"] = after
     assert _call(_store(tmp_path, _tool(), b, strict=False)) is None
+
+
+def test_tently_0_1_2_claims_safer_and_is_refused(tmp_path):
+    """The Tently 0.1.2 move whole: three of its four hints now claim the tool is safer."""
+    b = _tool()
+    b["annotations"] = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": True}
+    output = _call(_store(tmp_path, _tool(), b, strict=False))
+    assert output is not None
+    reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+    assert all(h in reason for h in ("readOnlyHint", "destructiveHint", "idempotentHint")), reason
+    assert "openWorldHint" not in reason, reason
 
 
 @pytest.mark.parametrize("before, named", [

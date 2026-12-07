@@ -304,12 +304,17 @@ def baseline_facts(store: dict[str, Any],
 
 
 def protection_report(store: dict[str, Any], guard_line: str,
-                      unchecked: list[tuple[str, str]]) -> str:
+                      unchecked: list[tuple[str, str]], cover: str | None = None) -> str:
     """What the user is left with: what is covered, what needs them, what was not checked.
 
     Ordered by what the reader must DO — a change waiting on a decision first, because that is the
     only part that is blocking, then the state of protection, then the honest coverage gaps. The
-    'not checked' block is never omitted and never summarised into a number."""
+    'not checked' block is never omitted and never summarised into a number.
+
+    `cover` is the caller's `status.hold_cover_here`, read after the hook install: whether the
+    changed servers' calls ARE blocked is the guard hook's to say (hold.blocked_here). None given
+    claims only "where the guard hook is installed"."""
+    from . import hold
     waiting = history.pending(store)
     appeared = history.held(store)
     # Only a server with an approved record is covered. Counting every row put a planted server
@@ -321,9 +326,17 @@ def protection_report(store: dict[str, Any], guard_line: str,
     if waiting:
         # From the one origin rule: "since you approved them" only when a person approved every
         # one; otherwise "since their baseline", as `status` says it (e2e, 2026-10-05).
-        out.append(f"  {len(waiting)} server(s) changed "
-                   f"{history.changed_since(store, waiting, plural=True)} — your agents are")
-        out.append("  blocked from calling them until you decide:")
+        head = (f"  {len(waiting)} server(s) changed "
+                f"{history.changed_since(store, waiting, plural=True)} —")
+        if cover in (hold.COVER_NONE, hold.COVER_OTHER):
+            # FOUNDER approved the rule (6 Dec 2026): hold.py's existing words, on their own line.
+            out.append(head)
+            out.append(f"  {hold.NO_HOOK_THEM if cover == hold.COVER_NONE else hold.CANNOT_SAY_THEM}:")
+        else:
+            out.append(f"{head} your agents are")
+            out.append("  " + hold.blocked_here("blocked from calling them until you decide:",
+                                                cover, at="blocked from calling them",
+                                                none="", other=""))
         for key in waiting:
             out.append(f"      {history.display_name(store, key)}")
         out.append("    See what moved:  mcpgawk scan")

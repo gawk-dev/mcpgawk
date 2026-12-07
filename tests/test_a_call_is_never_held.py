@@ -27,7 +27,7 @@ import pytest
 from mcpgawk import cli, guard_hook, history, hold, org_mode, status
 
 from test_every_surface_says_the_same_hold_state import _build
-from test_first_run_approves_or_holds import _tty, box  # noqa: F401 - `box` is a fixture
+from test_first_run_approves_or_holds import _tty, box, hooked  # noqa: F401 - fixtures
 from test_hook_verdict_matrix import WIN, _event, _in_process, _run, channels
 from test_status_says_what_the_hook_does import _call, _machine, _row, _status
 
@@ -94,8 +94,12 @@ def test_status_with_an_unreadable_baseline_says_the_hook_blocks_the_calls():
 
 
 # ── the first run ───────────────────────────────────────────────────────────────────────────────
+# These pin the CALL's words ("blocked", never "held"), which the first run says only where a guard
+# hook is installed (FOUNDER, 6 Dec 2026, "Ok"): `box` alone has none, so each runs `hooked`.
+# tests/test_the_first_run_says_blocked_by_hook_cover.py: the same lines, some agents hooked, and none.
 
-def test_first_run_under_an_agent_says_their_calls_are_blocked(box, monkeypatch, capsys):
+
+def test_first_run_under_an_agent_says_their_calls_are_blocked(hooked, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDECODE", "1")                    # approving is refused here
     cli._offer_approve_all()
     out = capsys.readouterr().out
@@ -103,14 +107,14 @@ def test_first_run_under_an_agent_says_their_calls_are_blocked(box, monkeypatch,
     _no_call_held(out, "first run, under an agent")
 
 
-def test_first_run_off_a_terminal_says_their_calls_are_blocked(box, capsys):
+def test_first_run_off_a_terminal_says_their_calls_are_blocked(hooked, capsys):
     cli._offer_approve_all()                                  # no terminal: never asked
     out = capsys.readouterr().out
     assert "their calls are blocked until you approve them" in out, out
     _no_call_held(out, "first run, off a terminal")
 
 
-def test_first_run_asked_and_answered_no_says_the_calls_stay_blocked(box, monkeypatch, capsys):
+def test_first_run_asked_and_answered_no_says_the_calls_stay_blocked(hooked, monkeypatch, capsys):
     _tty(monkeypatch)
     monkeypatch.setattr("builtins.input", lambda prompt="": "n")
     cli._offer_approve_all()
@@ -120,16 +124,16 @@ def test_first_run_asked_and_answered_no_says_the_calls_stay_blocked(box, monkey
     _no_call_held(out, "first run, answered no")
 
 
-def test_first_run_answered_yes_names_what_is_still_blocked(box, monkeypatch, capsys):
+def test_first_run_answered_yes_names_what_is_still_blocked(hooked, monkeypatch, capsys):
     """Yes approves what a scan measured. A configured server no scan recorded, and one a scan
     named with no tools, stay blocked, and the lines say so in the call's words."""
-    doc = history.load(str(box.store))
+    doc = history.load(str(hooked.store))
     doc["servers"]["mcp:epsilon"] = {"aliases": ["epsilon"],
                                      history.AWAITING_APPROVAL: "appeared"}
-    history.save(doc, str(box.store))
-    box.found["epsilon"] = {"command": "npx", "args": ["@acme/epsilon-mcp"],
+    history.save(doc, str(hooked.store))
+    hooked.found["epsilon"] = {"command": "npx", "args": ["@acme/epsilon-mcp"],
                             "_names": {"claude-code": "epsilon"}}
-    box.found["zeta"] = {"command": "npx", "args": ["@acme/zeta-mcp"],
+    hooked.found["zeta"] = {"command": "npx", "args": ["@acme/zeta-mcp"],
                          "_names": {"claude-code": "zeta"}}
     _tty(monkeypatch)
     monkeypatch.setattr("builtins.input", lambda prompt="": "y")

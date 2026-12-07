@@ -6,7 +6,10 @@ hold test builds them (tests/test_a_changed_server_has_three_states.py):
 
   heldsrv   a baseline no person stands behind, then a change that widens nothing: every call blocked
   partsrv   approved, then one tool's description changed: that tool blocked, the rest pass
-  passsrv   approved, then a safety hint narrowed: nothing blocked
+  passsrv   approved, then a new optional parameter: nothing blocked (a narrowed safety hint
+            blocks since the FOUNDER's decision of 6 Dec 2026, "block it.")
+  narrsrv   approved, then a safety hint narrowed (the tool claims to be safer): that tool
+            blocked, the rest pass
   dup       two records under one alias: not measured, so nothing is claimed
 
 It is rendered with the guard hook installed in Claude Code (by the real installer) and with none.
@@ -28,7 +31,7 @@ import pytest
 
 from mcpgawk import agents, decide, guard, guard_hook, history, hold, panel, status
 
-from test_a_changed_server_has_three_states import (ALL, B, GHOST, T0, _ann, _desc, edit, later,
+from test_a_changed_server_has_three_states import (ALL, B, GHOST, T0, _ann, _desc, _opt, edit, later,
                                                     rec)
 from test_hook_verdict_matrix import UNATTENDED, Machine, _event
 
@@ -44,11 +47,12 @@ SERVERS = {
     "heldsrv": ("held", HELD_WORDS),
     "partsrv": ("partly", PARTLY_WORDS),
     "passsrv": ("passing", PASSING_WORDS),
+    "narrsrv": ("partly", PARTLY_WORDS),
     "dup": ("unknown", UNKNOWN_WORDS),
 }
 EVERY_SENTENCE = (HELD_WORDS, PARTLY_WORDS, PASSING_WORDS, UNKNOWN_WORDS, NO_HOOK_WORDS)
 #: Several changed servers in one clause, each state counted apart (dup is two records).
-COUNTS = ("1 held, 1 with some tools blocked, 1 still passing, "
+COUNTS = ("1 held, 2 with some tools blocked, 1 still passing, "
           "2 where mcpgawk cannot say which calls are blocked")
 NO_HOOK_COUNTS = "none of their calls are blocked, no guard hook is installed here"
 #: A call is "allowed", "blocked" or "not checked" (FOUNDER, 27 Nov 2026).
@@ -65,16 +69,18 @@ def _build(tmp_path, monkeypatch, *, hook: bool) -> Machine:
     # recorded here would be put back into a later test's home. This machine keeps its own.
     monkeypatch.setenv("MCPGAWK_PROTECTED", str(tmp_path / "protected-agents.json"))
     store = str(m.store)
-    for name in ("heldsrv", "partsrv", "passsrv", "dup"):
+    for name in ("heldsrv", "partsrv", "passsrv", "narrsrv", "dup"):
         history.record(f"mcp:{name}", rec(B, T0, name=name), store, alias=name)
         history.approve(f"mcp:{name}", store)
     doc = json.loads(m.store.read_text())
     doc["servers"]["mcp:heldsrv"]["approved_evidence"] = dict(UNATTENDED)   # no person behind it
     doc["servers"]["mcp:dup#0a1b2c3d"] = copy.deepcopy(doc["servers"]["mcp:dup"])
     history.save(doc, store)
+    benign = edit(B, "search", _opt)
+    history.record("mcp:heldsrv", rec(benign, later(), name="heldsrv"), store, alias="heldsrv")
+    history.record("mcp:passsrv", rec(benign, later(), name="passsrv"), store, alias="passsrv")
     narrowed = edit(B, "send_note", _ann(readOnlyHint=True))
-    history.record("mcp:heldsrv", rec(narrowed, later(), name="heldsrv"), store, alias="heldsrv")
-    history.record("mcp:passsrv", rec(narrowed, later(), name="passsrv"), store, alias="passsrv")
+    history.record("mcp:narrsrv", rec(narrowed, later(), name="narrsrv"), store, alias="narrsrv")
     reworded = edit(B, "send_note", _desc)
     history.record("mcp:partsrv", rec(reworded, later(), name="partsrv"), store, alias="partsrv")
     for key in ("mcp:dup", "mcp:dup#0a1b2c3d"):
@@ -92,7 +98,8 @@ def _build(tmp_path, monkeypatch, *, hook: bool) -> Machine:
         assert not guard.is_installed_for(adapter), "a hook was left in this home by another test"
         assert status.hold_cover_here() == "none", "the no-hook case has a hook"
     pending = set(history.pending(history.load(store)))
-    assert pending == {"mcp:heldsrv", "mcp:partsrv", "mcp:passsrv", "mcp:dup", "mcp:dup#0a1b2c3d"}
+    assert pending == {"mcp:heldsrv", "mcp:partsrv", "mcp:passsrv", "mcp:narrsrv", "mcp:dup",
+                       "mcp:dup#0a1b2c3d"}
     return m
 
 
@@ -139,7 +146,7 @@ def _surfaces(m: Machine) -> dict[str, list[str]]:
         assert f'{item["name"]} ' in re.search(r"<h1>(.*?)</h1>", html, re.S).group(1)
         out[f"next {item['key']}"] = _text(html)
         seen.append(item["key"])
-    assert len(seen) == 5, "every changed server has its own /next item"
+    assert len(seen) == 6, "every changed server has its own /next item"
     api = panel.api_state(d)
     out["api"] = [f'{row["aliases"][0]} {row["hold_words"]} [{row["hold"]}]'
                   for row in api["store"]["servers"].values() if row.get("pending")]
@@ -260,6 +267,7 @@ def test_the_hook_does_what_every_surface_says(hooked):
 
     assert {t for t in ALL if blocked("heldsrv", t)} == ALL, "held: every call is blocked"
     assert {t for t in ALL if blocked("partsrv", t)} == {"send_note"}, "1 tool blocked, the rest pass"
+    assert {t for t in ALL if blocked("narrsrv", t)} == {"send_note"}, "1 tool blocked, the rest pass"
     assert {t for t in ALL if blocked("passsrv", t)} == set(), "changed, still passing"
     for alias in ("heldsrv", "partsrv", "passsrv"):
         assert blocked(alias, GHOST), "a tool that is not in the approved baseline is blocked"
