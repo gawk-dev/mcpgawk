@@ -91,8 +91,13 @@ def test_the_file_status_reads_is_the_file_the_notes_name(monkeypatch, capsys, p
                                                           program_data, want):
     """Unpatched reader: where status looks for Codex's managed hook on each platform, and that the
     printed notes name that same file (the managed-configuration page's locations)."""
-    from public_conftest import REAL_CODEX_REQUIREMENTS_FILES
-    monkeypatch.setattr(managed_policy, "_codex_requirements_files", REAL_CODEX_REQUIREMENTS_FILES)
+    # The real reader, from a fresh copy of the module: the suite seals the loaded one, and the
+    # conftest that keeps the original is named differently in the public repo.
+    import importlib.util
+    spec = importlib.util.find_spec("mcpgawk.managed_policy")
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    monkeypatch.setattr(managed_policy, "_codex_requirements_files", fresh._codex_requirements_files)
     monkeypatch.setattr(sys, "platform", platform)
     if program_data:
         monkeypatch.setenv("ProgramData", program_data)
