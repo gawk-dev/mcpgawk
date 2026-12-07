@@ -111,7 +111,12 @@ an organisation anchor on the machine; on a personal machine the guard hook load
 - **Managed settings.** `mcpgawk org managed-files --print` prints the Claude Code managed-settings
   drop-in that carries the guard hook. In managed settings, a user's `disableAllHooks` does not turn
   it off (`src/mcpgawk/org_managed.py`). An administrator places the file; mcpgawk never writes to
-  the system folder. The OpenAI Codex `requirements.toml` equivalent is not in this release.
+  the system folder. `--print --agent codex` prints the same hook for OpenAI Codex's
+  `requirements.toml`, which Codex runs as an always-on managed hook. `mcpgawk org managed-files
+  --check` runs the command in the placed file and shows whether it blocks; `mcpgawk org status` shows,
+  separately, whether the file is there, whether the hook has checked a real call since, whether the
+  approved list is current and whether the last report reached the organisation. Neither proves that
+  the agent will keep loading the file: an administrator can still remove it.
 
 ### What the code does about it
 - **A changed server.** The laptop allows a tool only when its fingerprint here (description,
