@@ -17,7 +17,8 @@ with credentials, or execute untrusted content), please report it privately rath
 - email **hello@nativerse-ventures.com** with "security" in the subject.
 
 Please include: what you did, what you expected, what happened, and a minimal reproduction. We aim to
-acknowledge within a few days.
+acknowledge within a few days, and to tell you what we found and what we will change before any fix
+is announced.
 
 ## Scope
 
