@@ -1,0 +1,46 @@
+name: Publish to the MCP Registry
+
+# Run by hand after PyPI serves the version in server.json (the registry checks the PyPI package).
+#
+# Why a workflow: the registry grants the io.github.gawk-dev/* namespace only to a credential that can
+# show gawk-dev's organisation role. The interactive `mcp-publisher login github` cannot (7 Dec 2026:
+# 403, "You have permission to publish: io.github.<user>/*"). GitHub Actions' OIDC identity for this
+# repo can, so no personal access token is ever created.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write   # the OIDC token the registry exchanges for a publish token
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # mcp-publisher 1.8.4, the version audited in the platform repo
+      # (docs/audit-mcp-publisher-v1.8.4-2026-10-24.md). The sha256 is from the release's
+      # registry_1.8.4_checksums.txt; a mismatch stops the job before anything runs.
+      - name: Fetch mcp-publisher 1.8.4 and check its checksum
+        env:
+          URL: https://github.com/modelcontextprotocol/registry/releases/download/v1.8.4/mcp-publisher_linux_amd64.tar.gz
+          SHA256: 5dc2fd415369c73551259f31cd33e2aacc9e0d1021e7f08fef1492d93b781628
+        run: |
+          mkdir -p "$RUNNER_TEMP/mcp-publisher"
+          curl -fsSL "$URL" -o "$RUNNER_TEMP/mcp-publisher.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP/mcp-publisher" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher/mcp-publisher" --version
+
+      - name: server.json version must be what PyPI serves
+        run: |
+          want=$(python3 -c "import json;print(json.load(open('server.json'))['version'])")
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/mcpgawk/$want/json")
+          echo "server.json: $want; PyPI answers $code"
+          [ "$code" = "200" ]
+
+      - name: Log in with this repo's OIDC identity and publish
+        run: |
+          "$RUNNER_TEMP/mcp-publisher/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher/mcp-publisher" publish server.json
