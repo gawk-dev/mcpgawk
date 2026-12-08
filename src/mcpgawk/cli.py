@@ -3369,19 +3369,26 @@ def _org(args) -> int:
         # The four checks (org_ticks, FOUNDER 2026-12-07 "1 and 2", item 2) are said whether or
         # not this machine joined: a and b are about this machine's agents. PROPOSED by Claude,
         # NOT a founder decision: their place here and the --json shape.
-        from . import org_ticks
+        from . import org_send, org_ticks
         doc = org.joined()
-        checks = org_ticks.ticks()
+        when = org_ticks.now()                      # one injected clock for every check (lapse N8)
+        checks = org_ticks.ticks(now=when)
+        # Licence lapse slice 4: the last reply's unsigned `expired` and the stored list's dates.
+        # Said, never acted on (N6). FOUNDER "yes" 8 Dec 2026 (lapse words):
+        # the --json keys licence_lapsed, renews_at and list_expiry.
+        st = org_send.state() if doc is not None else {}
+        lapsed = (st.get("expired") is True) if "expired" in st else None
+        expiry = org_ticks.list_expiry(now=when)
         if args.org_json:
             import json as _json
-            print(_json.dumps({"joined": doc is not None, "ticks": checks}, sort_keys=True))
+            print(_json.dumps({"joined": doc is not None, "ticks": checks, "licence_lapsed": lapsed,
+                               "renews_at": st.get("renews_at") or None, "list_expiry": expiry},
+                              sort_keys=True))
             return 0
         if doc is None:
             print("  organisation: not joined. This machine reports to nobody.")
             print("\n".join(org_ticks.lines(checks)))
             return 0
-        from . import org_send
-        st = org_send.state()
         last = (time.strftime("%Y-%m-%d %H:%M", time.localtime(float(st["last_sent"])))
                 if st.get("last_sent") else "never")
         print(f"  organisation: joined {doc.get('joined_at', '')} with key {doc.get('key_id')}\n"
@@ -3389,9 +3396,17 @@ def _org(args) -> int:
               f"hostname: {'yes' if doc.get('hostname') else 'no'} · "
               f"label: {doc.get('member') or 'no'}\n"
               f"    last report sent: {last}")
-        said = org_send.notice(always=True, cover=_cover_here())
+        cover = _cover_here()
+        said = org_send.notice(always=True, cover=cover)
         if said:
             print(f"    {said}")
+        if lapsed and expiry is not None:
+            print(f"    {org_ticks.LAPSED_PAST_THE_GRACE if expiry['state'] == 'past-grace' else org_ticks.LAPSED_KEEPS_THE_LIST}")
+        # Past the grace, notice() may already say every call is blocked (in place of "Protection
+        # here is unchanged"): said once.
+        if expiry is not None and not (expiry["state"] == "past-grace"
+                                       and org_ticks.past_grace_words(cover, now=when) in said):
+            print(f"    {org_ticks.expiry_words(expiry, cover)}")
         if not org.sends_checks(doc):
             # Joined before the report carried the checks: said here, and sent from the next
             # report once a PERSON has seen it (FOUNDER 2026-12-07, option "a"). Not from an agent

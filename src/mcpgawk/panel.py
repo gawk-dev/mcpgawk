@@ -7984,9 +7984,9 @@ def gateway_status(home: Path | str | None = None) -> dict[str, Any]:
     }
     # ONE read of the two facts every surface states (liveness.gateway_facts), shared with
     # `mcpgawk status`: is a gateway live on this host (the enforce run row), and has the licence
-    # lapsed. `unprotected` is the LICENCE state alone ("grace" / "ended"): it says what a running
-    # gateway does, never that one is running (W4, 2026-11-27: the pane said "passing every call
-    # through" from it with no gateway up). A licence check that raised is RECORDED as
+    # lapsed. `unprotected` is the LICENCE state alone ("grace" / "ended" / "lapsed"; the name is
+    # historical: since 8 Dec 2026 a lapsed gateway keeps enforcing). It never says that a gateway
+    # is running (W4, 2026-11-27: the pane spoke of a running gateway with none up). A licence check that raised is RECORDED as
     # `licence_error`, not swallowed (review Q13, 2026-11-12), and an unreadable registry as
     # `runs_error`: `runlog.list_runs` returns [] for one, which read as "not running".
     runs_db = str(Path(home) / ".mcpgawk" / "runs.db") if home else None
@@ -8204,10 +8204,10 @@ def _gateway_pane(gw: dict[str, Any], token: str = "",
     elif gs.lapse and gs.running != CANNOT_TELL:
         frame = (f'<div class="note {"bad" if gs.alarm else "warn"}"><b>{_esc(gs.title)}</b> — '
                  f'{_code_ticks(gs.body)} {_code_ticks(gs.hook)} '
-                 '<a href="https://mcp.gawk.dev/pricing.html">Subscribe</a> to restore the '
-                 "gateway's enforcement"
-                 + (', or run <code>mcpgawk enforce uninstall</code> to remove it.'
-                    if gs.alarm else '.') + '</div>') + frame
+                 # FOUNDER "yes" 8 Dec 2026 (lapse words).
+                 '<a href="https://mcp.gawk.dev/pricing.html">'
+                 + ("Renew" if gs.lapse == "lapsed" else "Subscribe")
+                 + '</a> to use the paid features again.</div>') + frame
     elif gs.running == CANNOT_TELL and gw.get("licence_error"):
         frame = ""          # nothing known about this gateway: no sentence saying it enforces
     live = gw.get("live")

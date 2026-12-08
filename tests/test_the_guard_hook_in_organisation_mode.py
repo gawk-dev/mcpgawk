@@ -271,3 +271,68 @@ def test_main_still_defers_on_an_internal_error_on_a_personal_unlocked_machine(o
     monkeypatch.setattr(guard_hook.sys, "stdin", io.StringIO(json.dumps(_event("send"))))
     guard_hook.main(["--format", "claude"])
     assert "deny" not in capsys.readouterr().out
+
+
+def test_a_list_re_signed_unchanged_past_its_grace_lets_calls_run_again(org, monkeypatch, tmp_path):
+    """Decision 6 (FOUNDER "yes", 8 Dec 2026), end to end on the machine: the held list is past its
+    14 days' grace, so every call is held; an approver runs `mcpgawk org sign --renew` (the real
+    org_approver.sign, the plane faked), the machine takes the new version with its real writer
+    (org_catalogue.take_catalogue), its expiry moves 30 days on, and the approved tool runs again."""
+    from mcpgawk import history, org_approver, org_catalogue, org_plane
+    old = _write_catalogue(org, issued=NOW - timedelta(days=45), valid_days=30)
+    out, _ = _decide(org, _event("send"))
+    assert _held(out) and "grace ended" in json.dumps(out)
+
+    sent = []
+
+    def call(plane, method, path, *, signer, key_id, body=None, now=None):
+        sent.append((method, body))
+        if method == "GET":
+            return {"organisation": "acme", "requests": [], "catalogue": old}
+        return {"ok": True, "version": body["catalogue"]["version"]}
+    monkeypatch.setattr(org_plane, "call", call)
+    anchor_doc = {"v": 1, "organisation": "acme", "plane": "https://plane.acme.internal",
+                  "keys": [{"id": "sec-2026",
+                            "public_key": base64.b64encode(org["signer"].public_key).decode(),
+                            "not_before": "2026-01-01T00:00:00Z", "not_after": None}]}
+    approver_store = tmp_path / "approver" / "history.json"
+    approver_store.parent.mkdir()
+    res = org_approver.sign("https://plane.acme.internal", str(approver_store), org["signer"],
+                            "sec-2026", ask=lambda q: "y", say=lambda t: None, now=NOW,
+                            renew=True, anchor_doc=anchor_doc)
+    new = sent[-1][1]
+    assert res["version"] == 2 and new["catalogue"]["entries"] == old["catalogue"]["entries"]
+    assert new["catalogue"]["expires_at"] > old["catalogue"]["expires_at"]
+
+    monkeypatch.setattr(history, "default_path", lambda: str(org["store"]))
+    assert org_catalogue.take_catalogue(new, now=NOW) == {"result": "stored", "version": 2}
+    out, _ = _decide(org, _event("send"))
+    assert out is None, out
+
+
+def test_a_changed_list_never_reaches_a_machine_past_the_grace(org, monkeypatch, tmp_path):
+    """The other half of decision 6: a plain `org sign` (the path that approves changes) over a list
+    past its grace is refused on the approver's machine; nothing is uploaded and calls stay held.
+    With a change actually waiting: test_the_approver_signs_their_own_scan.py::
+    test_a_changed_list_past_the_grace_is_still_refused."""
+    from mcpgawk import org_approver, org_plane
+    old = _write_catalogue(org, issued=NOW - timedelta(days=45), valid_days=30)
+    sent = []
+
+    def call(plane, method, path, *, signer, key_id, body=None, now=None):
+        sent.append(method)
+        return {"organisation": "acme", "requests": [], "catalogue": old}
+    monkeypatch.setattr(org_plane, "call", call)
+    anchor_doc = {"v": 1, "organisation": "acme", "plane": "https://plane.acme.internal",
+                  "keys": [{"id": "sec-2026",
+                            "public_key": base64.b64encode(org["signer"].public_key).decode(),
+                            "not_before": "2026-01-01T00:00:00Z", "not_after": None}]}
+    approver_store = tmp_path / "approver" / "history.json"
+    approver_store.parent.mkdir()
+    with pytest.raises(org_approver.ApproverError, match="--renew"):
+        org_approver.sign("https://plane.acme.internal", str(approver_store), org["signer"],
+                          "sec-2026", ask=lambda q: "y", say=lambda t: None, now=NOW,
+                          anchor_doc=anchor_doc)
+    assert sent == ["GET"]
+    out, _ = _decide(org, _event("send"))
+    assert _held(out)

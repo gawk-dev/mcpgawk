@@ -11,6 +11,10 @@ On one machine, in one render:
     the same alarm. Trust said "gateway not running", and the guard hook was on 3 of 5 agents.
   * Trust's green chip read "… gateway trail absent …" as if that were a pass.
 
+Since the founder's 8 Dec 2026 decision (docs/design-licence-lapse-2026-12-08.md) a lapsed licence
+(beta grace/ended, paid lapsed) keeps a running gateway ENFORCING: every surface says the lapse and
+that the gateway keeps checking calls, and none says it passes calls through.
+
 The rules are `liveness.monitor_word` and `liveness.gateway_state`. These tests never call them:
 they build the machine on disk in a temp home (a run row under this process's own pid, a corrupt
 run registry, a monitor store with old rows, a licence state, an audit trail), render the panel,
@@ -117,7 +121,8 @@ def _the_licence_is(monkeypatch, lic: str) -> None:
     def state():
         if lic == "unchecked":
             raise RuntimeError("licence cache unreadable")
-        return ({"ok": gp_cli.LICENSED, "grace": gp_cli.GRACE, "ended": gp_cli.ENDED}[lic], None)
+        return ({"ok": gp_cli.LICENSED, "grace": gp_cli.GRACE, "ended": gp_cli.ENDED,
+                 "lapsed": gp_cli.LAPSED}[lic], None)
     monkeypatch.setattr(gp_cli, "license_state", state)
 
 
@@ -285,15 +290,25 @@ def test_the_next_screen_does_not_call_an_unreadable_registry_monitoring_off(mac
 # ------------------------------------------------------------------------------- the gateway
 
 RUNS = ("none", "http", "stdio", "unreadable")
-LICENCES = ("ok", "grace", "ended", "unchecked")
+LICENCES = ("ok", "grace", "ended", "lapsed", "unchecked")
+#: The lapses (beta grace/ended, paid lapsed), how each is named, and the verb that ends it.
+LAPSES = ("grace", "ended", "lapsed")
+_LAPSE_SAID = {"grace": "trial has ended", "ended": "trial has ended",
+               "lapsed": "licence has lapsed"}
+_LAPSE_VERB = {"grace": "subscribe", "ended": "subscribe", "lapsed": "renew"}
 
 #: Every way a surface says whether a gateway is running.
 _GATEWAY_SAYS = re.compile(
     r"cannot tell whether a gateway is running"
     r"|no gateway (?:is )?running"
     r"|gateway (?:is )?(?:not running|running)\b", re.I)
-#: The alarm: a claim, in the present tense, that calls ARE passing through a gateway unenforced.
-_ALARM = re.compile(r"passing every call through", re.I)
+#: The pre-8-Dec alarm: a claim that calls pass through a gateway unenforced. Since the founder's
+#: 8 Dec 2026 decision (docs/design-licence-lapse-2026-12-08.md) a lapse keeps the gateway
+#: enforcing, so this is false in EVERY state and no surface may say it.
+_ALARM = re.compile(r"passing every call through|enforcing nothing|not enforcing"
+                    r"|enforces? nothing|restore the gateway's enforcement", re.I)
+#: What a live gateway on a lapsed licence does now (the 8 Dec 2026 lapse note).
+_KEEPS_CHECKING = "The gateway keeps checking every call against what you approved."
 #: A blanket claim that the agents have no protection at all.
 _BLANKET = re.compile(r"\bunprotected\b|\b(?:not|no longer) protected\b", re.I)
 
@@ -335,7 +350,7 @@ def test_every_surface_gives_the_same_answer_about_the_gateway(machine, monkeypa
     elif run == "unreadable":
         _an_unreadable_registry(machine)
     live = run in ("http", "stdio")
-    lapsed = lic in ("grace", "ended")
+    lapsed = lic in LAPSES
     truth = "live" if live else "unreadable" if run == "unreadable" else "off"
     surfaces, html = _surfaces()
     tab, trust, stat = surfaces["Gateway"], surfaces["Trust"], surfaces["status"]
@@ -352,38 +367,53 @@ def test_every_surface_gives_the_same_answer_about_the_gateway(machine, monkeypa
         assert said["Gateway"], f"{where}: the Gateway tab does not say whether one is running"
     assert said["Trust"], f"{where}: Trust does not say whether a gateway is running"
 
-    # 2. The alarm only when calls really are passing through a gateway: live AND lapsed.
+    # 2. No surface ever says calls pass through unenforced: since 8 Dec 2026 a lapse keeps the
+    #    gateway enforcing (docs/design-licence-lapse-2026-12-08.md). A live gateway on a lapsed
+    #    licence is said as a warning that it keeps checking calls, never as the red alarm.
     for name, text in surfaces.items():
-        if _ALARM.search(text) and not (live and lapsed):
-            pytest.fail(f"{where}: {name} says calls are passing through a gateway: "
-                        f"{text[max(0, _ALARM.search(text).start() - 120):][:300]}")
+        m = _ALARM.search(text)
+        assert not m, (f"{where}: {name} says the gateway is not enforcing: "
+                       f"{text[max(0, m.start() - 120):][:300]}")
     if live and lapsed:
-        for name in ("Gateway", "Trust", "status"):
-            assert _ALARM.search(surfaces[name]), \
-                f"{where}: a live gateway on a lapsed licence, and {name} does not say so"
-    if _ALARM.search(tab):
-        assert "No gateway activity recorded" not in tab, \
-            f"{where}: 'no gateway activity' under a claim that a gateway is passing calls"
+        for name in ("Gateway", "status"):
+            assert _KEEPS_CHECKING in surfaces[name], \
+                f"{where}: a live gateway on a lapsed licence, and {name} does not say it keeps " \
+                f"checking calls: {surfaces[name][:600]}"
+            assert (f"No new servers can be added to it until you {_LAPSE_VERB[lic]}."
+                    in surfaces[name]), f"{where}: {name} omits what the lapse stops"
+        assert "allowlists enforced; your " + _LAPSE_SAID[lic] in trust, \
+            f"{where}: Trust does not say the gateway enforces on a lapsed licence: {trust}"
+    if not (live and lapsed):
+        for name, text in surfaces.items():
+            assert _KEEPS_CHECKING not in text, \
+                f"{where}: {name} says a running gateway keeps checking calls on a lapsed licence"
     if live:
         assert "No gateway activity recorded" not in tab, f"{where}: {tab[:400]}"
 
     # 3. A lapsed licence is visible, in true words, whether or not a gateway runs.
     if lapsed:
         for name in ("Gateway", "status"):
-            assert "trial has ended" in surfaces[name], f"{where}: {name} hides the lapsed licence"
+            assert _LAPSE_SAID[lic] in surfaces[name], f"{where}: {name} hides the lapsed licence"
             assert ("the grant is still valid" in surfaces[name]) == (lic == "grace"), \
                 f"{where}: {name} confuses grace with ended"
+        if run != "unreadable":
+            verb = _LAPSE_VERB[lic].capitalize()
+            assert (f"{verb} at https://mcp.gawk.dev/pricing.html to use the paid features again."
+                    in stat), f"{where}: status omits the {verb} link: {stat[:600]}"
+            assert (f'<a href="https://mcp.gawk.dev/pricing.html">{verb}</a> to use the paid '
+                    "features again.</div>") in html, f"{where}: the Gateway pane omits the {verb} link"
     if lic == "unchecked":
         assert "could not check the licence" in tab.lower(), f"{where}: {tab[:400]}"
         if live:
             assert "could not check the licence" in stat.lower(), f"{where}: status is silent"
             assert "could not check the licence" in trust.lower(), f"{where}: {trust}"
 
-    # 4. Enforcement is claimed only for a live gateway whose licence is good.
+    # 4. Enforcement is claimed only for a live gateway whose licence is good or lapsed (a lapse
+    #    keeps it enforcing, 8 Dec 2026); never for one off, unread, or on an unchecked licence.
     for name, text in surfaces.items():
-        assert ("allowlists enforced" in text) <= (live and lic == "ok"), \
+        assert ("allowlists enforced" in text) <= (live and (lic == "ok" or lapsed)), \
             f"{where}: {name} claims allowlists are enforced"
-    if live and lic == "ok":
+    if live and (lic == "ok" or lapsed):
         assert "allowlists enforced" in trust, f"{where}: {trust}"
 
     # 5. Nobody is told they have no protection at all: the hook is not the gateway.

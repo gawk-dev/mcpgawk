@@ -475,9 +475,9 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         if gs.hook and gs.running != CANNOT_TELL:
             out.append(f"      {gs.hook}")
         if gs.offers_subscription:
-            out.append("      Subscribe at https://mcp.gawk.dev/pricing.html to restore the "
-                       "gateway's enforcement"
-                       + (", or `mcpgawk enforce uninstall` to remove it." if gs.alarm else "."))
+            # FOUNDER "yes" 8 Dec 2026 (lapse words).
+            out.append("      " + ("Renew" if gs.lapse == "lapsed" else "Subscribe")
+                       + " at https://mcp.gawk.dev/pricing.html to use the paid features again.")
 
     connectors = {c: n for c, n in (connectors or {}).items() if isinstance(n, int) and n > 0}
     if connectors and not agents_error:

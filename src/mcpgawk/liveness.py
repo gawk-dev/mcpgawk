@@ -62,16 +62,17 @@ def monitor_running(runs_db: str | None = None) -> dict[str, Any]:
 
 
 def licence_lapse() -> tuple[str | None, str | None]:
-    """`(lapse, error)`. `lapse` is "grace" or "ended" for a trial that is over, else None.
+    """`(lapse, error)`. `lapse` is "grace" or "ended" for a trial that is over, "lapsed" for a paid
+    licence that expired or was disabled after it was valid here (8 Dec 2026), else None.
     `error` is why the licence could not be checked: with an error, None is NOT "licence good".
     Both None on a build without the paid engine (there is no gateway to license)."""
     import importlib.util
     try:
         if importlib.util.find_spec("gawk_platform") is None:
             return None, None
-        from gawk_platform.cli import ENDED, GRACE, license_state
+        from gawk_platform.cli import ENDED, GRACE, LAPSED, license_state
         state, _ = license_state()
-        return (state if state in (GRACE, ENDED) else None), None
+        return (state if state in (GRACE, ENDED, LAPSED) else None), None
     except Exception as exc:                       # noqa: BLE001 - recorded, not swallowed
         return None, f"{type(exc).__name__}: {exc}"
 
@@ -128,9 +129,12 @@ def monitor_word(mon: dict[str, Any] | None) -> MonitorWord:
 
 # ----------------------------------------------------------------------------------- the gateway
 
+#: FOUNDER "yes" 8 Dec 2026 (lapse words): every user-facing string changed here.
 #: The gateway's states. Two facts folded: is one running (yes / no / cannot tell) and what the
 #: licence lets a running one do (enforce / pass everything through / could not be checked).
 ENFORCING = "live and enforcing"
+#: Kept for readers of old records: since 8 Dec 2026 (docs/design-licence-lapse-2026-12-08.md) a
+#: lapse keeps the gateway enforcing, so no state below returns PASSING.
 PASSING = "live but passing every call through"
 LIVE_UNCHECKED = "live, licence could not be checked"
 OFF_LAPSED = "not running, licence lapsed"
@@ -172,7 +176,13 @@ class GatewayState:
 
 
 def _ended_words(lapse: str) -> str:
+    if lapse == "lapsed":
+        return "your licence has lapsed"
     return "your trial has ended" + ("" if lapse == "ended" else " (the grant is still valid)")
+
+
+def _renew(lapse: str) -> str:
+    return "renew" if lapse == "lapsed" else "subscribe"
 
 
 def gateway_state(gw: dict[str, Any] | None, hook: str | None = None) -> GatewayState:
@@ -186,29 +196,28 @@ def gateway_state(gw: dict[str, Any] | None, hook: str | None = None) -> Gateway
     and is not used. With no gateway running a lapsed licence is still said, as what it is."""
     gw = gw if isinstance(gw, dict) else {}
     live = gw.get("live")
-    lapse = gw.get("unprotected") if gw.get("unprotected") in ("grace", "ended") else None
+    lapse = gw.get("unprotected") if gw.get("unprotected") in ("grace", "ended", "lapsed") else None
     lic_err = str(gw.get("licence_error") or "")
     runs_err = str(gw.get("runs_error") or "")
     hook_words = _HOOK_STILL.get(hook or "some", _HOOK_STILL["some"])
     if live:
         if lapse:
+            ended = _ended_words(lapse)
             return GatewayState(
-                PASSING, RUNNING,
-                "gateway running but passing every call through — " + _ended_words(lapse)
-                + ", nothing is enforced",
-                "bad", True, "GATEWAY NOT ENFORCING",
-                _ended_words(lapse) + ". The gateway is passing every call through and enforcing "
-                "NOTHING. Your agents still work; the gateway is not checking their calls.",
+                ENFORCING, RUNNING,
+                "gateway running — allowlists enforced; " + ended,
+                "warn", False, ended[0].upper() + ended[1:],
+                "The gateway keeps checking every call against what you approved. No new servers "
+                f"can be added to it until you {_renew(lapse)}.",
                 hook_words, lapse)
         if lic_err:
             return GatewayState(
                 LIVE_UNCHECKED, RUNNING,
-                "gateway running — could not check the licence, so whether it enforces anything "
-                "is unknown",
+                "gateway running — could not check the licence",
                 "warn", False, "Could not check the licence",
-                f"({lic_err}), so whether the running gateway is enforcing anything is unknown: "
-                "on a lapsed trial it lets every call through. `mcpgawk enforce status` shows the "
-                "licence state.", why=lic_err)
+                f"({lic_err}). A running gateway checks every call against what you approved "
+                "whatever the licence state. `mcpgawk enforce status` shows the licence state.",
+                why=lic_err)
         return GatewayState(ENFORCING, RUNNING, "gateway running — allowlists enforced", "ok",
                             False)
     if not runs_err and "live" not in gw:
@@ -224,7 +233,8 @@ def gateway_state(gw: dict[str, Any] | None, hook: str | None = None) -> Gateway
     if runs_err:
         if lapse:
             ended = _ended_words(lapse)
-            body += f". {ended[0].upper()}{ended[1:]}: a gateway, if one is up, enforces nothing"
+            body += (f". {ended[0].upper()}{ended[1:]}: a gateway, if one is up, keeps checking "
+                     "calls against what you approved")
         if lic_err:
             body += f". mcpgawk also could not check the licence ({lic_err})"
         return GatewayState(
@@ -238,17 +248,17 @@ def gateway_state(gw: dict[str, Any] | None, hook: str | None = None) -> Gateway
             OFF_LAPSED, NOT_RUNNING,
             "gateway not running — " + _ended_words(lapse)
             + "; nothing narrows what an agent may call",
-            "warn", False, "Trial ended",
+            "warn", False, "Licence lapsed" if lapse == "lapsed" else "Trial ended",
             _ended_words(lapse) + ", and no gateway is running on this machine. A gateway started "
-            "now would enforce nothing until you subscribe.",
+            "now checks calls against what you approved, but takes no new servers until you "
+            + _renew(lapse) + ".",
             hook_words, lapse)
     if lic_err:
         return GatewayState(
             OFF, NOT_RUNNING, "gateway not running — nothing narrows what an agent may call",
             "warn", False, "Could not check the licence",
-            f"({lic_err}). No gateway is running on this machine; whether one started now would "
-            "enforce anything is unknown: on a lapsed trial it lets every call through. "
-            "`mcpgawk enforce status` shows the licence state.", why=lic_err)
+            f"({lic_err}). No gateway is running on this machine. `mcpgawk enforce status` shows "
+            "the licence state.", why=lic_err)
     return GatewayState(OFF, NOT_RUNNING,
                         "gateway not running — nothing narrows what an agent may call", "warn",
                         False)

@@ -118,22 +118,38 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
         raise ApproverError("the plane did not say which organisation it serves")
     current = got.get("catalogue")
     cur = None
+    past_grace = False
     if current is not None:
         # NEVER TRUST THE PLANE FOR CONTENT, here too: the entries carried forward are signed again
         # by THIS key, so the list they come from must verify against keys this machine trusts
         # (its own, plus any listed in the organisation document given with --anchor).
-        verdict = org_sign.accept_catalogue(current, _trusted(store_path, organisation, anchor_doc,
-                                                              plane),
-                                            seen=None, now=now, stored=True)
+        trusted = _trusted(store_path, organisation, anchor_doc, plane)
+        verdict = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True)
+        if not verdict.ok and verdict.code == "expired" and renew:
+            # Decision 6 (FOUNDER "yes", 8 Dec 2026): the list re-signed UNCHANGED is allowed past
+            # its 14 days' grace. Signature and key (valid when signed and now) still checked.
+            again = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True,
+                                              ignore_expiry=True)
+            if again.ok:
+                verdict, past_grace = again, True
         if not verdict.ok:
+            hint = (" Past the grace only the same list can be signed again: run `mcpgawk org sign "
+                    "--renew`, then approve changes." if verdict.code == "expired" else
+                    " If another approver signed it, pass the organisation's anchor document with "
+                    "--anchor.")
             raise ApproverError(f"the plane's current list does not verify ({verdict.code}: "
-                                f"{verdict.why}). Nothing was signed. If another approver signed it, "
-                                f"pass the organisation's anchor document with --anchor.")
+                                f"{verdict.why}). Nothing was signed.{hint}")
         cur = verdict.catalogue
     entries = [dict(e) for e in (cur or {}).get("entries", [])]
     store, _err = history.load_checked(store_path)
     signed, skipped = [], []
-    for r in got.get("requests") or []:
+    if past_grace:
+        # Only the identical list: nothing is asked or approved in this run, so no entry is added,
+        # changed or removed. Changes are approved in a later run, once this list is current.
+        say("\n  The approved list is past its grace, so it is signed again unchanged. Approve "
+            "changes after this, with `mcpgawk org sign`.")
+        skipped = [str(r.get("server_id") or "") for r in got.get("requests") or []]
+    for r in ([] if past_grace else got.get("requests") or []):
         sid, want = str(r.get("server_id") or ""), str(r.get("current_surface") or "")
         name = str(r.get("name") or sid)
         kinds = r.get("kinds") if isinstance(r.get("kinds"), dict) else {}

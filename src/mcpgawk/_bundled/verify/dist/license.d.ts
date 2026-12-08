@@ -15,7 +15,22 @@ export declare const cachePath: () => string;
  * `checked_at` is an integer on both sides: Python renders an integral float as "1000.0" and
  * JavaScript renders it as "1000", which would silently break the shared signature.
  */
-export declare function canonical(payload: LicenseState): string;
+export declare function canonical(payload: LicenseState | LastValidMarker): string;
+/**
+ * The signed "last valid" marker licensing.py writes beside `payload`
+ * (docs/design-licence-lapse-2026-12-08.md, decision 4): proof that this machine once held a valid
+ * licence for `license_key`, which is what tells a LAPSED licence from one never valid here. Signed
+ * with the same machine-bound key as the payload. This engine never writes a new one; it only
+ * CARRIES a correctly signed one forward when it rewrites the cache, so its rewrite cannot erase
+ * the proof. An edited, copied or other-key marker is dropped, never re-signed.
+ */
+export interface LastValidMarker {
+    kind: "last-valid";
+    license_key: string;
+    last_valid_at: number;
+    status: string;
+}
+export declare function loadMarker(key: string): LastValidMarker | null;
 export declare function loadCache(): LicenseState | null;
 export declare function saveCache(state: LicenseState): void;
 export declare function readKey(): string;

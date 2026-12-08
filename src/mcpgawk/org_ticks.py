@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -192,10 +193,19 @@ def _no_organisation() -> bool:
 NO_ORGANISATION = "there is no organisation on this machine, so this does not apply."
 
 
-def approved_list() -> dict[str, Any]:
+def now() -> datetime:
+    """THE clock for the list checks here (licence lapse N8): tests replace it."""
+    return datetime.now(timezone.utc)
+
+
+def _clock() -> datetime:
+    return now()
+
+
+def approved_list(now: datetime | None = None) -> dict[str, Any]:
     if _no_organisation():
         return {"state": "no-organisation", "ok": None, "detail": NO_ORGANISATION, "fix": None}
-    from datetime import datetime, timezone
+    when = now if now is not None else _clock()
     from . import org_catalogue, org_sign
     from .org_trust import read_org_anchor
     anchor = read_org_anchor()
@@ -219,8 +229,7 @@ def approved_list() -> dict[str, Any]:
         return {"state": "unreadable", "ok": False,
                 "detail": "the stored approved list cannot be read.",
                 "fix": "it is replaced with the next report: mcpgawk org send"}
-    v = org_sign.accept_catalogue(held, anchor, seen=None, now=datetime.now(timezone.utc),
-                                  stored=True)
+    v = org_sign.accept_catalogue(held, anchor, seen=None, now=when, stored=True)
     version = v.seen.version if v.ok and v.seen else None
     if not v.ok:
         return {"state": "refused", "ok": False, "code": v.code,
@@ -234,6 +243,115 @@ def approved_list() -> dict[str, Any]:
     return {"state": "current", "ok": True, "version": version, "expires_at": v.expires_at,
             "detail": f"approved list version {version} verifies and is valid until "
                       f"{v.expires_at[:10]}.", "fix": None}
+
+
+# ----------------------------------------------------------------------- the list's expiry #
+# Licence lapse slice 4 (docs/design-licence-lapse-2026-12-08.md, decision 3): `org status` says when
+# the stored list expires and from when every call is blocked (expiry + org_sign.GRACE).
+
+def list_expiry(now: datetime | None = None) -> dict[str, Any] | None:
+    """The stored list's dates, only for a list THIS machine's anchor verifies; None otherwise.
+    state: "current", "grace" (expired, inside the grace) or "past-grace". A list past its grace no
+    longer verifies at `now`, so it is checked as at the second before its expiry: the dates are
+    said only for a list the organisation really signed."""
+    when = now if now is not None else _clock()
+    from datetime import timedelta
+    from . import org_catalogue, org_sign
+    from .org_trust import read_org_anchor
+    try:
+        anchor = read_org_anchor()
+        held = json.loads(org_catalogue._catalogue_file().read_text(encoding="utf-8"))
+    except Exception:                              # noqa: BLE001 - no list, nothing to say
+        return None
+    v = org_sign.accept_catalogue(held, anchor, seen=None, now=when, stored=True)
+    state = "grace" if v.ok and v.code == "grace" else "current"
+    if not v.ok:
+        if v.code != "expired":
+            return None
+        try:
+            expires = org_sign._when(held["catalogue"]["expires_at"])
+        except (KeyError, TypeError):
+            return None
+        if expires is None:
+            return None
+        v = org_sign.accept_catalogue(held, anchor, seen=None, now=expires - timedelta(seconds=1),
+                                      stored=True)
+        if not v.ok:
+            return None
+        state = "past-grace"
+    return {"state": state, "version": v.seen.version if v.seen else None,
+            "expires_at": v.expires_at, "grace_ends": v.grace_ends}
+
+
+def _day(iso: str) -> str:
+    """"3 Mar 2027" (no %-d: Windows has none)."""
+    from . import org_sign
+    d = org_sign._when(iso)
+    return f"{d.day} {d:%b %Y}" if d else iso[:10]
+
+
+#: FOUNDER "yes" 8 Dec 2026 (lapse words): said under the existing
+#: "agreement is past its renewal date" line when the last reply said `expired` and a list is here.
+#: FOUNDER "yes" 8 Dec 2026 (re-sign words).
+LAPSED_KEEPS_THE_LIST = ("Until your organisation renews, no new approved list can be signed; "
+                         "this machine keeps using the one it has, and an approver can extend it "
+                         "unchanged with `mcpgawk org sign --renew`.")
+#: The same, when the list is past its grace: nothing is "kept using" any more (decision 3's end state).
+#: FOUNDER "yes" 8 Dec 2026 (re-sign words).
+LAPSED_PAST_THE_GRACE = ("Until your organisation renews, no new approved list can be signed. An "
+                         "approver can sign the same list again with `mcpgawk org sign --renew`, "
+                         "and calls run again.")
+
+
+def expiry_words(e: dict[str, Any], cover: str | None) -> str:
+    """The list's expiry and the day every call is blocked, said only as far as a guard hook is
+    installed (hold.blocked_here, the cover rule, FOUNDER 7 Dec 2026). "blocked" is the word the
+    hook's own hold already uses (org_mode: "Every MCP call is blocked until an approver signs a
+    new one")."""
+    from . import hold, org_sign
+    # FOUNDER "yes" 8 Dec 2026 (lapse words): every sentence below.
+    v, exp, grace = e["version"], _day(e["expires_at"]), _day(e["grace_ends"])
+    days = org_sign.GRACE.days
+    at = "every call to an MCP server is blocked"
+    no_hook = "no call is blocked, because no guard hook is installed here (run `mcpgawk` to add it)"
+    if e["state"] == "current":
+        words = (f"Approved list version {v} expires on {exp}; after {grace} {at} until an "
+                 f"approver signs a new one.")
+        lead = f"Approved list version {v} expires on {exp}, with {days} days' grace to {grace}"
+        return hold.blocked_here(words, cover, at=at, none=f"{lead}; {no_hook}.",
+                                 other=f"{lead}; mcpgawk cannot say here which calls are blocked "
+                                       f"after that.")
+    if e["state"] == "grace":
+        words = (f"Approved list version {v} expired on {exp}; approved tools keep working until "
+                 f"{grace}, then {at} until an approver signs a new one.")
+        lead = f"Approved list version {v} expired on {exp}; its {days} days' grace ends on {grace}"
+        return hold.blocked_here(words, cover, at=at, none=f"{lead}; {no_hook}.",
+                                 other=f"{lead}; mcpgawk cannot say here which calls are blocked "
+                                       f"after that.")
+    lead = f"Approved list version {v} expired on {exp} and its {days} days' grace ended on {grace}"
+    return hold.blocked_here(f"{lead}, so {at} until an approver signs a new one.", cover, at=at,
+                             none=f"{lead}; {no_hook}.",
+                             other=f"{lead}; mcpgawk cannot say here which calls are blocked.")
+
+
+def past_grace_words(cover: str | None, now: datetime | None = None) -> str:
+    """What replaces "Protection here is unchanged" once the stored list is past its grace (no final
+    full stop, so it fits where that clause stood); "" before then, or when no list verifies.
+    FOUNDER "yes" 8 Dec 2026 (lapse words): these words."""
+    try:
+        e = list_expiry(now)
+    except Exception:                              # noqa: BLE001 - say nothing rather than guess
+        return ""
+    if not e or e["state"] != "past-grace":
+        return ""
+    from . import hold
+    lead = f"Your approved list's grace ended on {_day(e['grace_ends'])}"
+    at = "every call to an MCP server is blocked"
+    return hold.blocked_here(
+        f"{lead}, so {at} until an approver signs a new one", cover, at=at,
+        none=f"{lead}; no call is blocked, because no guard hook is installed here "
+             f"(run `mcpgawk` to add it)",
+        other=f"{lead}; mcpgawk cannot say here which calls are blocked")
 
 
 # ------------------------------------------------------------------------------------- tick d #
@@ -275,19 +393,20 @@ def report_reached() -> dict[str, Any]:
 
 # -------------------------------------------------------------------------------- all of them #
 
-def ticks() -> dict[str, Any]:
-    """The four ticks for this machine, as it stands now. Read-only."""
+def ticks(now: datetime | None = None) -> dict[str, Any]:
+    """The four ticks for this machine, as it stands `now` (default: the clock). Read-only."""
+    when = now if now is not None else _clock()
     seen = recorded()
-    now = _iso(time.time())
+    now_iso = _iso(when.timestamp())
     rows = _rows()
     files, fired = [], []
     for agent, name, _fmt in _agents_here():
         a = managed_file(agent, name)
-        a["last_true"] = now if a["ok"] else seen.get(f"managed_file:{agent}")
+        a["last_true"] = now_iso if a["ok"] else seen.get(f"managed_file:{agent}")
         files.append(a)
         fired.append(hook_fired(agent, name, a, rows))
-    c = approved_list()
-    c["last_true"] = now if c["ok"] else seen.get("approved_list")
+    c = approved_list(now=when)
+    c["last_true"] = now_iso if c["ok"] else seen.get("approved_list")
     return {"managed_file": files, "hook_fired": fired, "approved_list": c,
             "report_reached": report_reached()}
 

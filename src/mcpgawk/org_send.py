@@ -231,6 +231,20 @@ def notice(*, always: bool = False, cover: str | None = None) -> str:
     (managed_policy.py only reads managed settings), so "every call ... is blocked" is said only
     as far as a hook is installed (hold.blocked_here). None given claims "where the guard hook is
     installed"."""
+    return _true_state(_notice(always=always, cover=cover), cover)
+
+
+def _true_state(said: str, cover: str | None) -> str:
+    """"Protection here is unchanged" is false once the stored list is past its 14 days' grace:
+    every call is blocked then (licence lapse, decision 3). Said as it is instead."""
+    if "Protection here is unchanged" not in said:
+        return said
+    from . import org_ticks
+    instead = org_ticks.past_grace_words(cover)
+    return said.replace("Protection here is unchanged", instead) if instead else said
+
+
+def _notice(*, always: bool, cover: str | None) -> str:
     st = state()
     if st.get("result") == "refused":
         return _REFUSALS.get(str(st.get("refusal")), "")

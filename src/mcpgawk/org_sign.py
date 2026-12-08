@@ -182,12 +182,17 @@ def _no(code: str, why: str) -> Verdict:
 
 
 def accept_catalogue(signed: Any, anchor: Any, *, seen: Seen | None, now: datetime,
-                     stored: bool = False) -> Verdict:
+                     stored: bool = False, ignore_expiry: bool = False) -> Verdict:
     """Whether this machine may use `signed`. Codes: no-anchor, malformed, wrong-organisation,
     unknown-key, bad-signature, not-yet-valid, expired, older-version; and on success "" or "grace".
 
     `stored` is True for the list this laptop already accepted (the guard re-checks it on every call):
-    it alone may be used inside the grace after expiry. A list arriving now must be current."""
+    it alone may be used inside the grace after expiry. A list arriving now must be current.
+
+    `ignore_expiry` is for ONE caller: the approver re-signing the plane's list unchanged
+    (`mcpgawk org sign --renew`, decision 6, FOUNDER 8 Dec 2026), which is allowed past the grace.
+    Every other check stands, the key valid when signed AND now included. Never use it to decide
+    whether a machine may USE a list."""
     if getattr(anchor, "status", None) != "trusted":
         return _no("no-anchor", "this machine has no trusted organisation anchor")
     if now.tzinfo is None:
@@ -222,7 +227,7 @@ def accept_catalogue(signed: Any, anchor: Any, *, seen: Seen | None, now: dateti
                    f"turn on automatic time and try again")
     grace_ends = expires + GRACE
     in_grace = False
-    if expires <= now:
+    if expires <= now and not ignore_expiry:
         if not stored or now > grace_ends:
             return _no("expired", f"it expired at {cat['expires_at']}"
                                   + ("" if not stored else f" and the grace ended at {_stamp(grace_ends)}"))

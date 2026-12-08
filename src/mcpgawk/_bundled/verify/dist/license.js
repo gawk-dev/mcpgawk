@@ -47,11 +47,46 @@ const signingKey = () => createHmac("sha256", PRODUCT_SALT)
  * JavaScript renders it as "1000", which would silently break the shared signature.
  */
 export function canonical(payload) {
-    const keys = Object.keys(payload).sort();
-    const parts = keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(payload[k])}`);
+    const flat = payload;
+    const keys = Object.keys(flat).sort();
+    const parts = keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(flat[k])}`);
     return `{${parts.join(",")}}`;
 }
 const sign = (payload) => createHmac("sha256", signingKey()).update(canonical(payload), "utf8").digest("hex");
+export function loadMarker(key) {
+    let doc;
+    try {
+        doc = JSON.parse(readFileSync(cachePath(), "utf8"));
+    }
+    catch {
+        return null;
+    }
+    if (typeof doc !== "object" || doc === null)
+        return null;
+    const d = doc;
+    if (d.v !== CACHE_FORMAT_VERSION)
+        return null;
+    const m = d.marker;
+    const sig = d.marker_sig;
+    if (typeof m !== "object" || m === null || typeof sig !== "string")
+        return null;
+    if (m.kind !== "last-valid" ||
+        m.license_key !== key ||
+        typeof m.last_valid_at !== "number" ||
+        !Number.isInteger(m.last_valid_at) ||
+        typeof m.status !== "string")
+        return null;
+    // Rebuilt from exactly the four fields Python signs: an added field fails the signature too.
+    const clean = {
+        kind: "last-valid",
+        license_key: key,
+        last_valid_at: m.last_valid_at,
+        status: m.status,
+    };
+    if (Object.keys(m).length !== 4 || !signaturesMatch(sig, sign(clean)))
+        return null;
+    return clean;
+}
 function signaturesMatch(a, b) {
     const ab = Buffer.from(a, "utf8");
     const bb = Buffer.from(b, "utf8");
@@ -94,9 +129,16 @@ export function loadCache() {
 export function saveCache(state) {
     const payload = { ...state, checked_at: Math.floor(state.checked_at) };
     const p = cachePath();
+    // Carry the last-valid marker forward (only a correctly signed one for this key).
+    const marker = loadMarker(payload.license_key);
+    const doc = { v: CACHE_FORMAT_VERSION, payload, sig: sign(payload) };
+    if (marker !== null) {
+        doc.marker = marker;
+        doc.marker_sig = sign(marker);
+    }
     try {
         mkdirSync(dirname(p), { recursive: true });
-        writeFileSync(p, JSON.stringify({ v: CACHE_FORMAT_VERSION, payload, sig: sign(payload) }));
+        writeFileSync(p, JSON.stringify(doc));
         chmodSync(p, 0o600);
     }
     catch {
