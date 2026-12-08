@@ -294,3 +294,37 @@ def machines(plane: str, signer: al.Signer, key_id: str) -> list[dict[str, Any]]
     from . import org_plane
     return list(org_plane.call(plane, "GET", "/api/org/machines", signer=signer,
                                key_id=key_id).get("machines") or [])
+
+
+def inventory(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
+              anchor_doc: dict[str, Any] | None = None, now: datetime | None = None) -> dict[str, Any]:
+    """`mcpgawk org inventory`: the machines and the signed list, fetched with the approver's own
+    signed calls (the same as `org machines` and `org sign`), aggregated here (org_inventory).
+
+    NEVER TRUST THE PLANE FOR CONTENT: the list is verified against the keys this approver trusts,
+    as `sign` verifies it. A list that does not verify approves nothing in the inventory."""
+    from . import org_inventory, org_plane, org_sign
+    now = now or datetime.now(timezone.utc)
+    ms = machines(plane, signer, key_id)
+    got = org_plane.call(plane, "GET", "/api/org/requests", signer=signer, key_id=key_id)
+    current, cat, version, note = got.get("catalogue"), None, None, ""
+    organisation = got.get("organisation")
+    if current is None:
+        # APPROVED wording (FOUNDER 8 Dec 2026)
+        note = "There is no approved list on the plane yet, so no server is approved."
+    elif not isinstance(organisation, str) or not organisation:
+        raise ApproverError("the plane did not say which organisation it serves")
+    else:
+        try:
+            trusted = _trusted(store_path, organisation, anchor_doc, plane)
+            verdict = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True)
+        except ApproverError as exc:
+            verdict = org_sign._no("no-trusted-key", str(exc))
+        if verdict.ok:
+            cat, version = verdict.catalogue, verdict.catalogue.get("version")
+        else:
+            # APPROVED wording (FOUNDER 8 Dec 2026)
+            note = (f"The plane's approved list does not verify here ({verdict.code}: {verdict.why}), "
+                    "so no server is shown as approved. If another approver signed it, pass the "
+                    "organisation's anchor document with --anchor.")
+    return org_inventory.build(ms, cat, now=now.timestamp(), list_version=version, list_note=note)

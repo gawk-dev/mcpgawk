@@ -1023,7 +1023,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "For teams. `mcpgawk org report --print` shows the exact report this machine would "
             "send to your organisation's page: its agents and whether the guard hook is on, its "
-            "MCP servers and whether each still matches its baseline, changes waiting for a "
+            # APPROVED wording (FOUNDER 8 Dec 2026): "and, by name only, the ones its agents are set up to use
+            # that mcpgawk has not checked".
+            "MCP servers and whether each still matches its baseline (and, by name only, the ones "
+            "its agents are set up to use that mcpgawk has not checked), changes waiting for a "
             "person, and four checks on whether the guard hook is set up and working (`org status` "
             "shows them). It never contains tool descriptions, arguments, environment values, "
             "credentials or file paths. A managed laptop sends it to the organisation plane its "
@@ -1031,13 +1034,16 @@ def build_parser() -> argparse.ArgumentParser:
             "on their own machine."
         ),
     )
+    # APPROVED wording (FOUNDER 8 Dec 2026): the "inventory:" sentence of this help
     og.add_argument("action", choices=["report", "join", "leave", "status", "send", "key", "sign",
-                                       "machines", "managed-files"],
+                                       "machines", "inventory", "managed-files"],
                     help="report: build this machine's report. join: start reporting to your "
                          "organisation (asks first). leave: stop. status: is this machine "
                          "joined. send: send one report now. key create: make your approver key. "
                          "sign: approve what the organisation's machines ask for. machines: what "
-                         "each machine last reported. managed-files --print: the Claude Code "
+                         "each machine last reported. inventory: every MCP server across the "
+                         "machines, by state, then machines without a working guard hook or "
+                         "silent for a day. managed-files --print: the Claude Code "
                          "managed settings file that makes the guard hook the organisation's (--agent "
                          "codex: the Codex requirements.toml lines)")
     # ONLY "create": a free-text positional here would take `org join <key>` and put the organisation
@@ -1047,15 +1053,20 @@ def build_parser() -> argparse.ArgumentParser:
     og.add_argument("--id", dest="org_key_id", metavar="KEY_ID",
                     help="with key create: the id your administrator lists your key under")
     og.add_argument("--plane", dest="org_plane", metavar="URL",
-                    help="with sign or machines: your organisation's plane")
+                    # APPROVED wording (FOUNDER 8 Dec 2026): "machines or inventory"
+                    help="with sign, machines or inventory: your organisation's plane")
+    # APPROVED wording (FOUNDER 8 Dec 2026): the --json/--csv/--anchor help mentioning inventory
     og.add_argument("--json", dest="org_json", action="store_true",
-                    help="with machines or status: print JSON")
+                    help="with machines, inventory or status: print JSON")
+    og.add_argument("--csv", dest="org_csv", action="store_true",
+                    help="with inventory: print CSV, one row per server and state")
     og.add_argument("--renew", dest="org_renew", action="store_true",
                     help="with sign: re-sign the current list as the next version even when nothing "
                          "new is approved (lists expire)")
     og.add_argument("--anchor", dest="org_anchor", metavar="FILE",
-                    help="with sign: the organisation's anchor document, to check a list another "
-                         "approver signed")
+                    # APPROVED wording (FOUNDER 8 Dec 2026)
+                    help="with sign or inventory: the organisation's anchor document, to check a "
+                         "list another approver signed")
     og.add_argument("--stdin", dest="org_stdin", action="store_true",
                     help="with join: read the organisation key from standard input "
                          "(otherwise it is asked for, hidden)")
@@ -2822,7 +2833,7 @@ def _say_lock_hint() -> None:
 
 
 def _org_approver(args) -> int:
-    """`mcpgawk org key create|sign|machines` — the approver's own machine (W5a; D2). A person's: the
+    """`mcpgawk org key create|sign|machines|inventory` — the approver's own machine (W5a; D2). A person's: the
     caller already refused when it can see an agent."""
     import json as _json
     from datetime import datetime, timezone
@@ -2875,6 +2886,21 @@ def _org_approver(args) -> int:
         if args.org_anchor:
             from pathlib import Path as _P
             anchor_doc = _json.loads(_P(args.org_anchor).read_text(encoding="utf-8"))
+        if args.action == "inventory":
+            from . import org_inventory
+            inv = oa.inventory(args.org_plane, path, signer, key_id, anchor_doc=anchor_doc)
+            if args.org_json:
+                print(_json.dumps({k: inv[k] for k in ("servers", "unprotected_machines",
+                                                       "silent_machines", "list_version",
+                                                       "list_note", "machines")}, sort_keys=True))
+            elif getattr(args, "org_csv", False):
+                if inv["list_note"]:
+                    print(inv["list_note"], file=sys.stderr)     # APPROVED wording (FOUNDER 8 Dec 2026) (org_approver)
+                sys.stdout.write(org_inventory.csv_text(inv))
+            else:
+                for line in org_inventory.text_lines(inv):
+                    print(line)
+            return 0
         out = oa.sign(args.org_plane, path, signer, key_id, ask=al.ask, say=print,
                       renew=args.org_renew, anchor_doc=anchor_doc)
         if out["signed"] or (args.org_renew and out.get("expires_at") and out["version"]):
@@ -3442,6 +3468,18 @@ def _org(args) -> int:
             else:
                 print("    They start once you run `mcpgawk org status` yourself, in your own "
                       "terminal.")
+        if not org.unchecked_notice_seen(doc):
+            # Joined before the screen named the servers never checked: the same rule as the
+            # checks above (FOUNDER 8 Dec 2026, 1b). A managed join made before is told here too,
+            # when a person runs this on it; it already sends them (org.sends_unchecked, FOUNDER
+            # 9 Dec 2026 "b"), so it is never told they wait for the person.
+            print(f"    {org.UNCHECKED_NOTICE}")
+            if history.approval_blocked_reason("Agreeing to send the servers not checked") is None:
+                org.remember(unchecked=True,
+                             unchecked_seen_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            elif not org.sends_unchecked(doc):
+                print("    They start once you run `mcpgawk org status` yourself, in your own "
+                      "terminal.")
         print("\n".join(org_ticks.lines(checks)))
         return 0
     if args.action == "send":
@@ -3465,11 +3503,12 @@ def _org(args) -> int:
         "join": "Joining an organisation", "leave": "Leaving your organisation",
         "key": "Making an approver key", "sign": "Signing your organisation's list",
         "machines": "Managing your organisation's machines",
+        "inventory": "Managing your organisation's machines",
     }.get(args.action, history.MOVING_THE_BASELINE))
     if blocked:
         print(f"mcpgawk org: refusing to {args.action} — {blocked}", file=sys.stderr)
         return 4
-    if args.action in ("key", "sign", "machines"):
+    if args.action in ("key", "sign", "machines", "inventory"):
         return _org_approver(args)
     if args.action == "leave":
         from . import org_send as _os_
@@ -4038,7 +4077,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
             return 2
         import json as _json
 
-        from . import org, org_report
+        from . import org, org_report, org_send
         # A joined machine prints what IT would send: the options chosen at join, plus any flag
         # given now. The key is never part of the report.
         chosen = org.joined() or {}
@@ -4048,7 +4087,10 @@ def _dispatch(argv: list[str] | None = None) -> int:
             hostname=args.hostname or bool(chosen.get("hostname")),
             member=args.member or str(chosen.get("member") or ""),
             # Not joined: a join now shows the checks, so they would be sent.
-            checks=org.sends_checks(chosen) if chosen else True), indent=2, sort_keys=True))
+            checks=org.sends_checks(chosen) if chosen else True,
+            # ...and the servers never checked, once the plane's last reply said it takes them.
+            unchecked=(org.sends_unchecked(chosen) and org_send.plane_accepts("unchecked"))
+            if chosen else True), indent=2, sort_keys=True))
         return 0
 
     if args.cmd == "install-node":

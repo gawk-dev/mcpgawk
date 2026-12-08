@@ -10,6 +10,11 @@ Never in the report: tool description text, the was/now text of a change, argume
 values, credentials, file paths, the home folder or the user's name. A machine is a random id; the
 hostname and tool names are included only when asked for. Servers are matched across machines by a
 hash of their key and of their tool surface, not by sending the surface.
+
+A server an agent here is CONFIGURED to use that mcpgawk has never scanned is sent by NAME ONLY, with
+state "unchecked" (enterprise step 3, FOUNDER 8 Dec 2026). It is found by reading the agents' config
+files (discover.discover_report), which launches nothing; its command, arguments, URL, environment,
+headers and the file it was found in are never sent.
 """
 from __future__ import annotations
 
@@ -75,6 +80,53 @@ def _name_without_login(name: str) -> str:
     return re.sub(r"#[0-9A-Fa-f]{6,}", "", str(name))
 
 
+#: The plane refuses a report with more servers than this (plane/clean.py MAX_SERVERS).
+MAX_SERVERS = 500
+
+
+def unchecked_id(name: str) -> str:
+    """The id of a server known only by its config NAME. A scanned server's id hashes the name the
+    server asserts (`server_id`), which an unscanned server has not said, so this is its own
+    namespace: the same config name gets the same id on every machine, and can never be taken for
+    a scanned server's id."""
+    return hashlib.sha256(("gawk.org-report/unchecked:" + name).encode("utf-8")).hexdigest()[:20]
+
+
+def _unchecked(store: dict[str, Any], room: int) -> list[dict[str, Any]]:
+    """Servers an agent here is configured to use that the store holds no record of: name, id and
+    state only. Reads config files; launches nothing. Never raises: a config that cannot be read
+    leaves its servers out (the report says only what it knows)."""
+    if room <= 0:
+        return []
+    import re
+    try:
+        from . import discover, history
+        found, _sources = discover.discover_report(cwd=Path.home())
+    except Exception:                              # noqa: BLE001 - a missing list, never a crash
+        return []
+    servers = store.get("servers") or {}
+    out: dict[str, dict[str, Any]] = {}
+    for disp, entry in found.items():
+        if not isinstance(entry, dict):
+            continue
+        names = [n for n in (entry.get("_aliases") or []) if isinstance(n, str) and n] or [str(disp)]
+        # DEDUPE (the store's own lookup): a server is "scanned" when ANY name a config gives it
+        # resolves to a stored record (exact key, `mcp:<name>`, a recorded alias), or when it is
+        # recorded under a nameless `<transport>:<name>` key.
+        if any(history.resolve_all(store, n) or any(f"{t}:{n}" in servers for t in ("stdio", "http", "sse"))
+               for n in names):
+            continue
+        name = sorted((entry.get("_names") or {}).values())[0] if entry.get("_names") else names[0]
+        # discover keeps two same-named project servers apart as `<name> (<project folder>)`; the
+        # folder is part of a path, so it is cut off (the two then report as one name).
+        name = re.sub(r" \([^()]*\)$", "", _name_without_login(str(name))).strip()
+        if not name:
+            continue
+        sid = unchecked_id(name)
+        out.setdefault(sid, {"id": sid, "name": name, "state": "unchecked"})
+    return [out[k] for k in sorted(out, key=lambda k: out[k]["name"])][:room]
+
+
 def _agents() -> list[dict[str, Any]]:
     from . import agents, hook_watch
     out: list[dict[str, Any]] = []
@@ -132,9 +184,10 @@ def _machine(hostname: bool, member: str = "", checks: bool = True) -> dict[str,
 
 
 def build(*, tool_names: bool = False, hostname: bool = False, member: str = "",
-          checks: bool = True) -> dict[str, Any]:
-    """The report for this machine, as it stands now. Reads the local store; writes only the
-    install id, once."""
+          checks: bool = True, unchecked: bool = True) -> dict[str, Any]:
+    """The report for this machine, as it stands now. Reads the local store (and, with
+    `unchecked`, the agents' config files, for servers never scanned); writes only the install id,
+    once."""
     from . import decide, history
     store, _err = history.load_checked(history.default_path())
     pending = {p["key"]: p for p in decide.pending_decisions(store)}
@@ -190,6 +243,10 @@ def build(*, tool_names: bool = False, hostname: bool = False, member: str = "",
                 sv["approved_surface"] = by_sid[sv["id"]]
             else:
                 sv["state"] = "unchanged"
+    if unchecked:
+        # After the organisation view above, which would otherwise mark them "unchanged". No change
+        # row: there is no surface for an approver to sign.
+        servers.extend(_unchecked(store, MAX_SERVERS - len(servers)))
     return {"schema": SCHEMA, "machine": _machine(hostname, member, checks), "agents": _agents(),
             "servers": servers, "changes": changes}
 

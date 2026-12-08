@@ -59,6 +59,9 @@ def what_is_sent(*, tool_names: bool, hostname: bool, member: str) -> str:
         "    mcpgawk's version, the operating system, whether the approval lock is on\n"
         "    each coding agent here and whether its guard hook is on\n"
         "    each MCP server: its name, how many tools, whether it still matches its baseline\n"
+        # APPROVED wording (FOUNDER 8 Dec 2026); enterprise step 3. Machines that joined before this line send
+        # these names only after their person has seen UNCHECKED_NOTICE (`org status`).
+        "    each MCP server an agent here is set up to use that mcpgawk has not checked: its name only\n"
         "    each change waiting for you: what kind and how many tools, not their text\n"
         # The four checks (org_ticks): FOUNDER "yes" 7 Dec 2026.
         "    four checks: is the managed hook file in place, when the guard hook last checked a\n"
@@ -86,6 +89,36 @@ def sends_checks(doc: dict[str, Any] | None) -> bool:
     """Whether this joined machine's report carries the four checks: joined with the screen that
     named them, or its person has seen CHECKS_NOTICE since."""
     return isinstance(doc, dict) and doc.get("checks") is True
+
+
+#: Said once to a person on a machine that joined before the join screen named the servers never
+#: checked; they are sent from the next report after it is seen, exactly as CHECKS_NOTICE
+#: (FOUNDER 8 Dec 2026, 1b). APPROVED wording: FOUNDER 9 Dec 2026 "ok".
+UNCHECKED_NOTICE = ("Reports from this machine now also carry, by name only, the MCP servers its "
+                    "agents are set up to use that mcpgawk has not checked. They are sent from the "
+                    "next report on, once your organisation's page takes them. `mcpgawk org report "
+                    "--print` shows them; `mcpgawk org leave` stops all reporting.")
+
+
+def unchecked_notice_seen(doc: dict[str, Any] | None) -> bool:
+    """Whether this machine needs no UNCHECKED_NOTICE in `org status`: joined with the screen that
+    named the servers never checked, or a person here has seen the notice since."""
+    return isinstance(doc, dict) and doc.get("unchecked") is True
+
+
+def sends_unchecked(doc: dict[str, Any] | None) -> bool:
+    """Whether this joined machine's report names the servers its agents are set up to use that
+    mcpgawk never checked: joined with the screen that said so, or its person has seen
+    UNCHECKED_NOTICE since (`org status`), or it was enrolled by device management. The one rule
+    every sender consults (org send, the background tick, `org report --print`). The plane must
+    also say it takes them (org_send.plane_accepts)."""
+    if unchecked_notice_seen(doc):
+        return True
+    # FOUNDER 9 Dec 2026 "b": a machine enrolled through the organisation's root-owned anchor (D3)
+    # rests on the admin's consent, given by deploying it, so it sends them from its next report
+    # without waiting for the notice. The notice is still shown to the next person who runs
+    # `org status` there. A person join (via "person") keeps waiting for the person.
+    return isinstance(doc, dict) and doc.get("via") == "device-management"
 
 
 def _confirm(question: str) -> bool:
@@ -116,7 +149,9 @@ def join(key: str, *, tool_names: bool = False, hostname: bool = False, member: 
            "joined_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "via": via if via in ("person", "device-management") else "person",
            # This join's consent screen (what_is_sent) carried the four checks, so they are sent.
-           "checks": True}
+           "checks": True,
+           # ...and the servers never checked, by name only (what_is_sent, APPROVED line).
+           "unchecked": True}
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + f".{os.getpid()}.tmp")

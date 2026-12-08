@@ -99,6 +99,18 @@ def _save_state(doc: dict[str, Any]) -> None:
     os.replace(tmp, p)
 
 
+#: What a plane can say it takes, in its report reply's `accepts` (FOUNDER 8 Dec 2026, 2). An older
+#: plane stores an "unchecked" server row as "unchanged, 0 tools", an all-clear, so those rows go
+#: only to a plane whose LAST reply said "unchecked". Nothing else is read from the list.
+ACCEPTS = ("unchecked",)
+
+
+def plane_accepts(what: str, st: dict[str, Any] | None = None) -> bool:
+    """Whether the plane's last report reply said it takes `what` (kept in org-state.json)."""
+    got = (state() if st is None else st).get("accepts")
+    return isinstance(got, list) and what in got
+
+
 def _post(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, Any]]:
     """The one outbound call. Returns (status, parsed JSON object or {}). S3: never to another
     origin. urllib re-sent the organisation key and the machine token on the GET it made of a
@@ -179,7 +191,10 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
         report = org_report.build(tool_names=bool(chosen.get("tool_names")),
                                   hostname=bool(chosen.get("hostname")),
                                   member=str(chosen.get("member") or ""),
-                                  checks=org.sends_checks(chosen))
+                                  checks=org.sends_checks(chosen),
+                                  # The first report after a plane learns them sends none.
+                                  unchecked=(org.sends_unchecked(chosen)
+                                             and plane_accepts("unchecked", st)))
         headers = {"Authorization": f"Bearer {chosen['key']}", "Content-Type": "application/json",
                    "User-Agent": "mcpgawk-org"}
         if chosen.get("machine_token"):
@@ -188,6 +203,10 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
         # The time of the last report that reached the organisation survives a failed one: it is
         # tick d's "last true" (org_ticks). FOUNDER "yes" 7 Dec 2026.
         kept = {"last_sent": st["last_sent"]} if st.get("last_sent") else {}
+        # What the plane last said it takes survives a report that did not reach it: only a reply
+        # changes it.
+        if isinstance(st.get("accepts"), list):
+            kept["accepts"] = st["accepts"]
         if url is None:
             _save_state({"last_try": now, "result": "no-plane", **kept})
             return {"result": "no-plane"}
@@ -207,7 +226,9 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
                       band={"status": band.get("status") if band.get("status") in ("within", "near", "over") else "within",
                             "used": _int(band.get("used")), "size": _int(band.get("size")),
                             "over_since": _date(band.get("over_since"))},
-                      renews_at=_date(reply.get("renews_at")), expired=reply.get("expired") is True)
+                      renews_at=_date(reply.get("renews_at")), expired=reply.get("expired") is True,
+                      accepts=[a for a in ACCEPTS if isinstance(reply.get("accepts"), list)
+                               and a in reply["accepts"]])
             out: dict[str, Any] = {"result": "sent"}
             if "catalogue" in reply:
                 from .org_catalogue import take_catalogue
