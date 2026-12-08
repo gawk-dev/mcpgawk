@@ -273,9 +273,22 @@ NO_HOOK = "no-hook"       # no guard hook is installed here: nothing is blocked
 
 COVER_ALL, COVER_SOME, COVER_NONE = "all", "some", "none"
 COVER_OTHER = "other"     # a guard hook is installed, but not in the agent this was measured for
+#: Every agent's hook runs, and the measured one is set up for a personal machine on an
+#: organisation machine (guard.STALE): calls ARE blocked, and a hook that fails to start lets the
+#: call run. Only `status.org_cover` gives it, for the organisation's sentences (org_ticks,
+#: org_send); every other page reads it as COVER_ALL. FOUNDER 8 Dec 2026.
+COVER_PERSONAL = "personal-hook"
+
+#: APPROVED (FOUNDER 8 Dec 2026, verbatim): said for a hook that runs but is set up for a personal
+#: machine, where "no guard hook is installed here" or "installed but cannot run" stood.
+STALE_HOOK_WORDS = ("the guard hook here is set up for a personal machine: it checks calls, but if "
+                    "it fails to start the call runs. `mcpgawk guard install` sets it up for your "
+                    "organisation.")
 
 #: The hooks the per-tool behaviour was measured through (agents.ADAPTERS keys).
 MEASURED_CLIENTS = ("claude-code",)
+#: Hook health values that RUN and check calls (guard.hook_health_for).
+RUNS = ("ok", "stale")
 
 #: PROPOSED by Claude, NOT founder decisions: no hook at all; a hook in some agents only; the
 #: parts of a count over several changed servers; what "not yet" leaves behind.
@@ -294,7 +307,7 @@ def cover_here(hook_cover: str | None, hook_health: Mapping[str, str] | None) ->
     `COVER_OTHER`: unknown, never held. A health map that could not be read keeps "some"."""
     if hook_cover == COVER_NONE:
         return COVER_NONE
-    if hook_health and not any(hook_health.get(c) == "ok" for c in MEASURED_CLIENTS):
+    if hook_health and not any(hook_health.get(c) in RUNS for c in MEASURED_CLIENTS):
         return COVER_OTHER
     return COVER_ALL if hook_cover == COVER_ALL else COVER_SOME
 
@@ -443,9 +456,12 @@ def blocked_here(words: str, cover: str | None, *, at: str, none: str, other: st
     """`words`, a sentence that says calls ARE blocked, on a machine whose cover is `cover`:
     unchanged where every agent is hooked, `WHERE_HOOKED` inserted right after `at` (its blocking
     clause) where only some are or nobody said, `none` where no hook is installed, `other` where
-    the only hook is in an agent the per-tool behaviour was not measured through."""
+    the only hook is in an agent the per-tool behaviour was not measured through. COVER_PERSONAL:
+    the sentence stands (the hook runs and blocks), and STALE_HOOK_WORDS follow it after "; "."""
     if cover == COVER_ALL:
         return words
+    if cover == COVER_PERSONAL:
+        return f"{words.rstrip('.')}; {STALE_HOOK_WORDS}"
     if cover == COVER_NONE:
         return none
     if cover == COVER_OTHER:

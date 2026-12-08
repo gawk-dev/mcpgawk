@@ -2010,6 +2010,24 @@ def _cover_here() -> str:
         return hold.COVER_SOME
 
 
+def _org_cover_here() -> str:
+    """`_cover_here`, for the organisation's sentences (`org status|send|join`): every agent
+    covered and the measured agent's hook set up for a personal machine (guard.STALE) is
+    `hold.COVER_PERSONAL`, so the founder's words for it are said (status.org_cover). Never raises."""
+    from . import hold
+    cover = _cover_here()
+    if cover != hold.COVER_ALL:
+        return cover
+    try:
+        from .status import hook_health_by_client
+        health = hook_health_by_client()
+    except Exception:                               # noqa: BLE001 - cannot tell keeps the cover
+        return cover
+    if any(health.get(c) == "stale" for c in hold.MEASURED_CLIENTS):
+        return hold.COVER_PERSONAL
+    return cover
+
+
 def _lazy_cover():
     """`_cover_here`, read at most once for one command, and only if something asks."""
     said: list[str] = []
@@ -2818,15 +2836,21 @@ def _org_approver(args) -> int:
             if args.org_sub != "create" or not args.org_key_id:
                 print("mcpgawk org key: use `mcpgawk org key create --id <id>`.", file=sys.stderr)
                 return 2
+            # STDOUT IS THE JSON LINE ONLY: `org key create --id X > entry.json` is the documented
+            # hand-over (docs/plane-self-hosting.md). Everything a person reads goes to stderr; the
+            # passphrase itself is typed on the terminal (8 Dec 2026: three prose lines landed in
+            # the file ahead of the JSON).
             print("Choose the passphrase that unlocks your approver key (at least "
-                  f"{al.MIN_PASSPHRASE} characters). Never type it into an agent's chat.")
+                  f"{al.MIN_PASSPHRASE} characters). Never type it into an agent's chat.",
+                  file=sys.stderr)
             first = al.read_passphrase("Approver passphrase: ")
             if al.read_passphrase("Again: ") != first:
                 print("mcpgawk org key: the two passphrases differ. Nothing changed.", file=sys.stderr)
                 return 1
             entry = oa.create(path, args.org_key_id, first, now=datetime.now(timezone.utc))
             print(f"Approver key written to {oa.approver_dir(path)} (encrypted with your passphrase).\n"
-                  "Give your administrator this entry for the organisation anchor's \"keys\":")
+                  "Give your administrator this entry for the organisation anchor's \"keys\":",
+                  file=sys.stderr)
             print(_json.dumps(entry))
             return 0
         if not args.org_plane:
@@ -3396,7 +3420,7 @@ def _org(args) -> int:
               f"hostname: {'yes' if doc.get('hostname') else 'no'} · "
               f"label: {doc.get('member') or 'no'}\n"
               f"    last report sent: {last}")
-        cover = _cover_here()
+        cover = _org_cover_here()
         said = org_send.notice(always=True, cover=cover)
         if said:
             print(f"    {said}")
@@ -3430,7 +3454,9 @@ def _org(args) -> int:
                  "refused": "  the report was not accepted.", "failed": "  the report could not be sent.",
                  "no-plane": f"  {org_send.NO_PLANE} Nothing was sent."}
         print(words.get(out["result"], "  the report could not be sent."))
-        said = org_send.notice(always=True, cover=_cover_here())
+        for line in out.get("hooks_set_up") or []:
+            print(f"  {line}")
+        said = org_send.notice(always=True, cover=_org_cover_here())
         if said and out["result"] != "sent":
             print(f"  {said}")
         return 0 if out["result"] in ("sent", "too-soon") else 1
@@ -3457,12 +3483,13 @@ def _org(args) -> int:
         print("  left the organisation: this machine reports to nobody now." if org.leave()
               else "  organisation: not joined, nothing to leave.")
         return 0
+    from .terminal import clean_secret
     if args.org_stdin:
-        key = sys.stdin.readline().strip()
+        key = clean_secret(sys.stdin.readline())
     else:
         from . import approval_lock
         try:
-            key = approval_lock.read_passphrase("Organisation key (hidden): ").strip()
+            key = clean_secret(approval_lock.read_passphrase("Organisation key (hidden): "))
         except approval_lock.NoTerminal:
             print("mcpgawk org: there is no terminal to type the key into. Pipe it with "
                   "`--stdin` from your own terminal.", file=sys.stderr)
@@ -3491,7 +3518,11 @@ def _org(args) -> int:
               "(MCPGAWK_NO_ORG_SEND), so nothing was sent.")
     else:
         print(f"  joined with key {doc['key_id']}, but the first report did not go through.")
-        said = org_send.notice(always=True, cover=_cover_here())
+    # The first check set this machine's own hook up for the organisation, if it needed it.
+    for line in first.get("hooks_set_up") or []:
+        print(f"  {line}")
+    if first["result"] not in ("sent", "off"):
+        said = org_send.notice(always=True, cover=_org_cover_here())
         if said:
             print(f"  {said}")
     return 0
@@ -4521,7 +4552,12 @@ def _protection_nudge(has_servers: bool) -> None:
         print("  Whether your agents are checking these servers could not be determined — the "
               "guard probe failed. Run `mcpgawk guard status`.\n")
         return
-    off, broken, on = coverage
+    off, broken, on, personal = coverage
+    if personal:
+        # Runs and checks, set up for a personal machine on an organisation machine: APPROVED
+        # words (FOUNDER 8 Dec 2026, hold.STALE_HOOK_WORDS), never "cannot run".
+        from .hold import STALE_HOOK_WORDS
+        print(f"  {_and_join(personal)}: {STALE_HOOK_WORDS}\n")
     if broken:
         one = len(broken) == 1
         whose = "'s hook is" if one else "' hooks are"
@@ -4649,9 +4685,11 @@ def _and_join(names: "list[str]") -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def _hook_coverage() -> "tuple[list[str], list[str], list[str]] | None":
-    """(off, broken, on): the hook-capable agents WITH SERVERS ON THIS MACHINE, by the state of
-    their own hook, as display names. None when the probe itself failed.
+def _hook_coverage() -> "tuple[list[str], list[str], list[str], list[str]] | None":
+    """(off, broken, on, personal): the hook-capable agents WITH SERVERS ON THIS MACHINE, by the
+    state of their own hook, as display names. None when the probe itself failed. `personal` (a
+    hook that runs, set up for a personal machine on an organisation one, guard.STALE) is also in
+    `on`: it checks calls.
 
     Was one boolean, `_guard_is_installed`: first Claude Code's settings alone (a Cursor-only
     machine with Cursor's hook was told nothing was checking), then "any agent is ok" (a machine
@@ -4673,13 +4711,15 @@ def _hook_coverage() -> "tuple[list[str], list[str], list[str]] | None":
         entries = found[0] if isinstance(found, tuple) else found
         present = sorted(c for c in agents_on_this_machine(entries) if c in HOOK_CAPABLE)
         if not present:
-            if any(h == "ok" for h in health.values()):
-                return [], [], []
+            if any(h in ("ok", "stale") for h in health.values()):
+                return [], [], [], []
             present = ["claude-code"]
-        off = [_label(c) for c in present if health.get(c, "absent") not in ("ok", "broken")]
+        off = [_label(c) for c in present
+               if health.get(c, "absent") not in ("ok", "broken", "stale")]
         broken = [_label(c) for c in present if health.get(c) == "broken"]
-        on = [_label(c) for c in present if health.get(c) == "ok"]
-        return off, broken, on
+        on = [_label(c) for c in present if health.get(c) in ("ok", "stale")]
+        personal = [_label(c) for c in present if health.get(c) == "stale"]
+        return off, broken, on, personal
     except Exception:                              # noqa: BLE001 - advisory only
         return None
 

@@ -269,12 +269,14 @@ def _exec_form(fmt: str, windows: bool | None = None, claude_version: str | None
 
 
 def build_entry(fmt: str, interpreter: str, script: str, mode: str, *, timeout: int,
-                nested: bool, windows: bool | None = None) -> dict[str, Any]:
+                nested: bool, windows: bool | None = None,
+                exec_form: bool | None = None) -> dict[str, Any]:
     """ONE hook entry, for every writer (W37): `nested` adds the `type` the Claude-style schemas
-    carry; the knobs follow the mode."""
+    carry; the knobs follow the mode. `exec_form` given keeps the form an entry already has (the
+    background rewrite never asks `claude --version`: the job's PATH may hold none)."""
     argv = build_argv(fmt, interpreter, script, mode)
     entry: dict[str, Any] = {"type": "command"} if nested else {}
-    if _exec_form(fmt, windows):
+    if _exec_form(fmt, windows) if exec_form is None else exec_form:
         entry.update({"command": argv[0], "args": argv[1:]})
     else:
         entry["command"] = _join(argv, windows)
@@ -297,6 +299,11 @@ def _our_entries(node: Any) -> list[dict]:
     return found
 
 
+def _a(word: str) -> str:
+    """The article for a mode name: "an organisation machine", "a locked machine"."""
+    return f"{'an' if word[:1].lower() in 'aeiou' else 'a'} {word}"
+
+
 def stale_reason(settings: Any, fmt: str, mode: str | None = None,
                  windows: bool | None = None) -> str | None:
     """Why OUR entries in this loaded config are not what `guard install` writes for this machine
@@ -309,7 +316,7 @@ def stale_reason(settings: Any, fmt: str, mode: str | None = None,
         if m is None:
             return "has a command mcpgawk does not write"
         if cmd != build_command(fmt, m.group(1), m.group(2), mode, windows):
-            return (f"is not the command mcpgawk writes for a {mode} machine (an older form, or "
+            return (f"is not the command mcpgawk writes for {_a(mode)} machine (an older form, or "
                     f"written before this machine's mode changed)")
         # The form is judged as WRITTEN (review 2026-11-23): exec form is right for Claude Code on
         # Windows, shell form is right everywhere. Which form to write needs the Claude Code
@@ -321,7 +328,7 @@ def stale_reason(settings: Any, fmt: str, mode: str | None = None,
             return "is in exec form, which only Claude Code on Windows is written in"
         for key, want in knobs_for(fmt, mode).items():
             if entry.get(key) != want:
-                return f"has {key} {entry.get(key)!r}, and on a {mode} machine it must be {want!r}"
+                return f"has {key} {entry.get(key)!r}, and on {_a(mode)} machine it must be {want!r}"
     return None
 
 
@@ -692,6 +699,16 @@ def _watch(args: list[str]) -> int:
     except hook_job.Unsupported as exc:
         print(f"mcpgawk guard: {exc}", file=sys.stderr)
         return 2
+    # An organisation machine sets its own hook up for the organisation first (FOUNDER 8 Dec 2026),
+    # so the pass below does not report as stale a hook it is about to rewrite.
+    set_up: list[str] = []
+    try:
+        from . import org_ticks
+        set_up = org_ticks.set_hooks_up_for_organisation()
+    except Exception:                              # noqa: BLE001
+        pass
+    for line in set_up:
+        print(f"  {line}")
     said = hook_watch.watch_all()
     for w in said:
         print(f"  {w['message']}")
@@ -702,7 +719,7 @@ def _watch(args: list[str]) -> int:
         org_send.send()
     except Exception:                              # noqa: BLE001
         pass
-    if not said:
+    if not said and not set_up:
         print("  guard hooks: nothing to put back.")
     job = hook_job.status()
     if job == "broken":
@@ -874,10 +891,11 @@ def _where_it_points(cmds: list[str]) -> tuple[str | None, str | None]:
     return next(iter(found)) if len(found) == 1 else (None, None)
 
 
-def _rewrite_in_place(settings: Any, fmt: str, timeout: int) -> None:
+def _rewrite_in_place(settings: Any, fmt: str, timeout: int, *, keep_form: bool = False) -> None:
     """Rewrite EACH of our entries (all of which still run) to this mode's launcher, form and knob,
     each keeping its OWN interpreter and script: never re-pointed at whoever ran the install, and
-    never collapsed onto one target when two entries point at different places."""
+    never collapsed onto one target when two entries point at different places. `keep_form`: each
+    entry keeps exec or shell form as written (the background set-up for an organisation)."""
     mode = install_mode()
     for entry in _our_entries(settings):
         m = _HOOK_CMD.match(_entry_command(entry) or "")
@@ -886,7 +904,8 @@ def _rewrite_in_place(settings: Any, fmt: str, timeout: int) -> None:
         old_timeout = entry.get("timeout")
         new = build_entry(fmt, m.group(1), m.group(2), mode, nested="type" in entry,
                           timeout=max(timeout, old_timeout) if isinstance(old_timeout, int)
-                          and not isinstance(old_timeout, bool) else timeout)
+                          and not isinstance(old_timeout, bool) else timeout,
+                          exec_form=("args" in entry) if keep_form else None)
         for key in ("command", "args", "onFailure", "failClosed", "timeout"):
             entry.pop(key, None)
         entry.update(new)
@@ -1127,8 +1146,33 @@ MANAGED_COVERS_CODEX = ("Codex: your organisation's requirements.toml already ru
                         "hook, so no user-level hook was added")
 
 
+#: A hook that RUNS and is exactly what `guard install` writes for a personal machine, on an
+#: organisation machine: it checks calls, but fails open (plane run 8 Dec 2026). FOUNDER 8 Dec 2026:
+#: told apart from "broken" (cannot run) and "absent"; mcpgawk sets it up for the organisation
+#: itself (set_up_for_organisation). The status JSON and the support report keep their three
+#: values and say "broken" for it; the panel's API `hook_health` carries "stale" as it is.
+STALE = "stale"
+
+
+def _set_up_for_personal(adapter) -> bool:
+    """Every one of our entries in this agent's config is exactly what `guard install` writes for a
+    personal machine (form as written, launcher, exit code, knob)."""
+    try:
+        if adapter.fmt == "kimi":
+            if not adapter.config.is_file():
+                return False
+            cfg: Any = [{"command": c} for c in configured_commands(adapter)]
+        else:
+            cfg = _load_settings(adapter.config)
+        return bool(_our_entries(cfg)) and stale_reason(cfg, adapter.fmt, mode="personal") is None
+    except Exception:                              # noqa: BLE001 - never invent a state
+        return False
+
+
 def hook_health_for(adapter) -> str:
-    """`"absent"`, `"broken"` or `"ok"` for ONE agent — the single definition of "am I protected?".
+    """`"absent"`, `"broken"`, `"stale"` or `"ok"` for ONE agent — the single definition of "am I
+    protected?". `"stale"` (STALE) is narrow: it runs, it is set up for a personal machine, and
+    this is an organisation machine. Every other way of not matching the mode stays `"broken"`.
 
     Three states, never two. Collapsing `broken` into either neighbour is the defect this exists to
     prevent: reported as `ok`, a hook whose interpreter died with a throwaway venv passes every MCP
@@ -1151,8 +1195,12 @@ def hook_health_for(adapter) -> str:
     if not all(_still_runs(c) for c in cmds):
         return "broken"
     # Runs, but not as this machine's mode needs (W1 class C): a personal-mode knob on a machine
-    # locked since, or a hook written before `-E`. Broken until `mcpgawk guard install` rewrites it.
+    # locked since, or a hook written before `-E`. Broken until `mcpgawk guard install` rewrites it,
+    # except the one case the founder's words describe (STALE): it runs and checks, and fails open.
     if stale_problem_for(adapter):
+        if (install_mode() == "organisation" and hook_problem_for(adapter) is None
+                and _set_up_for_personal(adapter)):
+            return STALE
         return "broken"
     # Configured and runnable is still not running if the organisation's managed settings tell the
     # agent to ignore it (2026-11-21). Reported as "broken": installed, checks nothing.
@@ -1217,7 +1265,7 @@ def hook_problem_for(adapter) -> str | None:
         return None
 
 
-def install_for(adapter, *, python: str | None = None) -> str:
+def install_for(adapter, *, python: str | None = None, keep_form: bool = False) -> str:
     """Install into ONE agent. Same guarantees as the Claude Code path: other vendors' hooks are
     preserved, the previous config is backed up, and the write is atomic — a half-written agent
     config leaves the user unable to start anything."""
@@ -1248,7 +1296,8 @@ def install_for(adapter, *, python: str | None = None) -> str:
             # keeping its own interpreter and script (Kimi's fenced block holds exactly one).
             if adapter.fmt != "kimi":
                 settings = _load_settings(adapter.config)
-                _rewrite_in_place(settings, adapter.fmt, hook_timeout_value(adapter))
+                _rewrite_in_place(settings, adapter.fmt, hook_timeout_value(adapter),
+                                  keep_form=keep_form)
                 _backup(adapter.config)
                 _atomic_write(adapter.config, settings)
                 return f"  {adapter.label}: updated in place → {adapter.config}"
@@ -1308,3 +1357,45 @@ def uninstall_for(adapter) -> str:
     _backup(adapter.config)
     _atomic_write(adapter.config, settings)
     return f"  {adapter.label}: removed → {adapter.config}"
+
+
+def set_up_for_organisation() -> list:
+    """On an ORGANISATION machine, rewrite mcpgawk's OWN hook entries that still run but were
+    written for another mode, through `install_for`'s in-place branch (the one `mcpgawk guard
+    install` takes): only our entries, each keeping its interpreter, script and form; never where
+    no hook of ours is, never on any other machine. Returns the adapters rewritten; [] when nothing
+    needed it (idempotent). FOUNDER 8 Dec 2026 (plane run). Never raises."""
+    if install_mode() != "organisation":
+        return []
+    done: list = []
+    try:
+        from . import agents as _agents
+        adapters = list(_agents.ADAPTERS.values())
+    except Exception:                              # noqa: BLE001
+        return done
+    for adapter in adapters:
+        try:
+            if not is_installed_for(adapter):
+                continue
+            cmds = configured_commands(adapter)
+            # Exactly the in-place branch: anything else is a full install, which would re-point
+            # the hook at whichever Python runs this check.
+            if not cmds or not all(_still_runs(c) for c in cmds) or _short_timeouts(adapter):
+                continue
+            if not stale_problem_for(adapter):
+                continue
+            install_for(adapter, keep_form=True)
+            if stale_problem_for(adapter):
+                continue
+            done.append(adapter)
+            try:
+                # A person protected it: the record follows the rewritten command (as guard install).
+                from . import hook_watch
+                rec = hook_watch._load()["agents"].get(adapter.key)
+                if isinstance(rec, dict) and rec.get("state") == "protected":
+                    hook_watch.record_protected(adapter)
+            except Exception:                      # noqa: BLE001 - the rewrite itself succeeded
+                pass
+        except Exception:                          # noqa: BLE001 - one agent must not stop the rest
+            continue
+    return done

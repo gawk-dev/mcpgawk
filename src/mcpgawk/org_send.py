@@ -135,7 +135,25 @@ def _date(value: Any) -> str:
 
 def send(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
     """Send one report if this machine has joined. Never raises. `result` is one of: not-joined,
-    off, too-soon, no-plane, sent, refused, failed."""
+    off, too-soon, no-plane, sent, refused, failed.
+
+    First, on an organisation machine, mcpgawk's own hook still set up for another mode is set up
+    for the organisation (FOUNDER 8 Dec 2026, plane run): the 15-minute watch, `org join`, `org
+    send` and auto-enrol all come through here. It follows the anchor, not the report, so it runs
+    whatever happens to the report; what it did is `hooks_set_up` (one line per agent)."""
+    said: list[str] = []
+    try:
+        from . import org_ticks
+        said = org_ticks.set_hooks_up_for_organisation()
+    except Exception:                              # noqa: BLE001 - the report must still go
+        said = []
+    out = _send(force=force, now=now)
+    if said:
+        out = {**out, "hooks_set_up": said}
+    return out
+
+
+def _send(*, force: bool, now: float | None) -> dict[str, Any]:
     now = time.time() if now is None else now
     try:
         if os.environ.get(OFF_ENV):

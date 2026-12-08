@@ -58,15 +58,15 @@ def read_key_from(rest: list[str]) -> tuple[str | None, int]:
     prints usage and never waits on a stdin nobody will close (an agent, a CI step).
     """
     if rest and rest[0] == "--stdin":
-        key = sys.stdin.readline().strip()
+        key = terminal.clean_secret(sys.stdin.readline())
         if not key:
             print("mcpgawk login: no licence key on standard input. Nothing was saved.", file=sys.stderr)
             return None, 2
         return key, 0
     if rest:
-        return rest[0].strip(), 0
+        return terminal.clean_secret(rest[0]), 0
     if terminal.stdin_is_terminal():
-        key = getpass.getpass("Paste your licence key (input hidden): ").strip()
+        key = terminal.clean_secret(getpass.getpass("Paste your licence key (input hidden): "))
         if not key:
             print("mcpgawk login: no licence key entered. Nothing was saved.", file=sys.stderr)
             return None, 2

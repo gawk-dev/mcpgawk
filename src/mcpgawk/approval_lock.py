@@ -180,13 +180,9 @@ def install_anchor(public_key: bytes) -> Anchor:
 def ask(prompt: str) -> str:
     """A visible answer (y/N) from the terminal only — same rule as the passphrase."""
     try:
-        tty = _open_tty()
-    except OSError as exc:
+        return _terminal().ask_line(prompt, opener=_open_tty)
+    except OSError as exc:                                  # no terminal, or no console (NoConsole)
         raise NoTerminal("there is no terminal to answer in") from exc
-    with tty:
-        tty.write(prompt)
-        tty.flush()
-        return tty.readline().strip()
 
 
 def write_anchor_unprivileged_for_tests(public_key: bytes) -> Path:
@@ -352,30 +348,46 @@ def verify(public_key: bytes, payload: dict[str, Any], sig: Any) -> bool:
 
 # ── the terminal ──────────────────────────────────────────────────────────────────────────────────
 
-def _open_tty():
-    """The controlling terminal, read+write. NOT `open("/dev/tty", "r+")`: text-mode r+ wraps the
-    file in BufferedRandom, which needs a seekable file, and a terminal is not — on a real terminal
-    that raised "not seekable" (an OSError) and was reported as "no terminal" (measured 2026-11-06,
-    the founder's first `approvals lock`). Opened the way `getpass` opens it."""
-    import io
-    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+def _terminal():
+    """mcpgawk.terminal. The guard hook loads this module by FILE (no parent package), where a
+    relative import raises ImportError; the hook never asks anything, but load it beside us anyway
+    so every path works."""
     try:
-        raw = io.FileIO(fd, "r+")
-    except BaseException:
-        os.close(fd)
-        raise
-    return io.TextIOWrapper(raw, encoding="utf-8", line_buffering=True)
+        from . import terminal
+        return terminal
+    except ImportError:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_gawk_terminal",
+                                                      Path(__file__).with_name("terminal.py"))
+        mod = importlib.util.module_from_spec(spec)         # type: ignore[arg-type]
+        spec.loader.exec_module(mod)                        # type: ignore[union-attr]
+        return mod
+
+
+def _open_tty():
+    """The controlling terminal, read+write (terminal.open_tty: on Windows the console, never a
+    path). Kept here so tests can stand in for the terminal of every typed answer."""
+    return _terminal().open_tty()
 
 
 def read_passphrase(prompt: str) -> str:
     """From the controlling terminal ONLY. `getpass` falls back to stdin when there is no /dev/tty;
     here that is a refusal: a passphrase is typed by a person, not piped."""
     import getpass
+    terminal = _terminal()
     try:
         tty = _open_tty()
     except OSError as exc:
         raise NoTerminal("there is no terminal to type the approval passphrase into") from exc
     with tty:
+        if isinstance(tty, terminal.Console):
+            # Windows: NOT getpass, whose win_getpass reads stdin whenever sys.stdin has been
+            # replaced. The console, echo off.
+            tty.write(prompt)
+            try:
+                return tty.readline(echo=False).rstrip("\r\n")
+            except terminal.NoConsole as exc:
+                raise NoTerminal("there is no terminal to type the approval passphrase into") from exc
         return getpass.getpass(prompt, stream=tty)
 
 

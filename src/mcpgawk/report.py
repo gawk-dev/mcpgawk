@@ -214,7 +214,9 @@ def _status_text() -> tuple[Section, str, str]:
 def _hooks() -> tuple[Section, str, str]:
     from .status import hook_health_by_client
 
-    health = hook_health_by_client()
+    # Three values, as the report always carried: a hook set up for a personal machine on an
+    # organisation machine (guard.STALE) is "broken" here.
+    health = {k: ("broken" if v == "stale" else v) for k, v in hook_health_by_client().items()}
     if not health:
         return (Section("hooks", EMPTY, "no hook-capable agent is known to this build"),
                 "hooks.json", "{}")

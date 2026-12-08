@@ -313,7 +313,8 @@ def hook_cover(hook_health: dict[str, str] | None,
     With no agent found, a working hook stands for them, as it does there."""
     if not hook_health:
         return "some"
-    on = {c for c, h in hook_health.items() if h == "ok"}
+    # A hook set up for a personal machine (guard.STALE) runs and checks: cover, never "none".
+    on = {c for c, h in hook_health.items() if h in ("ok", "stale")}
     if not on:
         return "none"
     if agents is None:
@@ -335,19 +336,40 @@ def hold_cover(hook_health: dict[str, str] | None,
     return hold.cover_here(hook_cover(hook_health, agents), hook_health)
 
 
-def hold_cover_here() -> str:
-    """`hold_cover` for this machine. Cannot tell is "some", which claims neither."""
+def _present_here() -> "list[str] | None":
     try:
         from .discover import discover_servers
         found = discover_servers()
         entries = found[0] if isinstance(found, tuple) else found
-        present = list(agents_on_this_machine(entries))
+        return list(agents_on_this_machine(entries))
     except Exception:                               # noqa: BLE001
-        present = None
+        return None
+
+
+def hold_cover_here() -> str:
+    """`hold_cover` for this machine. Cannot tell is "some", which claims neither."""
+    present = _present_here()
     try:
         return hold_cover(hook_health_by_client(), present)
     except Exception:                               # noqa: BLE001
         return "some"
+
+
+def org_cover_here() -> str:
+    """For the organisation's sentences (org_ticks, org_send): `hold_cover_here`, narrowed to
+    `hold.COVER_PERSONAL` where every agent is covered and the measured agent's hook is set up for
+    a personal machine (guard.STALE), so the founder's words for it are said (FOUNDER 8 Dec 2026)."""
+    from . import hold
+    cover = hold_cover_here()
+    if cover != hold.COVER_ALL:
+        return cover
+    try:
+        health = hook_health_by_client()
+    except Exception:                               # noqa: BLE001 - cannot tell keeps the cover
+        return cover
+    if any(health.get(c) == "stale" for c in hold.MEASURED_CLIENTS):
+        return hold.COVER_PERSONAL
+    return cover
 
 
 def queued_keys(store: dict, path: "str | os.PathLike | None" = None) -> set[str]:
@@ -514,12 +536,14 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                                       "facts_error": facts_error, "copy_problem": copy_problem,
                                       "org_untrusted": org_untrusted, "no_key": no_key})
             out.append(f"      {name:<{width}}  ON   {words}")
-        elif client in HOOK_CAPABLE and health == "broken" and (hook_problems or {}).get(
-                f"{client}:stale"):
+        elif client in HOOK_CAPABLE and (health == "stale" or (
+                health == "broken" and (hook_problems or {}).get(f"{client}:stale"))):
             # Runs and checks, but its fail-closed setting or launcher is not what this machine's
             # mode needs, or it predates `-I` (W1 class C). Not "cannot run", not "unchecked".
+            why = ((hook_problems or {}).get(f"{client}:stale")
+                   or "`mcpgawk guard install` rewrites it.")
             out.append(f"      {name:<{width}}  BROKEN  hook runs but is not set up for this "
-                       f"machine; {hook_problems[f'{client}:stale']}")
+                       f"machine; {why}")
         elif client in HOOK_CAPABLE and health == "broken" and (hook_problems or {}).get(client):
             # Runnable, but the organisation's managed settings tell the agent to ignore it
             # (2026-11-21). Not "repair it": `guard install` cannot change an admin's policy.
@@ -941,7 +965,7 @@ def collect() -> dict:
         from . import guard as _guard
         from .agents import ADAPTERS as _ADAPTERS
         for _k, _a in _ADAPTERS.items():
-            if hook_health.get(_k) == "broken":
+            if hook_health.get(_k) in ("broken", "stale"):
                 _why = _guard.hook_problem_for(_a)
                 if _why:
                     hook_problems[_k] = _why
@@ -1007,7 +1031,7 @@ def collect_and_render() -> str:
         notes = []
     try:
         from . import org_send
-        said = org_send.notice(cover=hold_cover_here())
+        said = org_send.notice(cover=org_cover_here())
         if said:
             notes.append(said)
     except Exception:                              # noqa: BLE001 - status must still print
@@ -1025,7 +1049,7 @@ def collect_and_render() -> str:
         from . import hook_job
         manual = hook_job.setup_words()
         windows = hook_job._platform().startswith("win")
-        installed = any(h in ("ok", "broken") for h in (collected.get("hook_health") or {}).values())
+        installed = any(h in ("ok", "broken", "stale") for h in (collected.get("hook_health") or {}).values())
         said = any(hook_job.WINDOWS_TASK in n or "background check" in n for n in notes)
         if (manual or windows) and installed and not said:
             state = hook_job.status()
@@ -1069,6 +1093,10 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
     agents_rows = []
     for client, n in sorted((collected.get("agents") or {}).items()):
         hook = hook_health.get(client)
+        # The JSON keeps its three values (schema unchanged): a hook set up for a personal machine
+        # on an organisation machine (guard.STALE) is "broken" here, as it was before 8 Dec 2026.
+        if hook == "stale":
+            hook = "broken"
         if hook is None:
             hook = "off" if client in capable else "unsupported"
         # Additive (S6): the file the hook that covers this agent lives in, and whose it is: the

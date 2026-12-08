@@ -86,6 +86,85 @@ def own_sighting(store: dict[str, Any], server_id: str) -> tuple[str, dict[str, 
     return None
 
 
+def _record_with(store: dict[str, Any], key: str, tools: Any) -> dict[str, Any] | None:
+    """This machine's newest stored record of the server whose per-tool fingerprints are `tools`:
+    its own approval first, then its scans, newest first. None when no record here measured it."""
+    from . import org_guard
+    entry = (store.get("servers") or {}).get(key) or {}
+    for rec in [entry.get("approved"), *reversed(entry.get("history") or [])]:
+        fp = org_guard.tool_fingerprints(rec)
+        if fp and fp == tools:
+            return rec
+    return None
+
+
+def _previous_scan(store: dict[str, Any], key: str, now_fp: dict[str, str]) -> dict[str, Any] | None:
+    """The newest earlier scan here that measured something other than the latest one."""
+    from . import org_guard
+    for rec in reversed(((store.get("servers") or {}).get(key) or {}).get("history") or []):
+        fp = org_guard.tool_fingerprints(rec)
+        if fp and fp != now_fp:
+            return rec
+    return None
+
+
+def _changes_here(store: dict[str, Any], key: str, name: str, sighting: dict[str, Any],
+                  fp: dict[str, str], approved: dict[str, Any] | None) -> list[str]:
+    """F14 (FOUNDER option A, 8 Dec 2026): when the approver's OWN scan has moved off what the
+    signed list approved (or, with no entry, off their own previous scan), the differences in the
+    words `mcpgawk approve` uses on a personal machine (drift.compare, drift.render), before the
+    question. Empty when nothing changed."""
+    from . import cli, drift
+    if approved is not None:
+        if approved.get("tools") == fp:
+            return []
+        before = _record_with(store, key, approved.get("tools"))
+        if before is None:
+            # APPROVED wording (FOUNDER 8 Dec 2026)
+            return [f"    your scan of {name} differs from what the signed list approves, and this "
+                    "machine has no record of the approved version to show the differences."]
+        # APPROVED wording (FOUNDER 8 Dec 2026)
+        head = f"    ⟳ DRIFT on {name} — changed since the organisation's signed list approved it:"
+    else:
+        before = _previous_scan(store, key, fp)
+        if before is None:
+            return []
+        # APPROVED wording (FOUNDER 8 Dec 2026)
+        head = (f"    ⟳ DRIFT on {name} — changed since your previous scan of it; the organisation "
+                "has not approved it yet:")
+    report = drift.compare(before, sighting)
+    if report is None or not report.any:
+        # The fingerprints differ but the scan's comparison found nothing to show: say so, never
+        # go straight to the question as if nothing had changed. PROPOSED wording
+        return [f"    your scan of {name} differs from what it is compared with, but the differences "
+                "cannot be shown here."]
+    if approved is not None:
+        # The list entry IS an approval: render it as `approve` does (head=None keeps every line
+        # drift.render gates on an approval: transport, login, protocol), with only the headline
+        # replaced, since the personal baseline's origin does not describe the organisation's list.
+        lines = drift.render(name, report).splitlines()
+        lines[0] = head
+    else:
+        lines = drift.render(name, report, head=head).splitlines()
+    return cli._safe_lines(lines, indent="", cap=cli.APPROVAL_PREVIEW_LINES)
+
+
+def _reported_tools_line(r: dict[str, Any]) -> list[str]:
+    """The tool names the machines report changed, when the organisation chose to send them. The
+    plane relays them from laptops, so they are printed as `approve` prints a server's words."""
+    from . import cli, drift
+    tools = r.get("tools")
+    if not isinstance(tools, list):
+        return []
+    names = [drift._one_line(t) for t in tools if isinstance(t, str) and t]
+    if not names:
+        return []
+    more = len(names) - cli.APPROVAL_NAMES_SHOWN
+    listed = ", ".join(names[:cli.APPROVAL_NAMES_SHOWN]) + (f", and {more} more" if more > 0 else "")
+    # APPROVED wording (FOUNDER 8 Dec 2026)
+    return [cli._cut(f"    tools the machines report changed: {listed}")]
+
+
 def _trusted(store_path: str, organisation: str, anchor_doc: dict[str, Any] | None, plane: str):
     """The keys this approver trusts, as an anchor: their own key, plus the organisation document's
     keys when one is given. Validated by the laptop's own parser."""
@@ -155,22 +234,40 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
         kinds = r.get("kinds") if isinstance(r.get("kinds"), dict) else {}
         said = ", ".join(f"{v} {k}" for k, v in kinds.items() if v) or "no tool changes counted"
         say(f"\n  {name}: {said}; changed on {r.get('machines', 0)} machine(s); version {want or '?'}")
+        for line in _reported_tools_line(r):
+            say(line)
         mine = own_sighting(store, sid)
         if mine is None:
             say(f"    not signed: this machine has never scanned {name}. Scan it here first.")
             skipped.append(sid)
             continue
         key, sighting = mine
+        tools = org_guard.tool_fingerprints(sighting)
+        # What the CURRENT signed list approves for this server (the list as fetched and verified,
+        # not as edited by an earlier request in this run).
+        approved = org_guard._entry_for(cur, "*", sid) if cur else None
         if str(sighting.get("pin") or "") != want:
-            say(f"    not signed: your scan sees a different version of {name} than the machines "
-                f"ask for. Scan it again here, then sign.")
+            if approved is not None and tools and approved.get("tools") == tools:
+                # F14, APPROVED wording (FOUNDER 8 Dec 2026): the approver's copy is what was
+                # approved, so the change is on the machines; "scan again, then sign" pointed a
+                # real approver at approving a poisoned tool.
+                say(f"    not signed: the machines see a different version of {name} than your "
+                    f"scan does, and your scan still matches what your organisation approved. "
+                    f"The change is on their machines, so find out what changed there before "
+                    f"approving anything.")
+            else:
+                # The approver's own scan moved too, or nothing is approved yet: scanning again here
+                # leads to the question, and the differences are shown before it (_changes_here).
+                say(f"    not signed: your scan sees a different version of {name} than the machines "
+                    f"ask for. Scan it again here, then sign.")
             skipped.append(sid)
             continue
-        tools = org_guard.tool_fingerprints(sighting)
         if not tools:
             say(f"    not signed: your scan of {name} lacks what a signed entry needs. Scan it again.")
             skipped.append(sid)
             continue
+        for line in _changes_here(store, key, name, sighting, tools, approved):
+            say(line)
         if ask(f"    Approve {name} for the organisation, as your scan sees it? [y/N] ").lower() \
                 not in ("y", "yes"):
             skipped.append(sid)

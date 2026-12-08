@@ -89,12 +89,16 @@ def sends_checks(doc: dict[str, Any] | None) -> bool:
 
 
 def _confirm(question: str) -> bool:
-    """Asked on the controlling terminal only: a piped 'y' is not a person."""
+    """Asked on the controlling terminal only: a piped 'y' is not a person.
+
+    Through terminal.ask_line, the terminal every typed answer uses: on Windows the console, never
+    a path (C:\\dev\\tty could be planted by any account, found 8 Dec 2026). And never text-mode
+    open("/dev/tty", "r+"), which this used to be: on a real POSIX terminal that raises "not
+    seekable", so the question was never shown and every join read as "no". Not through the
+    approval signer's module: nothing on the sending side references it (enterprise plane rule 1)."""
+    from . import terminal
     try:
-        with open("/dev/tty", "r+", encoding="utf-8") as tty:
-            tty.write(question)
-            tty.flush()
-            return tty.readline().strip().lower() in ("y", "yes")
+        return terminal.ask_line(question).lower() in ("y", "yes")
     except OSError:
         return False
 

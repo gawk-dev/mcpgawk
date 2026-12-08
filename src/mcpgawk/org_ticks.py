@@ -59,6 +59,43 @@ def _path() -> Path:
     return Path(history.default_path()).with_name(FILE_NAME)
 
 
+#: Key prefix in org-ticks.json: when mcpgawk set an agent's own hook up for the organisation.
+SET_UP_KEY = "hook_set_up:"
+
+
+def _set_up_line(label: str, when: str) -> str:
+    # APPROVED wording: FOUNDER 8 Dec 2026 "yes it is fine". One factual line.
+    return (f"mcpgawk set up {label}'s guard hook for your organisation{when}: if it fails to "
+            f"start, the call is now blocked.")
+
+
+def set_hooks_up_for_organisation() -> list[str]:
+    """guard.set_up_for_organisation, and remember when (org-ticks.json, never in the machine
+    report). One line per agent rewritten, [] when nothing needed it. Never raises."""
+    try:
+        from . import guard
+        done = guard.set_up_for_organisation()
+    except Exception:                              # noqa: BLE001
+        return []
+    if not done:
+        return []
+    now_iso = _iso(time.time())
+    try:
+        doc = recorded()
+        for adapter in done:
+            doc[f"{SET_UP_KEY}{adapter.key}"] = now_iso or ""
+        p = _path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _BINARY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, sort_keys=True)
+        os.replace(tmp, p)
+    except Exception:                              # noqa: BLE001 - a lost time is not a verdict
+        pass
+    return [_set_up_line(a.label, "") for a in done]
+
+
 def recorded() -> dict[str, str]:
     try:
         doc = json.loads(_path().read_text(encoding="utf-8"))
@@ -347,11 +384,14 @@ def past_grace_words(cover: str | None, now: datetime | None = None) -> str:
     from . import hold
     lead = f"Your approved list's grace ended on {_day(e['grace_ends'])}"
     at = "every call to an MCP server is blocked"
-    return hold.blocked_here(
+    said = hold.blocked_here(
         f"{lead}, so {at} until an approver signs a new one", cover, at=at,
         none=f"{lead}; no call is blocked, because no guard hook is installed here "
              f"(run `mcpgawk` to add it)",
         other=f"{lead}; mcpgawk cannot say here which calls are blocked")
+    # No final full stop, so it fits where "Protection here is unchanged" stood (COVER_PERSONAL
+    # ends on the approved sentence's own).
+    return said[:-1] if said.endswith(".") else said
 
 
 # ------------------------------------------------------------------------------------- tick d #
@@ -480,4 +520,27 @@ def lines(t: dict[str, Any] | None = None) -> list[str]:
         out.append(text)
         if ok is False and tick.get("fix"):
             out.append(f"      Fix: {tick['fix']}.")
+    # What mcpgawk did by itself: an agent's own hook set up for the organisation (FOUNDER 8 Dec
+    # 2026). Read from org-ticks.json, so a rewrite the 15-minute check made is still said here; said
+    # only while it is still true (organisation machine, that agent's hook working).
+    out.extend("  " + line for line in _set_up_lines())
     return out
+
+
+def _set_up_lines() -> list[str]:
+    try:
+        from . import agents, guard
+        if guard.install_mode() != "organisation":
+            return []
+        said = []
+        for key, at in sorted(recorded().items()):
+            if not key.startswith(SET_UP_KEY):
+                continue
+            adapter = agents.ADAPTERS.get(key[len(SET_UP_KEY):])
+            if adapter is None or guard.hook_health_for(adapter) != "ok":
+                continue
+            when = _when(at)
+            said.append(_set_up_line(adapter.label, f" on {when}" if when else ""))
+        return said
+    except Exception:                              # noqa: BLE001 - say nothing rather than guess
+        return []
