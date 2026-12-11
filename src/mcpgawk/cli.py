@@ -1046,7 +1046,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # APPROVED wording (FOUNDER 8 Dec 2026): the "inventory:" sentence of this help
     og.add_argument("action", choices=["report", "join", "leave", "status", "send", "key", "sign",
-                                       "machines", "inventory", "managed-files", "member"],
+                                       "machines", "inventory", "managed-files", "member",
+                                       "login", "logout"],
                     help="report: build this machine's report. join: start reporting to your "
                          "organisation (asks first). leave: stop. status: is this machine "
                          "joined. send: send one report now. key create: make your approver key. "
@@ -1058,7 +1059,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "codex: the Codex requirements.toml lines)"
                          # PROPOSED wording (FOUNDER 9 Dec 2026 "1 yes": the command)
                          ". member LABEL: set or change your label on a joined machine, no key "
-                         "needed (asks first; --clear removes it)")
+                         "needed (asks first; --clear removes it)"
+                         # APPROVED wording (FOUNDER 11 Dec 2026)
+                         ". login --plane URL: as an approver, sign in through your company's "
+                         "identity provider in a browser on this machine (the machine needs a "
+                         "browser). logout --plane URL: end that sign-in")
     # `create` after key, the label after member, nothing else (_dispatch says so). Never an
     # organisation key: a free-text positional would take `org join <key>` and put the key on the
     # command line, where any process can read it (test_the_key_cannot_be_given_...).
@@ -1077,6 +1082,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with machines, inventory or status: print JSON")
     og.add_argument("--csv", dest="org_csv", action="store_true",
                     help="with inventory: print CSV, one row per server and state")
+    og.add_argument("--status", dest="org_login_status", action="store_true",
+                    # APPROVED wording (FOUNDER 11 Dec 2026)
+                    help="with login: show which planes this machine is signed in to, and until when "
+                         "(each plane is asked whether the sign-in is still open)")
     og.add_argument("--renew", dest="org_renew", action="store_true",
                     help="with sign: re-sign the current list as the next version even when nothing "
                          "new is approved (lists expire)")
@@ -2849,6 +2858,75 @@ def _say_lock_hint() -> None:
         print(f"\n  {hint}")
 
 
+def _org_login(args) -> int:
+    """`mcpgawk org login|logout --plane URL` (oidc spec slice c). A person's: the caller already
+    refused when it can see an agent or no terminal."""
+    from . import approval_lock as al
+    from . import org_approver as oa
+    from . import org_login, org_plane, org_trust
+    from .safe_http import RedirectRefused
+    path = history.default_path()
+    if not args.org_plane:
+        print(f"mcpgawk org {args.action}: name your organisation's plane with --plane URL.", file=sys.stderr)
+        return 2
+
+    def unlock():
+        return oa.unlock(path, al.read_passphrase("Approver passphrase: "))
+    try:
+        if args.action == "logout":
+            signer, key_id = unlock()
+            ended = org_login.logout(args.org_plane, path, signer, key_id)
+            # APPROVED wording (FOUNDER 11 Dec 2026) (both)
+            print("Signed out: the plane ended your sign-in." if ended else
+                  "You were not signed in to that plane. Nothing changed.")
+            return 0
+        anchor = org_trust.read_org_anchor()
+        # An anchor this machine does not trust is not "no anchor": sign-in is refused on it, never
+        # sent on to "ask the person which provider" (a tampered anchor must not widen the choice).
+        block = (anchor.oidc if anchor.status == "trusted" else
+                 {"problem": anchor.why or "this machine does not trust it"} if anchor.status == "untrusted"
+                 else None)
+        got = org_login.login(args.org_plane, path, unlock=unlock, ask=al.ask, say=print, anchor_oidc=block)
+        until = org_plane.local_time(float(got.get("expires") or 0))
+        # APPROVED wording (FOUNDER 11 Dec 2026) (every line below)
+        print(f"Signed in as {got.get('email') or 'an approver'} until {until}. You still need your "
+              f"approver key and passphrase for every approval.")
+        if got.get("moved_from"):
+            print(f"Your sign-in now belongs to this approver key; it no longer works with key "
+                  f"{got['moved_from']}.")
+        return 0
+    except al.NoTerminal:
+        print(f"mcpgawk org {args.action}: there is no terminal to type the passphrase in. Run it "
+              f"yourself, in your own terminal.", file=sys.stderr)
+        return 4
+    except org_login.LoginError as exc:
+        print(f"mcpgawk org {args.action}: {exc}", file=sys.stderr)
+        return 1
+    except (oa.ApproverError, ValueError) as exc:
+        print(f"mcpgawk org {args.action}: {exc}", file=sys.stderr)
+        return 1
+    except org_plane.PlaneError as exc:
+        if exc.code == "sign-in-not-accepted":
+            # Spec case 16: one sentence; the reason is in the plane's log. APPROVED wording (FOUNDER 11 Dec 2026)
+            print(f"mcpgawk org login: sign-in was not accepted ({exc.detail}). Nothing changed. "
+                  f"Your administrator can read the reason in the plane's log.", file=sys.stderr)
+            return 1
+        if exc.code == "sign-in-required":
+            print(org_plane.sign_in_words(args.org_plane), file=sys.stderr)     # the one instruction, alone
+            return 1
+        print(f"mcpgawk org {args.action}: the plane refused ({exc.code}{': ' + exc.detail if exc.detail else ''}).",
+              file=sys.stderr)
+        return 1
+    except RedirectRefused as exc:
+        print(f"mcpgawk org {args.action}: {exc}.", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        # APPROVED wording (FOUNDER 11 Dec 2026)
+        print(f"mcpgawk org {args.action}: could not reach the plane or the identity provider ({exc}). "
+              f"Check your connection and the plane's address, then try again.", file=sys.stderr)
+        return 1
+
+
 def _org_approver(args) -> int:
     """`mcpgawk org key create|sign|machines|inventory` — the approver's own machine (W5a; D2). A person's: the
     caller already refused when it can see an agent."""
@@ -2936,6 +3014,9 @@ def _org_approver(args) -> int:
         print(f"mcpgawk org {args.action}: {exc}", file=sys.stderr)
         return 1
     except org_plane.PlaneError as exc:
+        if exc.code == "sign-in-required":
+            print(org_plane.sign_in_words(args.org_plane), file=sys.stderr)     # the one instruction, alone
+            return 1
         print(f"mcpgawk org {args.action}: the plane refused ({exc.code}{': ' + exc.detail if exc.detail else ''}).",
               file=sys.stderr)
         return 1
@@ -3604,16 +3685,29 @@ def _org(args) -> int:
         return 0 if out["result"] in ("sent", "too-soon") else 1
     if args.action == "member":
         return _org_member(args)
+    if args.action == "login" and getattr(args, "org_login_status", False):
+        # A read: no key, no passphrase, no browser. Each plane is asked whether the session this
+        # machine keeps a handle for is still open.
+        from . import org_login
+        for line in org_login.status_lines(history.default_path(), check=org_login.plane_says_live):
+            print(line)
+        return 0
     # Joining decides what leaves this machine; leaving removes oversight. Both are a person's.
     blocked = history.approval_blocked_reason({
         "join": "Joining an organisation", "leave": "Leaving your organisation",
         "key": "Making an approver key", "sign": "Signing your organisation's list",
         "machines": "Managing your organisation's machines",
         "inventory": "Managing your organisation's machines",
+        # APPROVED wording (FOUNDER 11 Dec 2026) (both): oidc spec N7, case 14: before any browser opens.
+        "login": "Signing in as an approver", "logout": "Signing out as an approver",
     }.get(args.action, history.MOVING_THE_BASELINE))
     if blocked:
-        print(f"mcpgawk org: refusing to {args.action} — {blocked}", file=sys.stderr)
+        # "sign in" / "sign out" for these two only: the other actions keep their own word.
+        doing = {"login": "sign in", "logout": "sign out"}.get(args.action, args.action)
+        print(f"mcpgawk org: refusing to {doing} — {blocked}", file=sys.stderr)
         return 4
+    if args.action in ("login", "logout"):
+        return _org_login(args)
     if args.action in ("key", "sign", "machines", "inventory"):
         return _org_approver(args)
     if args.action == "leave":

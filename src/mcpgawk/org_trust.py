@@ -85,6 +85,10 @@ class OrgAnchor:
     keys: tuple[ApproverKey, ...] = ()
     group: str = "*"
     member: str | None = None
+    #: The identity provider approvers sign in through (`mcpgawk org login`), when device management
+    #: names one: {"issuer", "client_id"}, or {"problem": why} for a block that cannot be read.
+    #: Never read by the guard hook: no laptop needs the identity provider to enforce (oidc spec N3).
+    oidc: dict[str, str] | None = None
     why: str | None = None
     path: Path | None = None
 
@@ -186,7 +190,24 @@ def _parse(doc: Any) -> dict[str, Any]:
     if member is not None and (len(member) > 200 or _CONTROL.search(member)):
         member = None
     return {"organisation": org.strip(), "name": name, "plane": plane.rstrip("/"),
-            "enrolment_key": enrol, "keys": tuple(keys), "group": group, "member": member}
+            "enrolment_key": enrol, "keys": tuple(keys), "group": group, "member": member,
+            "oidc": _oidc_block(doc.get("oidc"))}
+
+
+def _oidc_block(raw: Any) -> dict[str, str] | None:
+    """The optional `oidc` block. A malformed one never distrusts the anchor (enforcement does not
+    depend on it, N3); it is kept as a problem, and `mcpgawk org login` refuses on it instead of
+    asking the person which provider to trust."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return {"problem": "its sign-in section is not in the expected form"}   # APPROVED wording (FOUNDER 11 Dec 2026)
+    issuer, client_id = raw.get("issuer"), raw.get("client_id")
+    if (not isinstance(issuer, str) or not isinstance(client_id, str) or not client_id.strip()
+            or len(issuer) > 500 or len(client_id) > 500 or _CONTROL.search(issuer + client_id)
+            or not re.match(r"^https?://[^/\s]+", issuer)):
+        return {"problem": "its sign-in section needs an issuer address and a client ID"}   # APPROVED wording (FOUNDER 11 Dec 2026)
+    return {"issuer": issuer, "client_id": client_id}
 
 
 def read_org_anchor() -> OrgAnchor:

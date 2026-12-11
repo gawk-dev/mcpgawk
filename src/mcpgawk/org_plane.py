@@ -13,6 +13,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
+import secrets
 import time
 import urllib.error
 import urllib.request
@@ -24,12 +26,70 @@ SCHEME = "gawk.plane-request/1"
 #: How far the approver's clock and the plane's may differ before a signed call is refused.
 MAX_SKEW_S = 300
 H_KEY, H_TIME, H_SIG = "X-Gawk-Approver", "X-Gawk-Time", "X-Gawk-Signature"
+#: Sent with every signed call and inside the signed string (docs/spec-oidc-approver-sign-in-2026-12-11.md
+#: section 4, "Replay"): the plane takes each one once, so a captured request cannot be sent again.
+H_NONCE = "X-Gawk-Nonce"
+#: The approver's session handle (oidc spec section 4, amended 11 Dec 2026): handed out by the plane
+#: at sign-in, sent with every signed call and inside the signed string. A copied key and passphrase
+#: do not have it (N6).
+H_SESSION = "X-Gawk-Session"
+#: A handle: 256 bits as base64url without padding.
+SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{43,86}$")
+#: What the plane accepts as a nonce: base64url without padding, 128 bits at least.
+NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{22,64}$")
+#: How long the plane remembers a nonce: 15 minutes. A request stamped MAX_SKEW_S ahead of the
+#: plane's clock still verifies 2 x MAX_SKEW_S (10 minutes) after it first arrives; the rest is margin.
+NONCE_KEEP_S = 900
+#: What a plane says, in its unauthenticated /health reply's `accepts`, when it takes a nonce (the
+#: mechanism of org_send.plane_accepts, FOUNDER 8 Dec 2026). A plane from before the nonce says
+#: nothing, and verifies only the earlier string: sent a nonce, it would refuse every call.
+CAP_NONCE = "nonce"
+#: ...and when it takes the session handle (H_SESSION) inside the signed string.
+CAP_SESSION = "session"
+#: plane address -> what it said it accepts. This process only: a file would outlive a plane upgrade.
+_ACCEPTS: dict[str, frozenset[str]] = {}
 
 
-def request_message(method: str, path: str, ts: int, body: bytes) -> dict[str, Any]:
-    """What is signed, as a payload for approval_lock's canonical signing and `verify`."""
-    return {"scheme": SCHEME, "method": method.upper(), "path": path, "ts": int(ts),
-            "body_sha256": hashlib.sha256(body).hexdigest()}
+def plane_accepts(plane: str, what: str) -> bool:
+    """Whether this plane's /health reply lists `what`."""
+    return what in accepted_by(plane)
+
+
+def accepted_by(plane: str) -> frozenset[str]:
+    """What this plane's /health reply says it accepts. Asked once per process and plane, with no
+    approver header on the question. A plane that cannot answer (an older one, a refused redirect,
+    an unreadable reply) accepts nothing new; that answer is not remembered."""
+    base = plane.rstrip("/")
+    if base not in _ACCEPTS:
+        req = urllib.request.Request(base + "/health", headers={"User-Agent": "mcpgawk-org-approver"})
+        try:
+            with open_within_origin(req, timeout=30, what="the plane") as resp:
+                doc = json.loads(resp.read(65536) or b"{}")
+        except (OSError, ValueError):
+            return frozenset()
+        got = doc.get("accepts") if isinstance(doc, dict) else None
+        _ACCEPTS[base] = frozenset(x for x in got if isinstance(x, str)) if isinstance(got, list) else frozenset()
+    return _ACCEPTS[base]
+
+
+def new_nonce() -> str:
+    """128 random bits, as 22 base64url characters."""
+    return secrets.token_urlsafe(16)
+
+
+def request_message(method: str, path: str, ts: int, body: bytes, nonce: str | None = None,
+                    session: str | None = None) -> dict[str, Any]:
+    """What is signed, as a payload for approval_lock's canonical signing and `verify`.
+
+    With no nonce this is exactly the string an mcpgawk from before the nonce signed (the plane
+    still verifies those for now; see `_approver` in gawk_platform.plane.app)."""
+    msg: dict[str, Any] = {"scheme": SCHEME, "method": method.upper(), "path": path, "ts": int(ts),
+                           "body_sha256": hashlib.sha256(body).hexdigest()}
+    if nonce is not None:
+        msg["nonce"] = nonce
+    if session is not None:
+        msg["session"] = session
+    return msg
 
 
 def encode_sig(sig: dict[str, Any]) -> str:
@@ -43,6 +103,40 @@ def decode_sig(header: str) -> Any:
         return None
 
 
+def local_time(ts: float) -> str:
+    """A time as this machine's local time with its UTC offset, e.g. 2026-12-09 14:03 +0000. The
+    one format for a moment, on the plane (plane/events_cli.local_time is this) and on the
+    approver's machine. The offset, not a zone name: Windows names zones in long words."""
+    from datetime import datetime
+    return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M %z")
+
+
+def sign_in_words(plane: str) -> str:
+    """The one instruction for an approver the plane refused for want of a sign-in (oidc spec case
+    5), with the plane's real address. Printed alone: no command name, no error code.
+    APPROVED wording (FOUNDER 11 Dec 2026)."""
+    return (f"This plane requires company sign-in. Run `mcpgawk org login --plane {plane}`, "
+            f"then try again.")
+
+
+def _session_handle(plane: str) -> str | None:
+    """The handle `mcpgawk org login` kept for this plane, while this machine's clock says the
+    session still runs. None when there is none (or the store cannot be read)."""
+    try:
+        from . import history, org_login
+        return org_login.handle(history.default_path(), plane)
+    except Exception:   # noqa: BLE001 (no handle is never worse than an unreadable one)
+        return None
+
+
+def _forget_session(plane: str) -> None:
+    try:
+        from . import history, org_login
+        org_login.forget(history.default_path(), plane)
+    except Exception:   # noqa: BLE001
+        pass
+
+
 class PlaneError(Exception):
     def __init__(self, status: int, code: str, detail: str = ""):
         super().__init__(f"{status} {code} {detail}".strip())
@@ -54,9 +148,18 @@ def call(plane: str, method: str, path: str, *, signer: Any, key_id: str,
     """One signed call to the plane. Raises PlaneError on a refusal or an unreadable reply."""
     raw = json.dumps(body).encode("utf-8") if body is not None else b""
     ts = int(time.time() if now is None else now)
-    sig = signer.sign(request_message(method, path, ts, raw))
+    # A nonce only to a plane that says it takes one: an older plane verifies the earlier string.
+    accepts = accepted_by(plane)                      # one question, whatever it answers
+    nonce = new_nonce() if CAP_NONCE in accepts else None
+    # The session handle this machine keeps for this plane (`mcpgawk org login`), under the same rule.
+    session = _session_handle(plane) if CAP_SESSION in accepts else None
+    sig = signer.sign(request_message(method, path, ts, raw, nonce, session))
     headers = {H_KEY: key_id, H_TIME: str(ts), H_SIG: encode_sig(sig),
                "User-Agent": "mcpgawk-org-approver"}
+    if nonce is not None:
+        headers[H_NONCE] = nonce
+    if session is not None:
+        headers[H_SESSION] = session
     if body is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(plane.rstrip("/") + path, data=raw if body is not None else None,
@@ -75,5 +178,9 @@ def call(plane: str, method: str, path: str, *, signer: Any, key_id: str,
         raise PlaneError(status, "unreadable-reply") from None
     if status != 200 or not isinstance(doc, dict):
         doc = doc if isinstance(doc, dict) else {}
+        if doc.get("error") == "sign-in-required" and session is not None:
+            # The plane says this session is gone (revoked, expired, signed out elsewhere): the
+            # handle is of no further use, so this machine stops keeping it.
+            _forget_session(plane)
         raise PlaneError(status, str(doc.get("error") or "refused"), str(doc.get("detail") or ""))
     return doc

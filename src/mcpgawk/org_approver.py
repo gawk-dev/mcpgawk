@@ -284,7 +284,20 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
     upload it. Returns {"version": n, "signed": [server_id...], "skipped": [...]}."""
     from . import history, org_guard, org_plane, org_report, org_sign
     now = now or datetime.now(timezone.utc)
-    got = org_plane.call(plane, "GET", "/api/org/requests", signer=signer, key_id=key_id)
+    try:
+        got = org_plane.call(plane, "GET", "/api/org/requests", signer=signer, key_id=key_id)
+    except org_plane.PlaneError as exc:
+        # The plane requires company sign-in and this approver is not signed in. A NEW approval
+        # stops here, before any question is asked, with the plane's one instruction. A renewal
+        # carries on without the queue (oidc spec N4: renewing an unchanged list never needs the
+        # identity provider): the stored list alone is fetched and signed again as it is.
+        if exc.code != "sign-in-required" or not renew:
+            raise
+        got = org_plane.call(plane, "GET", "/api/org/catalogue", signer=signer, key_id=key_id)
+        got = {**got, "requests": []}
+        # APPROVED wording (FOUNDER 11 Dec 2026)
+        say("\n  You are not signed in, so mcpgawk renewed the list unchanged and did not read new "
+            f"requests from machines. To review them, sign in: `mcpgawk org login --plane {plane}`.")
     organisation = got.get("organisation")
     if not isinstance(organisation, str) or not organisation:
         raise ApproverError("the plane did not say which organisation it serves")
@@ -452,4 +465,7 @@ def inventory(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
             note = (f"The plane's approved list does not verify here ({verdict.code}: {verdict.why}), "
                     "so no server is shown as approved. If another approver signed it, pass the "
                     "organisation's anchor document with --anchor.")
-    return org_inventory.build(ms, cat, now=now.timestamp(), list_version=version, list_note=note)
+    # Who approved each entry: the plane's own record, sent only while company sign-in is on.
+    approvals = got.get("approved_by") if isinstance(got.get("approved_by"), list) else None
+    return org_inventory.build(ms, cat, now=now.timestamp(), list_version=version, list_note=note,
+                               approvals=approvals)

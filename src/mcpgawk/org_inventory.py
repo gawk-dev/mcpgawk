@@ -62,8 +62,38 @@ def state_of(row: dict[str, Any], m: dict[str, Any], cat: dict[str, Any] | None)
     return CHANGED if row.get("state") == "changed" else APPROVED
 
 
+def _approved_by(cat: dict[str, Any] | None, approvals: list[Any], ids: set[tuple[str, str | None]]
+                 ) -> dict[str, Any] | None:
+    """Who approved the list entry one server stands on: {"key_id", "email", "subject"}.
+
+    The key id is the one the VERIFIED list names. The person is the plane's own record, shown
+    beside it: taken only when the plane's row is for this entry, this surface and this key, so
+    the plane cannot attach a person to a key the signed list does not name."""
+    if cat is None:
+        return None
+    from .org_guard import entry_for_ids
+    for sid, also in sorted(ids, key=str):
+        entry = entry_for_ids(cat, "*", sid, also)
+        if entry is None:
+            continue
+        key_id = _clean(entry.get("approved_by"), 80)
+        out: dict[str, Any] = {"key_id": key_id, "email": None, "subject": None}
+        for row in approvals:
+            if (isinstance(row, dict) and row.get("group") == entry.get("group")
+                    and row.get("server_id") == entry.get("server_id")
+                    and row.get("surface") == entry.get("surface") and row.get("key_id") == entry.get("approved_by")):
+                out["email"] = _clean(row["email"], 254) if isinstance(row.get("email"), str) else None
+                out["subject"] = _clean(row["subject"], 254) if isinstance(row.get("subject"), str) else None
+                break
+        return out
+    return None
+
+
 def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: float,
-          list_version: int | None = None, list_note: str = "") -> dict[str, Any]:
+          list_version: int | None = None, list_note: str = "",
+          approvals: list[Any] | None = None) -> dict[str, Any]:
+    # `approvals` (oidc spec slice e): the plane's "approved_by" block, sent only while company
+    # sign-in is on. None: nothing about who approved is added, and every output is as before.
     # ONE ROW PER SERVER, by its organisation id, not by the name each machine's config gives it
     # (FOUNDER 9 Dec 2026): "github" and "gh" on one URL are one server. A row from a laptop on the
     # earlier release carries only its old config-name id; it joins the server that claims that id
@@ -93,7 +123,9 @@ def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: fl
                    for c in (m.get("changes") or []) if isinstance(c, dict)}
         name = _clean(row.get("name")) or str(row.get("id") or "")
         sv = by_id.setdefault(group_of(row), {"tool_count": None, "_rows": {}, "_names": {},
-                                              "named_by_config": False})
+                                              "named_by_config": False, "_ids": set()})
+        if row.get("state") != "unchecked":
+            sv["_ids"].add((str(row.get("id") or ""), str(row.get("also_id") or "") or None))
         sv["_names"].setdefault(name, set()).add(mid)
         if row.get("named_by_config") is True:
             sv["named_by_config"] = True
@@ -130,6 +162,9 @@ def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: fl
                         "states": [{"state": s["state"], "machines": s["machines"],
                                     "machine_names": s["machine_names"], "since": s["since"]}
                                    for s in states]})
+        by = _approved_by(cat, approvals, sv["_ids"]) if approvals is not None else None
+        if by is not None:
+            servers[-1]["approved_by"] = by
     servers.sort(key=lambda s: (ORDER.index(s["states"][0]["state"]) if s["states"] else len(ORDER),
                                 s["name"].lower()))
     unprotected, silent = [], []
@@ -147,8 +182,11 @@ def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: fl
                            "days_silent": int((now - last) // SILENT_AFTER_S)})
     unprotected.sort(key=lambda r: r["machine"].lower())
     silent.sort(key=lambda r: -r["days_silent"])
-    return {"machines": len(machines), "list_version": list_version, "list_note": list_note,
-            "servers": servers, "unprotected_machines": unprotected, "silent_machines": silent}
+    out = {"machines": len(machines), "list_version": list_version, "list_note": list_note,
+           "servers": servers, "unprotected_machines": unprotected, "silent_machines": silent}
+    if approvals is not None:
+        out["shows_who_approved"] = True                  # for the CSV's extra columns only
+    return out
 
 
 # APPROVED wording (FOUNDER 8 Dec 2026), every human-readable line below.
@@ -188,6 +226,13 @@ def text_lines(inv: dict[str, Any]) -> list[str]:
             # APPROVED wording (FOUNDER 8 Dec 2026)
             out.append(f"    {_STATE_WORDS[s['state']]} on {s['machines']} machine(s): "
                        f"{_names(s['machine_names'])}{since}")
+        by = sv.get("approved_by")
+        if by and (by["email"] or by["subject"]):
+            # APPROVED wording (FOUNDER 11 Dec 2026)
+            out.append(f"    approved by {by['email'] or by['subject']} (key {by['key_id']})")
+        elif by:
+            # APPROVED wording (FOUNDER 11 Dec 2026)
+            out.append(f"    approved with key {by['key_id']}; no company sign-in was recorded for it")
         if sv["note"] == "no-tools":
             # APPROVED wording (FOUNDER 8 Dec 2026)
             out.append("    it lists no tools, so `mcpgawk org sign` cannot approve it yet")
@@ -214,18 +259,23 @@ def text_lines(inv: dict[str, Any]) -> list[str]:
 
 
 CSV_HEADER = ("server", "state", "machines", "since", "machine_names", "tool_count", "note")
+#: Added after CSV_HEADER only while the plane says who approved (company sign-in on). APPROVED wording (FOUNDER 11 Dec 2026)
+CSV_APPROVER_COLUMNS = ("approved_by_key", "approved_by_email", "approved_by_subject")
 
 
 def csv_text(inv: dict[str, Any]) -> str:
     """One row per (server, state). Written by csv.writer: names come from laptops."""
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
-    w.writerow(CSV_HEADER)
+    who = bool(inv.get("shows_who_approved"))
+    w.writerow(CSV_HEADER + CSV_APPROVER_COLUMNS if who else CSV_HEADER)
     for sv in inv["servers"]:
+        by = sv.get("approved_by") or {}
+        extra = [_csv_safe(str(by.get(k) or "")) for k in ("key_id", "email", "subject")] if who else []
         for s in sv["states"]:
             w.writerow([_csv_safe(label(sv)), s["state"], s["machines"], s["since"] or "",
                         _csv_safe("; ".join(s["machine_names"])),
-                        "" if sv["tool_count"] is None else sv["tool_count"], sv["note"]])
+                        "" if sv["tool_count"] is None else sv["tool_count"], sv["note"], *extra])
     return buf.getvalue()
 
 

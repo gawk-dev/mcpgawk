@@ -236,7 +236,10 @@ def test_the_approvers_plane_call_sends_the_other_origin_nothing(origins, status
 
     assert _leaks(b.seen) == []                               # was: the signature on a GET
     assert b.seen == []
-    assert a.seen[0]["headers"][org_plane.H_SIG] == org_plane.encode_sig({"sig": SIGNATURE})
+    # The first request to the plane asks what it accepts (/health) and carries nothing of the
+    # approver's; the signed call is the last one.
+    assert org_plane.H_SIG not in a.seen[0]["headers"] or len(a.seen) == 1
+    assert a.seen[-1]["headers"][org_plane.H_SIG] == org_plane.encode_sig({"sig": SIGNATURE})
     _refused_to(b, status, "the plane", caught.value)
 
 
@@ -252,7 +255,9 @@ def test_an_approver_is_told_the_plane_redirected_not_that_it_refused(origins, m
                                              org_sub=None, org_key_id=None))
 
     assert code == 1 and b.seen == []
-    assert [r["path"] for r in a.seen] == ["/api/org/machines"]
+    # /health first: the question "do you take a nonce" (org_plane.plane_accepts), with no secret.
+    assert [r["path"] for r in a.seen] == ["/health", "/api/org/machines"]
+    assert org_plane.H_SIG not in a.seen[0]["headers"]
     err = capsys.readouterr().err
     assert f"mcpgawk org machines: HTTP 307 from the plane redirects to another origin ({b.origin})" in err
     assert "the plane refused" not in err and "could not reach" not in err

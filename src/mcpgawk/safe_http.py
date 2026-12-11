@@ -132,3 +132,27 @@ def open_within_origin(req: urllib.request.Request | str, *, timeout: float, wha
     `RedirectRefused` on a redirect it does not follow; every other outcome is urlopen's own
     (an HTTPError for a status it does not follow, a URLError when unreachable)."""
     return urllib.request.build_opener(_WithinOrigin(what)).open(req, timeout=timeout)
+
+
+def https_or_this_machine(url: str) -> bool:
+    """https to anywhere, or http to this machine: the one rule for an identity provider's addresses
+    (the plane's token verifier and `mcpgawk org login` both use it). Decided on the parsed host, so
+    `127.0.0.1.example.com` is not this machine."""
+    import ipaddress
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
