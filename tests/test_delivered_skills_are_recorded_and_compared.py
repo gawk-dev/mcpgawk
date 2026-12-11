@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -62,8 +63,16 @@ def _wrapped(*messages):
     return (history.load().get("servers") or {})
 
 
+def _entry():
+    # The fixture's settings travel in the server's own config env, as an agent config carries
+    # them: a scanned server no longer inherits the scanner's environment (F10). wrap still does,
+    # because the agent that launches wrap already chose that environment.
+    return {"command": sys.executable, "args": [SERVER],
+            "env": {k: v for k, v in os.environ.items() if k.startswith("SKILLS_")}}
+
+
 def _scan():
-    snap = asyncio.run(probe({"command": sys.executable, "args": [SERVER]}, "skills"))
+    snap = asyncio.run(probe(_entry(), "skills"))
     assert not snap.error, snap.error
     return snap
 
@@ -335,7 +344,7 @@ def test_a_server_with_no_tools_and_no_skills_still_fails_the_scan(monkeypatch):
     # never an empty tool list recorded as the truth.
     monkeypatch.setenv("SKILLS_TOOLS", "no")
     monkeypatch.setenv("SKILLS_NONE", "yes")
-    snap = asyncio.run(probe({"command": sys.executable, "args": [SERVER]}, "skills"))
+    snap = asyncio.run(probe(_entry(), "skills"))
     assert snap.error and not snap.skills_asked, snap
 
 
@@ -361,10 +370,18 @@ def test_a_scan_does_not_ask_a_server_that_does_not_advertise_skills():
     assert not snap.error and not snap.skills_asked and snap.skills == []
 
 
-def test_wrap_and_scan_write_the_same_skills_into_one_record(_own_store):
-    # Two writers, one store: the scan's record must compare clean against the wrap's.
-    wrapped = _only_record(_wrapped(DISCOVER, TOOLS, SKILLS))["approved"]
-    snap = _scan()
+def test_wrap_and_scan_write_the_same_skills_into_one_record(_own_store, monkeypatch):
+    # Two writers, one store: the scan's record must compare clean against the wrap's. Both launch
+    # the SAME server: the skills file named in argv, no config env (F10 moved the scan's fixture
+    # settings into config env, which the scan fingerprints into the key; wrap sees no such env).
+    monkeypatch.delenv("SKILLS_FILE")
+    argv = [sys.executable, SERVER, str(_own_store / "skills.json")]
+    out = io.BytesIO()
+    stdin = io.BytesIO("".join(json.dumps(m) + "\n" for m in (DISCOVER, TOOLS, SKILLS)).encode())
+    assert wrap.run(argv, name="skills", stdin=stdin, stdout=out) == 0
+    wrapped = _only_record(history.load().get("servers") or {})["approved"]
+    snap = asyncio.run(probe({"command": argv[0], "args": argv[1:]}, "skills"))
+    assert not snap.error, snap.error
     assert history.key_for(snap) == KEY
     scanned = drift.build_record(snap, measure(snap), measured_at="2026-12-04T00:00:00+00:00")
     assert scanned["skills"] == wrapped["skills"] and scanned["skills_basis"] == wrapped["skills_basis"]

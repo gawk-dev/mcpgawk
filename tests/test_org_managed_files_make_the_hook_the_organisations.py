@@ -29,6 +29,9 @@ def system_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(managed_policy, "_system_dirs", lambda: [root])
     monkeypatch.setattr(managed_policy, "_mdm_plists", lambda: [])
     monkeypatch.setattr(managed_policy, "_remote_cache", lambda: tmp_path / "no-remote.json")
+    # This suite runs from a venv under a 0700 home: the every-account refusal (2026-12-10) has
+    # its own tests (test_a_machine_wide_hook_runs_in_every_account.py).
+    monkeypatch.setattr(org_managed, "every_account_problem", lambda *_a: None)
     global CLAUDE
     CLAUDE = dataclasses.replace(_REAL, config=tmp_path / "user-settings.json")
     return root
@@ -56,7 +59,7 @@ def test_print_gives_the_guards_own_entry_in_organisation_mode(system_dir, capsy
                                           "organisation") or "|| exit 2" in command
     assert f"{system_dir}/managed-settings.d/50-mcpgawk-guard.json" in err, err
     assert "a user's own settings cannot turn it off" in err, err
-    assert "Claude Code only" in err and "Another account on this machine" in err, err
+    assert "Claude Code only" in err and "If an account cannot run them" in err, err
 
 
 def test_without_print_nothing_is_written_or_printed(system_dir, capsys):

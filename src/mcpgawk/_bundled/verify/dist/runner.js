@@ -1,4 +1,4 @@
-import { programName } from "@gawk/sandbox";
+import { programName, serverEnv, } from "@gawk/sandbox";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -97,9 +97,10 @@ function stdioTransport(server, extraEnv = {}, spawnOverride) {
         // names them in argv (`-e KEY`) and relies on THIS process's environment to hold the values,
         // because argv is readable by every local process. Merging it here is what closes that; drop
         // it and the container starts with its credentials unset.
+        // F10: the server's own config env over what a process needs to run; never the agent's
+        // environment (`serverEnv`, @gawk/sandbox).
         env: {
-            ...process.env,
-            ...server.env,
+            ...serverEnv(server.env ?? {}),
             ...extraEnv,
             ...(spawnOverride?.env ?? {}),
         },
@@ -148,8 +149,9 @@ async function modernFor(server, extraEnv = {}, spawnOverride) {
     if (isRemote(server)) {
         return adaptModern(await ModernClient.http(server.url ?? "", server.headers ?? {}, { timeoutMs: connectTimeoutMs() }));
     }
+    // The server's own env only: ModernClient.stdio lays it over `serverEnv`, the minimal base
+    // (F10). Passing process.env here would make the agent's environment look like the config's.
     const env = {
-        ...process.env,
         ...server.env,
         ...extraEnv,
         ...(spawnOverride?.env ?? {}),

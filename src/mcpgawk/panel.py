@@ -174,9 +174,15 @@ def collect() -> dict[str, Any]:
         try:
             from . import status as _status
             data["connectors"] = _status.account_connectors(
-                exclude={str(k) for k in (data.get("entries") or {})})
+                exclude=_status.known_names(data.get("entries")))
         except Exception:                          # noqa: BLE001 - no count, never a made-up one
             data["connectors"] = {}
+        try:
+            from . import status as _status
+            data["undeclared"] = _status.undeclared_servers(
+                exclude=_status.known_names(data.get("entries")))
+        except Exception:                          # noqa: BLE001 - no count, never a made-up one
+            data["undeclared"] = {}
     except Exception as exc:                       # noqa: BLE001
         data["store"], data["pending"] = {"servers": {}}, []
         data["errors"]["baseline"] = f"{type(exc).__name__}: {exc}"
@@ -242,8 +248,11 @@ def collect() -> dict[str, Any]:
         # removed, so the health below is the machine as it now is (hook_watch, 2026-11-20).
         from . import hook_watch
         data["hook_watch"] = hook_watch.watch_all()
-        _health = {a.key: guard.hook_health_for(a)
-                   for a in agent_mod.ADAPTERS.values() if a.config.is_file()}
+        # An agent with no config file of its own is still covered (or blocked, guard.BLOCKED)
+        # by the organisation's managed hook: asked too, and kept only when that is so.
+        _health = {k: h for k, h in ((a.key, guard.hook_health_for(a))
+                                     for a in agent_mod.ADAPTERS.values())
+                   if agent_mod.ADAPTERS[k].config.is_file() or h in ("ok", guard.BLOCKED)}
         data["hooks"] = {k: v == "ok" for k, v in _health.items()}
         data["hook_health"] = _health
         data["adapters"] = agent_mod.ADAPTERS
@@ -458,6 +467,10 @@ def _agent_rows(d: dict[str, Any]) -> list[tuple[str, str, str, int, str]]:
                   if isinstance(n, int) and n > 0} if isinstance(d.get("connectors"), dict) else {}
     for c in connectors:
         counts.setdefault(c, 0)
+    undeclared = {str(c): n for c, n in (d.get("undeclared") or {}).items()
+                  if isinstance(n, int) and n > 0} if isinstance(d.get("undeclared"), dict) else {}
+    for c in undeclared:
+        counts.setdefault(c, 0)
 
     rows = []
     for client, n in sorted(counts.items(), key=lambda kv: -kv[1]):
@@ -481,7 +494,8 @@ def _agent_rows(d: dict[str, Any]) -> list[tuple[str, str, str, int, str]]:
                 if isinstance(rt, dict):
                     from . import status as _status
                     words = _status.hook_words(client, servers=n,
-                                               connectors=connectors.get(client, 0), facts=rt)
+                                               connectors=connectors.get(client, 0), facts=rt,
+                                               others=undeclared.get(client, 0))
                 det = ("hook installed — " + words.removeprefix("hook running; ") if words
                        else "hook installed")
                 rows.append((client, label, "on", n, det))
@@ -3384,7 +3398,7 @@ def monitor_gap_note(d: dict[str, Any]) -> str:
 #: added to `collect()` without a decision. Reading is open (the page and the exports are too);
 #: the session token buys the buttons, not the state — do not "fix" that in the route.
 API_SCHEMA = 1
-API_ALLOWED = ("errors", "discovery_problems", "unscannable", "pending", "activity", "connectors",
+API_ALLOWED = ("errors", "discovery_problems", "unscannable", "pending", "activity", "connectors", "undeclared",
                "denied_servers", "hooks", "hook_health", "hook_watch", "adapters", "no_hook", "runs",
                "observed", "verified_runs", "findings", "verify_at", "verify_blocked",
                "monitor", "gateway", "recent_calls", "verified",
@@ -8204,10 +8218,12 @@ def _gateway_pane(gw: dict[str, Any], token: str = "",
     elif gs.lapse and gs.running != CANNOT_TELL:
         frame = (f'<div class="note {"bad" if gs.alarm else "warn"}"><b>{_esc(gs.title)}</b> — '
                  f'{_code_ticks(gs.body)} {_code_ticks(gs.hook)} '
-                 # FOUNDER "yes" 8 Dec 2026 (lapse words).
-                 '<a href="https://mcp.gawk.dev/pricing.html">'
-                 + ("Renew" if gs.lapse == "lapsed" else "Subscribe")
-                 + '</a> to use the paid features again.</div>') + frame
+                 # FOUNDER "yes" 8 Dec 2026 (lapse words) and 11 Dec: a paid customer renews at /renew.
+                 + ('<a href="https://mcp.gawk.dev/renew">Renew' if gs.lapse == "lapsed"
+                  else '<a href="https://mcp.gawk.dev/subscribe">Subscribe')
+                 + (f'</a> before {_esc(_by)} to keep the paid features.</div>'
+                    if (_by := gs.renew_by)
+                    else '</a> to use the paid features again.</div>')) + frame
     elif gs.running == CANNOT_TELL and gw.get("licence_error"):
         frame = ""          # nothing known about this gateway: no sentence saying it enforces
     live = gw.get("live")

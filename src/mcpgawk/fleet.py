@@ -449,8 +449,9 @@ def unscannable_row(item: dict[str, str]) -> FleetRow:
     """A capability that exists but that no local scan can reach. Listed, never silently omitted —
     and never offered an auth action we cannot actually perform: an account-hosted connector is
     authorised inside Claude's own UI, so a button here would be a dead end pretending to be a fix."""
+    clients = {"account-hosted": ("claude.ai",), "browser-host": ("chrome",)}
     return FleetRow(name=item["name"], state="NOT-SCANNABLE", detail=item["why"],
-                    clients=("claude.ai",) if item["kind"] == "account-hosted" else ("chrome",))
+                    clients=clients.get(item["kind"], ("claude-code",)))
 
 
 def build_rows(labels: list[dict[str, Any]], entries: dict[str, dict[str, Any]] | None = None,
@@ -561,8 +562,14 @@ def render_fleet(rows: list[FleetRow], scanned_at: str | None = None) -> str:
     # never scan. Count what was actually scannable, and name the rest separately.
     scannable = len(rows) - counts["NOT-SCANNABLE"]
     head = f"  {scannable} server{'s' if scannable != 1 else ''}"
-    if counts["NOT-SCANNABLE"]:
-        head += f" + {counts['NOT-SCANNABLE']} beyond this machine"
+    # A name Claude Code knows that no config here declares (discover.NOT_DECLARED_HERE) may well
+    # run on this machine: it is not "beyond" it (claude-artifacts, 2026-12-10).
+    undeclared = sum(1 for r in rows if r.state == "NOT-SCANNABLE" and r.clients == ("claude-code",))
+    beyond = counts["NOT-SCANNABLE"] - undeclared
+    if beyond:
+        head += f" + {beyond} beyond this machine"
+    if undeclared:
+        head += f" + {undeclared} not declared in any config here"
     out += ["", f"{head} — {summary}"]
     flagged = sum(1 for r in rows if r.supply_chain == "flagged")
     unchecked = sum(1 for r in rows if r.supply_chain == "not-checkable")
@@ -579,8 +586,9 @@ def render_fleet(rows: list[FleetRow], scanned_at: str | None = None) -> str:
         # Say plainly that this part of the list is evidence-based and incomplete. These connectors
         # live in the user's Anthropic account, so one they added and never re-authorised leaves no
         # trace on disk — claiming a complete picture here would repeat the overclaim we just fixed.
-        out.append("  ◌ not-scannable = runs outside this machine; listed from local traces only, "
-                   "so the set may be incomplete.")
+        out.append("  ◌ not-scannable = runs outside this machine"
+                   + (", or no config file mcpgawk reads here declares it" if undeclared else "")
+                   + "; listed from local traces only, so the set may be incomplete.")
 
     # What every local server inherits the moment it starts, that no MCP config declares. Printed
     # in the DEFAULT view deliberately: a warning that only appears in a detail mode nobody opens

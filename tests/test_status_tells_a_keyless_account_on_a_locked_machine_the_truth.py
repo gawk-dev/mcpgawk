@@ -30,9 +30,15 @@ NO_KEY_ROW = ("hook running; this machine is locked and no server has an approva
               "approval passphrase, so every call to an MCP server is blocked (Claude Desktop's "
               "own tools are not); this account has no approval key, so nothing can be approved "
               "from this account")
-NO_KEY_CONNECTOR_ROW = ("hook running; a call to a claude.ai connector is blocked; this machine "
-                        "is locked and this account has no approval key, so nothing can be "
-                        "approved from this account")
+NO_KEY_CONNECTOR_ROW = ("hook running; this machine is locked, so a call to any MCP server or "
+                        "claude.ai connector that has no approval signed with the approval "
+                        "passphrase is blocked (Claude Desktop's own tools are not); this account "
+                        "has no approval key, so nothing can be approved from this account")
+#: The connectors-only row on a locked machine whose account holds the key (Mac mini 2026-12-10).
+KEYED_CONNECTOR_ROW = ("hook running; this machine is locked, so a call to any MCP server or "
+                       "claude.ai connector that has no approval signed with the approval "
+                       "passphrase is blocked (Claude Desktop's own tools are not) until the "
+                       "person at this machine reviews it and approves it in their own terminal")
 NO_KEY_WORDS = "this account has no approval key, so nothing can be approved from this account"
 
 
@@ -101,13 +107,34 @@ def test_status_connectors_only_in_a_keyless_account(tmp_path, monkeypatch):
     """The connector row told the person to allow the connector by name in their own terminal."""
     m = _locked_nothing_signed(tmp_path, monkeypatch)
     history.save({"servers": {}}, str(m.store))
-    assert "allow that connector by name in your own terminal" in _row(m, servers=0, connectors=1)
+    assert _row(m, servers=0, connectors=1).endswith(KEYED_CONNECTOR_ROW)
     os.remove(al.key_path(str(m.store)))
     held, said = _call(m, CONNECTOR)
     row = _row(m, servers=0, connectors=1)
     assert held, said
     assert row.endswith(NO_KEY_CONNECTOR_ROW), row
     _no_remedy(row.split("hook running; ")[1])
+
+
+@pytest.mark.parametrize("server", ["claude-artifacts", CONNECTOR])
+def test_locked_connectors_only_row_matches_the_block_a_local_server_meets(tmp_path, monkeypatch,
+                                                                          server):
+    """MEASURED 2026-12-10 (0.1.102, second macOS account, managed hook, machine locked): status
+    said "a call to a claude.ai connector is blocked until you allow that connector by name"
+    while the guard refused claude-artifacts, a LOCAL server, with LOCKED_REFUSAL. Locked, every
+    name meets that one rule; the row says that rule, and never the unlocked connector rule."""
+    m = _locked_nothing_signed(tmp_path, monkeypatch)
+    history.save({"servers": {}}, str(m.store))
+    assert al.key_path(str(m.store)).exists()
+    held, said = _call(m, server)
+    row = _row(m, servers=0, connectors=1)
+    assert held, said
+    assert guard_hook.LOCKED_REFUSAL.format(server=server) in said, said
+    assert row.endswith(KEYED_CONNECTOR_ROW), row
+    for phrase in ("approval signed with the approval passphrase",
+                   "until the person at this machine reviews"):
+        assert phrase in row and phrase in said, phrase
+    assert "allow that connector by name" not in row and "not checked" not in row, row
 
 
 def test_an_unlocked_machine_is_untouched(tmp_path, monkeypatch):

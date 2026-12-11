@@ -278,6 +278,16 @@ COVER_OTHER = "other"     # a guard hook is installed, but not in the agent this
 #: call run. Only `status.org_cover` gives it, for the organisation's sentences (org_ticks,
 #: org_send); every other page reads it as COVER_ALL. FOUNDER 8 Dec 2026.
 COVER_PERSONAL = "personal-hook"
+#: The measured agent's calls all meet a machine-wide guard hook this account cannot run
+#: (guard.BLOCKED, measured 2026-12-10): every call is BLOCKED, whatever the per-tool answer says.
+COVER_BLOCKED = "blocked-all"
+#: The state a changed server is in under COVER_BLOCKED.
+ALL_BLOCKED = "all-blocked"
+#: PROPOSED by Claude, NOT founder decisions (2026-12-10).
+ALL_BLOCKED_WORDS = ("Changed: every call is blocked, because the machine-wide guard hook here "
+                     "cannot run for this account")
+ALL_BLOCKED_COUNT_WORDS = ("every call to them is blocked, because the machine-wide guard hook "
+                           "here cannot run for this account")
 
 #: APPROVED (FOUNDER 8 Dec 2026, verbatim): said for a hook that runs but is set up for a personal
 #: machine, where "no guard hook is installed here" or "installed but cannot run" stood.
@@ -305,6 +315,8 @@ def cover_here(hook_cover: str | None, hook_health: Mapping[str, str] | None) ->
 
     "none" stays "none". A hook that is installed somewhere, and not in any measured agent, is
     `COVER_OTHER`: unknown, never held. A health map that could not be read keeps "some"."""
+    if hook_health and any(hook_health.get(c) == "blocked" for c in MEASURED_CLIENTS):
+        return COVER_BLOCKED
     if hook_cover == COVER_NONE:
         return COVER_NONE
     if hook_health and not any(hook_health.get(c) in RUNS for c in MEASURED_CLIENTS):
@@ -333,6 +345,8 @@ def state_here(result: Hold | None, cover: str) -> str:
     `unknown` where the answer is missing or the hook is not the measured agent's."""
     if cover == COVER_NONE:
         return NO_HOOK
+    if cover == COVER_BLOCKED:
+        return ALL_BLOCKED
     if result is None or cover == COVER_OTHER:
         return UNKNOWN
     return hold_state(result)
@@ -345,6 +359,8 @@ def words_here(result: Hold | None, cover: str, *, qualify: bool = True) -> str:
     state = state_here(result, cover)
     if state == NO_HOOK:
         return NO_HOOK_WORDS
+    if state == ALL_BLOCKED:
+        return ALL_BLOCKED_WORDS
     if state == UNKNOWN:
         return UNKNOWN_WORDS
     words = hold_words(result)                      # type: ignore[arg-type]
@@ -370,6 +386,8 @@ def count_words(results: Any, cover: str) -> str:
         return ""
     if NO_HOOK in counts:
         return NO_HOOK_COUNT_WORDS
+    if ALL_BLOCKED in counts:
+        return ALL_BLOCKED_COUNT_WORDS
     words = ", ".join(text.format(n=counts[state]) for state, text in COUNT_WORDS
                       if counts.get(state))
     if cover != COVER_ALL and (counts.get(HELD) or counts.get(PARTLY)):
@@ -429,6 +447,7 @@ UNSIGNED_WORDS = {
     COVER_NONE: ("no call to them is blocked, because no guard hook is installed here (run "
                  "`mcpgawk` to add it)"),
     COVER_OTHER: "mcpgawk cannot say here which calls to them are blocked",
+    COVER_BLOCKED: ALL_BLOCKED_COUNT_WORDS,
 }
 
 
@@ -458,7 +477,7 @@ def blocked_here(words: str, cover: str | None, *, at: str, none: str, other: st
     clause) where only some are or nobody said, `none` where no hook is installed, `other` where
     the only hook is in an agent the per-tool behaviour was not measured through. COVER_PERSONAL:
     the sentence stands (the hook runs and blocks), and STALE_HOOK_WORDS follow it after "; "."""
-    if cover == COVER_ALL:
+    if cover in (COVER_ALL, COVER_BLOCKED):
         return words
     if cover == COVER_PERSONAL:
         return f"{words.rstrip('.')}; {STALE_HOOK_WORDS}"

@@ -2,6 +2,7 @@
 // speaks only 2026-07-28 and is launched with npx could not start there at all.
 import spawn from "cross-spawn";
 import { createInterface } from "node:readline";
+import { serverEnv } from "@gawk/sandbox";
 import { fetchWithinOrigin } from "./safe-fetch.js";
 export const MODERN_REVISION = "2026-07-28";
 const HEADER = "MCP-Protocol-Version";
@@ -17,7 +18,7 @@ class StdioRpc {
     stderrTail = [];
     constructor(command, args, env) {
         this.child = spawn(command, args, {
-            env: { ...process.env, ...env },
+            env: serverEnv(env), // F10: never the agent's environment
             stdio: "pipe",
         });
         createInterface({ input: this.child.stdout }).on("line", (line) => {

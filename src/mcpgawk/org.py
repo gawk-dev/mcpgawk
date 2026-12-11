@@ -152,6 +152,9 @@ def join(key: str, *, tool_names: bool = False, hostname: bool = False, member: 
            "checks": True,
            # ...and the servers never checked, by name only (what_is_sent, APPROVED line).
            "unchecked": True}
+    kept = _kept_token()
+    if kept:
+        doc["machine_token"] = kept                 # J2/J3: the token org leave kept (decision E4)
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
@@ -163,7 +166,50 @@ def join(key: str, *, tool_names: bool = False, hostname: bool = False, member: 
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    if kept:
+        left_path().unlink(missing_ok=True)         # the token now lives in org.json again
     return doc
+
+
+def left_path() -> Path:
+    """org-left.json: what `org leave` keeps so joining the same plane again is the same machine."""
+    return path().with_name("org-left.json")
+
+
+def _kept_token() -> str | None:
+    """The token org-left.json kept, only for the plane the trusted anchor names now and this install
+    id (J6: another plane's is ignored). Never the enrolment key: org leave does not keep it."""
+    try:
+        left = json.loads(left_path().read_text(encoding="utf-8"))
+        from . import org_report, org_send
+        here = org_send.plane()
+    except Exception:                              # noqa: BLE001 - nothing kept, a new enrolment
+        return None
+    token = left.get("machine_token") if isinstance(left, dict) else None
+    if (isinstance(token, str) and token and here and left.get("plane") == here
+            and left.get("install_id") == org_report.current_install_id()):
+        return token
+    return None
+
+
+def _write(doc: dict[str, Any], p: Path) -> None:
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _BINARY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def replace_token(sent: str | None, new: str) -> bool:
+    """Store the token the plane handed back, only when org.json still holds the token that report
+    showed (`sent`; None: none was stored). A later report may already have stored a newer one; an
+    older reply must never put back an older token. False when nothing was written."""
+    doc = joined()
+    if doc is None or (doc.get("machine_token") or None) != (sent or None):
+        return False
+    doc["machine_token"] = new
+    _write(doc, path())
+    return True
 
 
 def remember(**fields: Any) -> None:
@@ -180,11 +226,43 @@ def remember(**fields: Any) -> None:
     os.replace(tmp, p)
 
 
+#: The longest label the plane keeps whole (the plane's report cleaner keeps 200 characters).
+MEMBER_MAX = 200
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def member_problem(label: str) -> str | None:
+    """Why the plane would not keep this label as typed, or None. Refused, never cut short: a label
+    the plane truncates or blanks out would name somebody else, or nobody."""
+    if not label.strip():
+        return "the label is empty (use --clear to remove it)"                # PROPOSED wording
+    if len(label.strip()) > MEMBER_MAX:
+        return f"the label is longer than {MEMBER_MAX} characters"           # PROPOSED wording
+    if _CONTROL.search(label):
+        return "the label holds a line break or another control character"   # PROPOSED wording
+    return None
+
+
+def set_member(label: str) -> None:
+    """Set (or, with "", clear) the label on this joined machine; the next report carries it. The
+    person's say-so is asked by the caller (cli `org member`), as for join."""
+    remember(member=label.strip()[:MEMBER_MAX])
+
+
 def leave() -> bool:
-    """Stop reporting: remove this module's one file. True if there was one."""
+    """Stop reporting. org.json goes; its plane address, this install's id and its machine token move
+    to org-left.json (spec slice e, J1, decision E4), so joining the same plane again is the same
+    machine. The enrolment key is not kept. True if this machine had joined."""
     p = path()
     p.with_name("org-state.json").unlink(missing_ok=True)      # what the last reply said
     if not p.exists():
         return False
+    doc = joined() or {}
+    token = doc.get("machine_token")
+    if isinstance(token, str) and token:
+        from . import org_report, org_send
+        _write({"plane": org_send.plane() or "", "install_id": org_report.current_install_id() or "",
+                "machine_token": token, "left_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+               left_path())
     p.unlink()
     return True

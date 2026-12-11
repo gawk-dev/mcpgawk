@@ -12,6 +12,7 @@ Dependency-light on purpose (no json5): standard JSON covers almost every file; 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -615,6 +616,33 @@ def _identity(entry: dict[str, Any]) -> tuple[Any, ...] | None:
     return None
 
 
+#: How Claude Code names a claude.ai account connector once it has made a tool name of it: every
+#: character outside [A-Za-z0-9_-] becomes `_` (claude.ai Gmail -> claude_ai_Gmail). The guard hook
+#: decides "connector" on this prefix (guard_hook.CLAUDE_AI_CONNECTOR_PREFIX); the panel spells the
+#: same literal (panel.CLAUDE_AI_CONNECTOR_PREFIX).
+CLAUDE_AI_CONNECTOR_PREFIX = "claude_ai_"
+
+#: A name Claude Code knows (its needs-auth cache, or its ever-connected list) that is NOT a claude.ai
+#: connector and that no config file mcpgawk reads here declares. Listed, never counted as a
+#: connector: claude-artifacts, a local server in a second macOS account, was counted as one and
+#: `mcpgawk status` took its connectors-only branch (2026-12-10).
+NOT_DECLARED_HERE = "not-declared-here"
+
+
+def is_claude_ai_connector(name: str) -> bool:
+    """True for a claude.ai account connector, as the guard hook tells one: by its name."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(name)).startswith(CLAUDE_AI_CONNECTOR_PREFIX)
+
+
+def _unscannable_by_name(name: str) -> dict[str, str]:
+    if is_claude_ai_connector(name):
+        return {"name": name, "kind": "account-hosted",
+                "why": "runs in your Anthropic account — no local endpoint to scan"}
+    return {"name": name, "kind": NOT_DECLARED_HERE,
+            "why": "Claude Code knows this server by name, but no config file mcpgawk reads here "
+                   "declares it, so it was not scanned"}
+
+
 def detect_unscannable(home: Path | str | None = None,
                        platform: str | None = None,
                        exclude: set[str] | frozenset[str] | None = None) -> list[dict[str, str]]:
@@ -655,12 +683,13 @@ def detect_unscannable(home: Path | str | None = None,
     # Claude Code's needs-auth cache names EVERY server that answered 401 — account-hosted
     # connectors AND servers configured in a local mcp.json. The configured ones are scannable
     # (they need a sign-in, which is a different row), so a caller that knows its fleet passes
-    # those names and they are not claimed to run "in your Anthropic account".
+    # those names and they are not claimed to run "in your Anthropic account". A name left over is
+    # a claude.ai connector only by its name (is_claude_ai_connector), as the guard hook decides:
+    # a local server whose config mcpgawk did not read (claude-artifacts, 2026-12-10) is not one.
     for name in sorted(cache or {}):
         if _excluded(str(name)):
             continue
-        found.append({"name": str(name), "kind": "account-hosted",
-                      "why": "runs in your Anthropic account — no local endpoint to scan"})
+        found.append(_unscannable_by_name(str(name)))
 
     # A WIDER source than the auth cache: Claude Code records every claude.ai connector that has
     # EVER connected in `~/.claude.json` (`claudeAiMcpEverConnected`). The auth cache only holds the
@@ -677,8 +706,8 @@ def detect_unscannable(home: Path | str | None = None,
             if n in seen or _excluded(n):
                 continue
             seen.add(n)
-            found.append({"name": n, "kind": "account-hosted",
-                          "why": "runs in your Anthropic account — no local endpoint to scan"})
+            # The list can hold a plugin's local server too (`plugin:figma:figma`, measured).
+            found.append(_unscannable_by_name(n))
 
     hosts = {
         "darwin": "Library/Application Support/Google/Chrome/NativeMessagingHosts",

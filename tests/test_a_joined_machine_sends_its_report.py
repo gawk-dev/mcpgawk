@@ -112,7 +112,7 @@ def test_it_sends_at_most_once_per_fourteen_minutes_unless_asked_now(joined):
 
 @pytest.mark.parametrize("status, body, result, words", [
     (403, {"error": "machine-removed"}, "refused", "removed this machine"),
-    (403, {"error": "band-full"}, "refused", "over its size band"),
+    (403, {"error": "band-full"}, "refused", "more machines than its mcpgawk licence covers"),
     (403, {"error": "agreement-ended"}, "refused", "agreement has ended"),
     (401, {"error": "unauthorized"}, "refused", "no longer accepted"),
     (401, {"error": "machine-token"}, "refused", "does not recognise this machine"),

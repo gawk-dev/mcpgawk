@@ -162,8 +162,13 @@ def state_for(adapter) -> str:
         return "never"
     if rec.get("state") == "removed" and _removal_counts(adapter.key, rec):
         return "removed-on-purpose"
-    if guard.hook_health_for(adapter) == "ok":
+    health = guard.hook_health_for(adapter)
+    if health == "ok":
         return "ok"
+    # A machine-wide hook this account cannot run blocks every call (guard.BLOCKED): putting a
+    # user-level hook back would change nothing; the fix is the administrator's.
+    if health == guard.BLOCKED:
+        return "managed-unrunnable"
     # Present and runnable but switched off by the organisation's managed settings: putting it back
     # would change nothing, and fighting an admin's policy is not ours to do.
     if guard.configured_commands(adapter) and guard.hook_problem_for(adapter):
@@ -264,6 +269,13 @@ def watch_all(*, now: float | None = None) -> list[dict[str, Any]]:
             elif state == "blocked-by-policy":
                 out.append({"key": adapter.key, "label": adapter.label, "changed": False,
                             "message": f"{adapter.label}: " + str(guard.hook_problem_for(adapter))})
+            elif state == "managed-unrunnable":
+                blk = guard.managed_hook_unrunnable(adapter.fmt)
+                out.append({"key": adapter.key, "label": adapter.label, "changed": False,
+                            "message": f"{adapter.label}: a machine-wide guard hook is here that "
+                                       f"this account cannot run"
+                                       + (f" ({blk[1]})" if blk else "")
+                                       + ", so every MCP call is BLOCKED."})
             elif state == "stale":
                 out.append({"key": adapter.key, "label": adapter.label, "changed": False,
                             "message": str(guard.stale_problem_for(adapter))})

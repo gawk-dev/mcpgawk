@@ -25,7 +25,8 @@ section below for its sources).
 
 Limits, said in the printed notes: one agent per file (other agents' managed hook paths are checked
 on each vendor's page first, plan S6); the interpreter and hook script are THIS machine's paths,
-so the file suits this machine (the signed installer, S10, makes them the organisation's).
+so the file suits this machine (the signed installer, S10, makes them the organisation's). Since
+2026-12-10 it is printed only when every account on this machine can run them (`refusal`).
 """
 from __future__ import annotations
 
@@ -56,6 +57,66 @@ def document(python: str | None = None, script: str | None = None) -> dict[str, 
 
 def text(python: str | None = None, script: str | None = None) -> str:
     return json.dumps(document(python, script), indent=2) + "\n"
+
+
+# ------------------------------------------------------------- every account can run it (2026-12-10) #
+# MEASURED 2026-12-10, a Mac mini with two accounts: the file named the admin's own venv Python under
+# a drwx------ home. In the second account every MCP call was refused with only
+# `/bin/sh: ...python: Permission denied`. A machine-wide file must name an interpreter and script
+# every account can run, so --print and --check refuse one that does not. Fail-closed stays: a hook
+# that cannot run still blocks. PROPOSED by Claude, NOT founder decisions: the words below.
+
+#: Where the system-wide install goes. uv puts its own Python in the installing user's home unless
+#: UV_PYTHON_INSTALL_DIR says otherwise (root's home, /var/root, is closed to other accounts too).
+SYSTEM_PREFIX = "/usr/local/share/mcpgawk"
+SYSTEM_BIN = "/usr/local/bin"
+
+
+def system_install_command(uv: str | None = None) -> str:
+    """The one command an administrator runs to install mcpgawk where every account can run it."""
+    import shutil
+    uv = uv or shutil.which("uv") or "uv"
+    return ("sudo -H sh -c 'umask 022 && "
+            f"UV_TOOL_DIR={SYSTEM_PREFIX}/tools UV_TOOL_BIN_DIR={SYSTEM_BIN} "
+            f"UV_PYTHON_INSTALL_DIR={SYSTEM_PREFIX}/python UV_PYTHON_PREFERENCE=only-managed "
+            f"UV_CACHE_DIR={SYSTEM_PREFIX}/cache {uv} tool install mcpgawk'")
+
+
+def fix_lines(agent: str = "claude-code") -> list[str]:
+    flag = " --agent codex" if agent == "codex" else ""
+    return ["Fix: install mcpgawk where every account can run it, then print the file from that "
+            "install:",
+            f"  {system_install_command()}",
+            f"  {SYSTEM_BIN}/mcpgawk org managed-files --print{flag}"]
+
+
+def every_account_problem(python: str, script: str) -> str | None:
+    """Why another account on this machine could not run a hook naming `python` and `script`;
+    None when every account can. Windows: not judged (no mode bits to read)."""
+    if sys.platform.startswith("win"):
+        return None
+    from . import hook_access
+    return hook_access.install_problem(python, script)
+
+
+def refusal(agent: str = "claude-code", python: str | None = None,
+            script: str | None = None) -> str | None:
+    """What `managed-files --print` says instead of printing a file another account cannot run."""
+    from . import guard
+    python = python or sys.executable
+    script = script or str(guard.hook_script_path())
+    why = every_account_problem(python, script)
+    if why is None:
+        return None
+    return "\n".join([
+        "mcpgawk org managed-files: refused. The file would name this Python and hook script:",
+        f"  {python}",
+        f"  {script}",
+        f"and another account on this machine cannot run them: {why}.",
+        "Placed machine-wide, every MCP call in that account would be blocked with only "
+        "\"Permission denied\". Nothing was printed.",
+        *fix_lines(agent),
+    ])
 
 
 # --------------------------------------------------------------------------- OpenAI Codex CLI #
@@ -152,8 +213,9 @@ def codex_notes() -> str:
         "mcpgawk's, and still run the managed ones.",
         f"If the hook cannot run, Codex {CODEX_ONFAILURE_MIN} or later blocks the call "
         "(onFailure). An older Codex ignores onFailure: a hook that times out lets the call run.",
-        "The lines name this account's Python and hook script: keep mcpgawk installed where it "
-        "is. Another account on this machine cannot run them, so its MCP calls are blocked.",
+        "The lines name this install's Python and hook script, which every account on this "
+        "machine can run: keep mcpgawk installed where it is. If an account cannot run them, its "
+        "MCP calls are blocked.",
         "Codex only: other agents on this machine are not covered by these lines.",
     ])
 
@@ -166,7 +228,8 @@ def notes(path: Path | None = None) -> str:
         "Claude Code then runs mcpgawk's guard hook on every MCP call on this machine, and a "
         "user's own settings cannot turn it off.",
         "If the hook cannot run, Claude Code 2.1.295 or later blocks the call.",
-        "The file names this account's Python and hook script: keep mcpgawk installed where it "
-        "is. Another account on this machine cannot run them, so its MCP calls are blocked.",
+        "The file names this install's Python and hook script, which every account on this "
+        "machine can run: keep mcpgawk installed where it is. If an account cannot run them, its "
+        "MCP calls are blocked.",
         "Claude Code only: other agents on this machine are not covered by this file.",
     ])

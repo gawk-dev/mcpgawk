@@ -47,6 +47,42 @@ def managed_enrolment_key() -> str | None:
     return key if getattr(anchor, "status", None) == "trusted" and isinstance(key, str) and key else None
 
 
+def managed_member() -> str | None:
+    """The person's label the TRUSTED organisation anchor sets for this laptop, or None. When set it
+    is the organisation's: `org member` cannot change it and every report carries it."""
+    try:
+        from .org_trust import read_org_anchor
+        anchor = read_org_anchor()
+    except Exception:                               # noqa: BLE001
+        return None
+    label = getattr(anchor, "member", None)
+    return label if getattr(anchor, "status", None) == "trusted" and isinstance(label, str) and label else None
+
+
+def member_label(chosen: dict[str, Any] | None) -> str:
+    """The label this machine's report carries: the anchor's when it sets one, else the one chosen
+    at `org join --member` or `org member`. The ONE rule every reader uses (the report sent, `org
+    report --print`, `org status`)."""
+    return managed_member() or str((chosen or {}).get("member") or "")
+
+
+def member_source(chosen: dict[str, Any] | None) -> str:
+    """Where member_label's label came from, sent beside it as `machine.member_source` (spec v2 slice
+    b, 9 Dec 2026): "anchor" when the trusted anchor sets it (device management, the organisation's),
+    "user" when the person chose it, "" when there is none. The plane ignores a "user" label once
+    it sends to Okta unless the organisation allows user labels. STATED LIMIT: the laptop reports
+    this itself; the plane cannot prove which it was."""
+    if managed_member():
+        return "anchor"
+    return "user" if str((chosen or {}).get("member") or "") else ""
+
+
+def plane() -> str | None:
+    """The plane address the trusted anchor names (what `endpoint` posts to, without the route)."""
+    url = endpoint()
+    return url[: -len(REPORT_PATH)] if url else None
+
+
 def endpoint() -> str | None:
     """The report URL on the plane the root-owned anchor names; None when there is no trusted anchor
     with a plane (nothing is sent then)."""
@@ -65,15 +101,85 @@ _REFUSALS = {
     "machine-removed": "Your organisation's admin removed this machine from its page, so it no "
                        "longer reports. Protection here is unchanged. Run `mcpgawk org leave` to "
                        "stop trying.",
-    "band-full": "Your organisation is over its size band and has stopped taking new machines, so "
-                 "this one was not added. Protection here is unchanged; ask your admin.",
+    # Lapse spec §d: the enrolment refusals. Said through enrol_refused_words (with the date, and
+    # what is blocked here); these are the short forms for the org status tick.
+    # PROPOSED (wording review 11 Dec, I-2): the plane's own words for the count, and the founder's
+    # name "lapsed" for the licence (the code was "licence-frozen" before release).
+    "band-full": "This machine could not join your organisation: the organisation already has more "
+                 "machines than its mcpgawk licence covers. Ask your admin.",
+    "licence-lapsed": "This machine could not join your organisation: its mcpgawk licence has "
+                      "lapsed. Ask your admin.",
     "agreement-ended": "Your organisation's agreement has ended, so reports are no longer taken. "
                        "Protection here is unchanged.",
     "unauthorized": "The organisation key this machine joined with is no longer accepted (revoked "
                     "or expired). Ask your admin for a new one and run `mcpgawk org join` again.",
-    "machine-token": "Your organisation's page does not recognise this machine any more. Run "
-                     "`mcpgawk org leave` and join again.",
+    # Spec slice e (decision E4): a WRONG token is never repaired by the machine; leaving and joining
+    # again brings the same token back (org-left.json), so these words no longer send the person there.
+    "machine-token": "Your organisation's page does not recognise this machine's token, so it no "
+                     "longer takes its reports. Protection here is unchanged. Ask your admin to run: "
+                     "mcpgawk plane machines readmit {id12}.",
+    # Spec slice e, T7 (PROPOSED wording).
+    "token-conflict": "Your organisation's page has seen this machine's identity used twice (a restored "
+                      "backup, a copied disk, or a copy of this machine's files). It stopped taking "
+                      "reports from this machine. Ask your admin to run: mcpgawk plane machines readmit "
+                      "{id12}.",
 }
+
+#: Spec slice e, T7/T9 inside the 120 s window: the plane answered 409 `token-superseded` and this
+#: machine's own org.json still holds the token it showed, so no send here rotated it: another copy
+#: did. Said with this machine's id, as the token-conflict words are.
+ANOTHER_COPY_WORDS = ("Another copy of this machine reported to your organisation with a newer token, so "
+                      "this report was not taken. Two machines may share this id (for example a cloned "
+                      "disk image). Ask your admin to run: mcpgawk plane machines readmit {id12}.")
+
+
+def another_copy_words() -> str:
+    return ANOTHER_COPY_WORDS.replace("{id12}", _id12())
+
+
+def _stored_token() -> str | None:
+    """The machine token org.json holds now; None when none, or it cannot be read."""
+    try:
+        from . import org
+        doc = org.joined()
+    except Exception:                              # noqa: BLE001 - unknown: never claim a copy
+        return None
+    tok = doc.get("machine_token") if isinstance(doc, dict) else None
+    return str(tok) if tok else None
+
+
+#: Spec slice e, R6 (PROPOSED wording): the machine-removed words when a stored list's dates are known.
+REMOVED_WORDS = ("Your organisation's admin removed this machine, so it no longer reports. It keeps its "
+                 "last approved list until {date}; after that MCP calls are blocked here. Run mcpgawk "
+                 "org leave to stop trying.")
+#: Spec slice e, J5: the same refusal on the first report after `org join`.
+REJOIN_REMOVED_WORDS = ("Your organisation's admin removed this machine. Ask them to run mcpgawk plane "
+                        "machines readmit {id12}.")
+#: Spec slice e, T4 and T11 (PROPOSED wording).
+TOKEN_NOT_SAVED = "could not save the new token; the next report retries"
+JOINED_AS_NEW = ("This machine joined again as a new machine. Its old entry stays on your organisation's "
+                 "page until the admin removes it.")
+
+
+def _id12() -> str:
+    from . import org_report
+    return (org_report.current_install_id() or "")[:12] or "<machine id>"
+
+
+def refusal_words(code: str) -> str:
+    """The words for a refusal code, with this machine's id and, for a removal, its list's dates."""
+    if code == "machine-removed":
+        try:
+            from . import org_ticks
+            e = org_ticks.list_expiry()
+        except Exception:                          # noqa: BLE001 - say it without a date
+            e = None
+        # Past the grace the date is behind it: the standing words, whose "Protection here is
+        # unchanged" _true_state turns into what is blocked now.
+        if e and e.get("grace_ends") and e.get("state") != "past-grace":
+            from .org_ticks import _day
+            return REMOVED_WORDS.format(date=_day(e["grace_ends"]))
+    return _REFUSALS.get(code, "").replace("{id12}", _id12())
 
 
 def _state_path() -> Path:
@@ -147,7 +253,7 @@ def _date(value: Any) -> str:
 
 def send(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
     """Send one report if this machine has joined. Never raises. `result` is one of: not-joined,
-    off, too-soon, no-plane, sent, refused, failed.
+    off, too-soon, another-copy, no-plane, sent, refused, failed.
 
     First, on an organisation machine, mcpgawk's own hook still set up for another mode is set up
     for the organisation (FOUNDER 8 Dec 2026, plane run): the 15-minute watch, `org join`, `org
@@ -165,7 +271,7 @@ def send(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
     return out
 
 
-def _send(*, force: bool, now: float | None) -> dict[str, Any]:
+def _send(*, force: bool, now: float | None, again: bool = True) -> dict[str, Any]:
     now = time.time() if now is None else now
     try:
         if os.environ.get(OFF_ENV):
@@ -178,7 +284,7 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
             # into the ROOT-OWNED anchor. An unmanaged laptop still joins only when a person says so.
             key = managed_enrolment_key()
             if key:
-                org.join(key, via="device-management")
+                org.join(key, member=managed_member() or "", via="device-management")
                 chosen = org.joined()
         if chosen is None:
             return {"result": "not-joined"}
@@ -190,15 +296,17 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
         org_ticks.remember()
         report = org_report.build(tool_names=bool(chosen.get("tool_names")),
                                   hostname=bool(chosen.get("hostname")),
-                                  member=str(chosen.get("member") or ""),
+                                  member=member_label(chosen),
+                                  member_source=member_source(chosen),
                                   checks=org.sends_checks(chosen),
                                   # The first report after a plane learns them sends none.
                                   unchecked=(org.sends_unchecked(chosen)
                                              and plane_accepts("unchecked", st)))
         headers = {"Authorization": f"Bearer {chosen['key']}", "Content-Type": "application/json",
                    "User-Agent": "mcpgawk-org"}
-        if chosen.get("machine_token"):
-            headers["X-Gawk-Machine-Token"] = str(chosen["machine_token"])
+        shown = str(chosen["machine_token"]) if chosen.get("machine_token") else None
+        if shown:
+            headers["X-Gawk-Machine-Token"] = shown
         url = endpoint()
         # The time of the last report that reached the organisation survives a failed one: it is
         # tick d's "last true" (org_ticks). FOUNDER "yes" 7 Dec 2026.
@@ -218,9 +326,21 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
             return {"result": "failed"}
         code = reply.get("error") if isinstance(reply.get("error"), str) else ""
         if status == 200 and reply.get("ok") is True:
-            token = reply.get("machine_token")
-            if isinstance(token, str) and 32 <= len(token) <= 200 and not chosen.get("machine_token"):
-                org.remember(machine_token=token)
+            # `machine_token`: a plane enrolled or re-enrolled this machine (after `plane machines
+            # readmit`), ignoring any token shown, so it replaces whatever is stored. A hosted handler
+            # sends it on the first report only. `next_machine_token`: rotation (spec slice e, T1);
+            # stored only while org.json still holds the token this report showed (org.replace_token).
+            fresh = reply.get("machine_token")
+            nxt = reply.get("next_machine_token")
+            new = next((t for t in (fresh, nxt) if isinstance(t, str) and 32 <= len(t) <= 200), None)
+            if new and new != shown:
+                try:
+                    if new is fresh:
+                        org.remember(machine_token=new)
+                    else:
+                        org.replace_token(shown, new)
+                except Exception:                  # noqa: BLE001 - T4: the same token comes back next time
+                    st["token_note"] = TOKEN_NOT_SAVED
             band = reply.get("band") if isinstance(reply.get("band"), dict) else {}
             st.update(result="sent", last_sent=now,
                       band={"status": band.get("status") if band.get("status") in ("within", "near", "over") else "within",
@@ -230,6 +350,9 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
                       accepts=[a for a in ACCEPTS if isinstance(reply.get("accepts"), list)
                                and a in reply["accepts"]])
             out: dict[str, Any] = {"result": "sent"}
+            if not again:
+                st["joined_as_new"] = True
+                out["joined_as_new"] = True
             if "catalogue" in reply:
                 from .org_catalogue import take_catalogue
                 taken = take_catalogue(reply.get("catalogue"))
@@ -237,16 +360,67 @@ def _send(*, force: bool, now: float | None) -> dict[str, Any]:
                 out["catalogue"] = taken
             _save_state(st)
             return out
-        if status == 429:
+        if status == 409 and code == "token-superseded" and shown and _stored_token() == shown:
+            # The plane answers 409 to a token retired under 120 s ago, and cannot tell why. Only
+            # this machine can: had a send HERE rotated past the token shown (T6), org.json would no
+            # longer hold it. It still does, so another copy of this machine, with the same id and
+            # the same files, showed the newer token (T7/T9: a cloned disk image or a restored
+            # backup). Nothing changed on the plane; at 120 s it puts the row in conflict.
+            _save_state({**st, "result": "another-copy"})
+            return {"result": "another-copy"}
+        if status == 429 or (status == 409 and code == "token-superseded"):
+            # 409 (T6): another send on this machine rotated the token first; the next tick reads it.
             _save_state({**state(), "last_try": now})
             return {"result": "too-soon"}
-        if status in (401, 403) and code in _REFUSALS:
-            _save_state({**st, "result": "refused", "refusal": code})
+        if status == 401 and code == "machine-token" and not shown and again:
+            # Decision E4 (T11, J4): no token at all here, and the plane knows this install id with
+            # one. A new install id joins as a new machine; the old row still counts on the page.
+            from . import org_report as _report
+            _report.new_install_id()
+            return _send(force=True, now=now, again=False)
+        if status in (401, 402, 403) and code in _REFUSALS and (status == 402) == (code == "licence-lapsed"):
+            since = _date(reply.get("since")) if code == "licence-lapsed" else None
+            _save_state({**st, "result": "refused", "refusal": code,
+                         **({"refusal_since": since} if since else {})})
             return {"result": "refused", "refusal": code}
         _save_state({**st, "result": "failed"})
         return {"result": "failed"}
     except Exception:                              # noqa: BLE001 - the 15-minute check must go on
         return {"result": "failed"}
+
+
+#: The refusals that keep a NEW machine out (lapse spec C3, C25): a FROZEN plane, or one over its
+#: machine count for 42 days.
+ENROL_REFUSED = ("licence-lapsed", "band-full")
+
+
+def enrol_refused_words(code: str, st: dict[str, Any], cover: str | None = None) -> str:
+    """Lapse spec §d (PROPOSED), replacing band-full's "Protection here is unchanged", which misleads
+    on a managed laptop with no list: what is blocked here is said through hold.blocked_here, and
+    only when no list is stored here."""
+    since = _date(st.get("refusal_since"))
+    if code == "licence-lapsed":
+        # The machine is refused, not the licence (wording review I-2).
+        reason = (f"its mcpgawk licence has lapsed, and the organisation has refused new machines "
+                  f"since {since}" if since else "its mcpgawk licence has lapsed")
+    else:
+        reason = "the organisation already has more machines than its mcpgawk licence covers"
+    lead = f"This machine could not join your organisation: {reason}."
+    try:
+        from . import org_ticks
+        has_list = org_ticks.list_expiry() is not None
+    except Exception:                              # noqa: BLE001 - say the no-list case
+        has_list = False
+    if has_list:
+        return f"{lead} Protection here is unchanged; ask your admin."
+    from . import hold
+    no_list = "Until it joins it has no approved list"
+    blocked = hold.blocked_here(
+        f"{no_list}, so every call to an MCP server is blocked.", cover,
+        at="every call to an MCP server is blocked",
+        none=f"{no_list}; no call is blocked, because no guard hook is installed here (run `mcpgawk` to add it).",
+        other=f"{no_list}; mcpgawk cannot say here which calls are blocked.")
+    return f"{lead} {blocked} Ask your admin."
 
 
 def _no_list_words(cover: str | None) -> str:
@@ -285,8 +459,12 @@ def _true_state(said: str, cover: str | None) -> str:
 
 def _notice(*, always: bool, cover: str | None) -> str:
     st = state()
+    if st.get("result") == "refused" and st.get("refusal") in ENROL_REFUSED:
+        return enrol_refused_words(str(st.get("refusal")), st, cover)
     if st.get("result") == "refused":
-        return _REFUSALS.get(str(st.get("refusal")), "")
+        return refusal_words(str(st.get("refusal")))
+    if st.get("result") == "another-copy":
+        return another_copy_words()
     if st.get("result") == "failed":
         return ("The last report to your organisation could not be reached or was not accepted; "
                 "it will be tried again. Protection here is unchanged.") if always else ""
@@ -316,6 +494,10 @@ def _notice(*, always: bool, cover: str | None) -> str:
                      + (f"The list you already had (version {kept}) stays in use."
                         if isinstance(kept, int) and not isinstance(kept, bool) else
                         _no_list_words(cover)))
+    if always and st.get("joined_as_new"):
+        lines.append(JOINED_AS_NEW)
+    if always and st.get("token_note"):
+        lines.append(f"The last report went through, but this machine {st['token_note']}.")
     if st.get("expired") is True:
         lines.append("Your organisation's agreement is past its renewal date"
                      + (f" ({_date(st.get('renews_at'))})" if _date(st.get("renews_at")) else "")

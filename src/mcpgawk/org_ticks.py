@@ -416,10 +416,15 @@ def report_reached() -> dict[str, Any]:
         tick.update(state="never-sent", ok=False, detail="no report has been sent yet.",
                     fix="mcpgawk org send")
     elif st.get("result") == "refused":
+        # The short forms, with this machine's id put in: the token words (spec slice e, T7/T9 and
+        # E4) name `plane machines readmit <id12>`, and the raw table carried a literal {id12}.
         tick.update(state="refused", ok=False,
                     detail=org_send._REFUSALS.get(str(st.get("refusal")),
-                                                  "the last report was not accepted."),
+                                                  "the last report was not accepted.")
+                    .replace("{id12}", org_send._id12()),
                     fix=None)                      # the refusal's own words say what to do
+    elif st.get("result") == "another-copy":
+        tick.update(state="another-copy", ok=False, detail=org_send.another_copy_words(), fix=None)
     elif st.get("result") == "no-plane":
         tick.update(state="no-plane", ok=False, detail=org_send.NO_PLANE,
                     fix="your administrator sets it up with device management")

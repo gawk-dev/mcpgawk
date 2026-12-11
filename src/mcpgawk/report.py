@@ -214,9 +214,11 @@ def _status_text() -> tuple[Section, str, str]:
 def _hooks() -> tuple[Section, str, str]:
     from .status import hook_health_by_client
 
-    # Three values, as the report always carried: a hook set up for a personal machine on an
-    # organisation machine (guard.STALE) is "broken" here.
-    health = {k: ("broken" if v == "stale" else v) for k, v in hook_health_by_client().items()}
+    # A hook set up for a personal machine on an organisation machine (guard.STALE) is "broken"
+    # here; a machine-wide hook this account cannot run is "blocked" (every call refused), as in
+    # `status --json` (wording review 11 Dec, I-8).
+    health = {k: ("broken" if v == "stale" else v)
+              for k, v in hook_health_by_client().items()}
     if not health:
         return (Section("hooks", EMPTY, "no hook-capable agent is known to this build"),
                 "hooks.json", "{}")
@@ -225,11 +227,13 @@ def _hooks() -> tuple[Section, str, str]:
     # six agents found when the honest answer on a fresh machine is six known, none hooked.
     installed = sorted(k for k, v in health.items() if v == "ok")
     broken = sorted(k for k, v in health.items() if v == "broken")
-    absent = sorted(k for k, v in health.items() if v not in {"ok", "broken"})
+    blocked = sorted(k for k, v in health.items() if v == "blocked")
+    absent = sorted(k for k, v in health.items() if v not in {"ok", "broken", "blocked"})
     detail = (f"{len(installed)} hooked ({', '.join(installed) or 'none'})"
               f" · {len(broken)} broken ({', '.join(broken) or 'none'})"
-              f" · {len(absent)} not hooked, of {len(health)} client(s) this build can hook")
-    state = INCLUDED if installed or broken else EMPTY
+              + (f" · {len(blocked)} blocking every call ({', '.join(blocked)})" if blocked else "")
+              + f" · {len(absent)} not hooked, of {len(health)} client(s) this build can hook")
+    state = INCLUDED if installed or broken or blocked else EMPTY
     return (Section("hooks", state, detail),
             "hooks.json", json.dumps(health, indent=2, sort_keys=True))
 

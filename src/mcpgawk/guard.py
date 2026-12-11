@@ -167,6 +167,15 @@ _MISSING_PASS = (f"{MARKER} cannot run: its hook file is missing, so this MCP ca
                  "UNCHECKED. Fix: run mcpgawk guard install")
 _MISSING_BLOCK = (f"{MARKER} cannot run: its hook file is missing, so this MCP call is BLOCKED on "
                   "this locked or managed machine. Fix: run mcpgawk guard install")
+#: What the shell says when the interpreter itself cannot be started (exit 126 or 127): missing,
+#: or in a folder this account cannot open. Measured 2026-12-10: a machine-wide hook naming another
+#: account's Python printed only `/bin/sh: ...: Permission denied`. PROPOSED by Claude, NOT a
+#: founder decision. No quote, `$` or backtick: it sits in double quotes in a shell command.
+_CANNOT_START = (f"{MARKER} cannot run: this account cannot start the Python its hook names "
+                 "(missing, or in a folder this account cannot open), so this MCP call is BLOCKED. "
+                 "Fix: if you installed mcpgawk, run mcpgawk guard install; if your organisation "
+                 "placed this hook, ask your administrator to install mcpgawk where every account "
+                 "can run it (mcpgawk org managed-files --print says how)")
 
 
 def install_mode() -> str:
@@ -197,12 +206,24 @@ def _on_windows() -> bool:
     return os.name == "nt"
 
 
-def _join(argv: list[str], windows: bool | None = None) -> str:
+def _fallback(legacy: bool = False) -> str:
+    """The POSIX tail of a fail-closed command. Any failure ends in exit 2; when the shell could not
+    start the interpreter at all (126 cannot execute, 127 not found) our words are printed first,
+    so the person sees who to ask instead of a bare `Permission denied`. The hook's own exits (0,
+    2, and a crash's 1, whose traceback is already on stderr) print nothing more. `legacy`: the
+    tail written before 2026-12-10, still read as current (`stale_reason`)."""
+    if legacy:
+        return " || exit 2"
+    return f' || {{ case $? in 126|127) echo "{_CANNOT_START}" >&2;; esac; exit 2; }}'
+
+
+def _join(argv: list[str], windows: bool | None = None, *, legacy: bool = False) -> str:
     """argv as ONE shell-form command: every free-text element in double quotes. None of them holds
     a double quote, `$` or backtick, so sh, PowerShell and cmd read it alike.
 
-    INTERPRETER MISSING on a locked, organisation or undecidable machine: `|| exit 2` turns the
-    shell's 127 (and a crash's 1) into the deny every agent reads, and leaves 0 and 2 as they are.
+    INTERPRETER MISSING on a locked, organisation or undecidable machine: the `||` tail
+    (`_fallback`) turns the shell's 126/127 (and a crash's 1) into the deny every agent reads, and
+    leaves 0 and 2 as they are; for 126/127 it prints `_CANNOT_START` first.
     For EVERY agent, Claude Code and Cursor included: their own knob (onFailure / failClosed) stays,
     but a Claude Code older than 2.1.295 ignores onFailure, so the exit code is the floor. POSIX
     shells only: Windows PowerShell 5.1 has no `||`, so it is not written there."""
@@ -210,13 +231,13 @@ def _join(argv: list[str], windows: bool | None = None) -> str:
     win = _on_windows() if windows is None else windows
     closed_by_exit = code == "2" and not win
     return (f'"{interpreter}" {e_flag} {s_flag} {c_flag} "{boot}" "{script}" {fmt_flag} {fmt} {code} '
-            f'"{msg}"{" || exit 2" if closed_by_exit else ""}  # {MARKER}')
+            f'"{msg}"{_fallback(legacy) if closed_by_exit else ""}  # {MARKER}')
 
 
 def build_command(fmt: str, interpreter: str, script: str, mode: str,
-                  windows: bool | None = None) -> str:
+                  windows: bool | None = None, *, legacy: bool = False) -> str:
     """The shell-form command string, and the canonical text of an exec-form entry."""
-    return _join(build_argv(fmt, interpreter, script, mode), windows)
+    return _join(build_argv(fmt, interpreter, script, mode), windows, legacy=legacy)
 
 
 def knobs_for(fmt: str, mode: str) -> dict[str, Any]:
@@ -305,17 +326,24 @@ def _a(word: str) -> str:
 
 
 def stale_reason(settings: Any, fmt: str, mode: str | None = None,
-                 windows: bool | None = None) -> str | None:
+                 windows: bool | None = None, *, legacy_ok: bool = True) -> str | None:
     """Why OUR entries in this loaded config are not what `guard install` writes for this machine
     NOW (launcher form, `-E`, the mode's exit code and knob), or None. Same interpreter and script
-    as configured: where they point is `_still_runs`'s question, not this one."""
+    as configured: where they point is `_still_runs`'s question, not this one.
+
+    `legacy_ok` (every reader of health): the bare `|| exit 2` tail written before 2026-12-10 is
+    still current. It blocks exactly as the new tail does, only without our words when the
+    interpreter cannot start, so calling it BROKEN would tell a protected person that nothing is
+    blocked. The installers pass False, so the next `mcpgawk` run rewrites it in place."""
     mode = install_mode() if mode is None else mode
     for entry in _our_entries(settings):
         cmd = _entry_command(entry) or ""
         m = _HOOK_CMD.match(cmd)
         if m is None:
             return "has a command mcpgawk does not write"
-        if cmd != build_command(fmt, m.group(1), m.group(2), mode, windows):
+        if cmd != build_command(fmt, m.group(1), m.group(2), mode, windows) and not (
+                legacy_ok and cmd == build_command(fmt, m.group(1), m.group(2), mode, windows,
+                                                   legacy=True)):
             return (f"is not the command mcpgawk writes for {_a(mode)} machine (an older form, or "
                     f"written before this machine's mode changed)")
         # The form is judged as WRITTEN (review 2026-11-23): exec form is right for Claude Code on
@@ -333,7 +361,8 @@ def stale_reason(settings: Any, fmt: str, mode: str | None = None,
 
 
 def _stale(settings: Any, fmt: str) -> bool:
-    return stale_reason(settings, fmt) is not None
+    """For the installers: a pre-2026-12-10 tail counts as stale, so it is rewritten in place."""
+    return stale_reason(settings, fmt, legacy_ok=False) is not None
 
 
 def _load_settings(path: Path) -> dict[str, Any]:
@@ -422,11 +451,26 @@ _HOOK_CMD = re.compile(r'^"([^"]+)" (?:-[EI] (?:-s )?-c "[^"]*" )?"([^"]+)"')
 
 
 def _still_runs(command: str) -> bool:
-    """True if the hook command's interpreter AND script both still exist on disk."""
+    """True if the hook command's interpreter AND script both still exist on disk. Never raises: a
+    path in a folder this account cannot open (another account's home, 2026-12-10) is not there for
+    this account, and Path.is_file raises PermissionError for it."""
     m = _HOOK_CMD.match(command)
     if m is None:
         return False
-    return Path(m.group(1)).is_file() and Path(m.group(2)).is_file()
+    try:
+        return Path(m.group(1)).is_file() and Path(m.group(2)).is_file()
+    except OSError:
+        return False
+
+
+def _runs_here(command: str) -> bool:
+    """`_still_runs`, and THIS account may run the interpreter and read the script."""
+    m = _HOOK_CMD.match(command)
+    if m is None or not _still_runs(command):
+        return False
+    from . import hook_access
+    return (hook_access.this_account_problem(m.group(1), executable=True) is None
+            and hook_access.this_account_problem(m.group(2), executable=False) is None)
 
 
 def _pretooluse_groups(settings: dict[str, Any]) -> list[dict[str, Any]]:
@@ -454,6 +498,8 @@ def install(path: Path | None = None, *, python: str | None = None) -> str:
     # As install_for: the organisation's managed hook already covers Claude Code (S6).
     if path is None and not already and managed_hook_covers_claude():
         return f"mcpgawk guard: {MANAGED_COVERS}."
+    if path is None and not already and managed_hook_unrunnable("claude"):
+        return f"mcpgawk guard: Claude Code: {BLOCKED_HOOK_WORDS}. {BLOCKED_HOOK_FIX}."
     # A WORKING hook is never re-pointed by whoever happened to run this. The scan arms
     # protection on every run, so a run from a throwaway venv (pipx run, CI, a scratch env)
     # used to aim the hook at an interpreter that dies with that venv — protection that looks
@@ -1110,7 +1156,7 @@ def managed_hook_covers_claude() -> bool:
         managed = managed_policy.our_hook_commands()
     except Exception:                              # noqa: BLE001
         return False
-    return bool(managed) and all(_still_runs(c) for c in managed)
+    return bool(managed) and all(_runs_here(c) for c in managed)
 
 
 #: What an install says when the organisation's hook already covers Claude Code.
@@ -1128,7 +1174,7 @@ def managed_hook_covers_codex() -> bool:
         managed = managed_policy.codex_our_hook_commands()
     except Exception:                              # noqa: BLE001
         return False
-    return bool(managed) and all(_still_runs(c) for c in managed)
+    return bool(managed) and all(_runs_here(c) for c in managed)
 
 
 def managed_hook_covers(fmt: str) -> bool:
@@ -1138,6 +1184,54 @@ def managed_hook_covers(fmt: str) -> bool:
     if fmt == "codex":
         return managed_hook_covers_codex()
     return False
+
+
+#: A machine-wide (managed) hook of ours is configured for this agent and THIS account cannot run
+#: it: the agent runs it, it fails, and fail-closed turns that into a deny. Every matched call is
+#: BLOCKED, whatever the user's own hook says. Measured 2026-12-10 (a Mac mini's second account).
+#: Not "ok" (nothing is checked), not "broken" (calls are not going through unchecked), not
+#: "absent" (a hook is there and acting on every call).
+BLOCKED = "blocked"
+#: Said wherever BLOCKED is (status, the scan's nudge, an install). PROPOSED by Claude, NOT founder
+#: decisions (2026-12-10).
+BLOCKED_HOOK_WORDS = ("a machine-wide guard hook is here that this account cannot run, so every "
+                      "MCP call is BLOCKED")
+BLOCKED_HOOK_FIX = ("Ask whoever manages this machine to install mcpgawk where every account can "
+                    "run it, then place the file again (mcpgawk org managed-files --print says how)")
+
+
+#: The fail-closed exit code in a command we write: `--format FMT 2 "message"` (build_argv).
+_CLOSED_ARGV = re.compile(r' --format \S+ 2 "')
+
+
+def managed_hook_unrunnable(fmt: str) -> tuple[str, str] | None:
+    """(where the managed entry sits, why this account cannot run it) for the first of OUR managed
+    hook entries for this agent format that this account cannot run; None when every one runs or
+    there is none. Never raises. An entry whose command mcpgawk does not write is not judged."""
+    from . import hook_access
+    try:
+        from . import managed_policy
+        if fmt == "claude":
+            found = [(w, cmds) for w, cmds in managed_policy._our_hooks_by_source() if cmds]
+        elif fmt == "codex":
+            found = [(w, cmds) for w, cmds, pinned in managed_policy._codex_hooks_by_source()
+                     if cmds and pinned]
+        else:
+            return None
+        for where, cmds in found:
+            for c in cmds:
+                m = _HOOK_CMD.match(c)
+                # Only a fail-closed entry (exit code 2 in its argv) turns "cannot run" into a
+                # deny; one written for a personal machine lets the call through unchecked.
+                if m is None or not _CLOSED_ARGV.search(c):
+                    continue
+                why = (hook_access.this_account_problem(m.group(1), executable=True)
+                       or hook_access.this_account_problem(m.group(2), executable=False))
+                if why:
+                    return where, why
+    except Exception:                              # noqa: BLE001 - cannot tell is not blocked
+        return None
+    return None
 
 
 #: What an install says when the organisation's hook already covers Codex.
@@ -1189,6 +1283,9 @@ def hook_health_for(adapter) -> str:
     # be disabled from the user hook browser", learn.chatgpt.com/docs/hooks, read 7 Dec 2026).
     if managed_hook_covers(adapter.fmt):
         return "ok"
+    # ...and a managed entry this account cannot run blocks every call, whatever is below.
+    if managed_hook_unrunnable(adapter.fmt):
+        return BLOCKED
     cmds = configured_commands(adapter)
     if not cmds:
         return "absent"
@@ -1232,8 +1329,9 @@ def _short_timeouts(adapter) -> list:
     return found
 
 
-def stale_problem_for(adapter) -> str | None:
-    """Why this agent's hook, which still runs, is not what this machine's mode needs; or None."""
+def stale_problem_for(adapter, *, strict: bool = False) -> str | None:
+    """Why this agent's hook, which still runs, is not what this machine's mode needs; or None.
+    `strict` (the installers): the pre-2026-12-10 tail counts too (`stale_reason`'s legacy_ok)."""
     try:
         if adapter.fmt == "kimi":
             if not adapter.config.is_file():
@@ -1241,7 +1339,7 @@ def stale_problem_for(adapter) -> str | None:
             cfg: Any = [{"command": c} for c in configured_commands(adapter)]
         else:
             cfg = _load_settings(adapter.config)
-        why = stale_reason(cfg, adapter.fmt)
+        why = stale_reason(cfg, adapter.fmt, legacy_ok=not strict)
     except Exception:                              # noqa: BLE001 - never invent a problem
         return None
     return (f"{adapter.label}'s guard hook {why}. `mcpgawk guard install` rewrites it."
@@ -1282,6 +1380,10 @@ def install_for(adapter, *, python: str | None = None, keep_form: bool = False) 
     # command for an event, Codex can run it twice" (learn.chatgpt.com/docs/hooks, read 7 Dec 2026).
     if adapter.fmt == "codex" and not is_installed_for(adapter) and managed_hook_covers_codex():
         return f"  {MANAGED_COVERS_CODEX}"
+    # A managed entry this account cannot run blocks every call whatever is added here, and once
+    # the administrator fixes it a user-level hook beside it would run the guard twice (above).
+    if not is_installed_for(adapter) and managed_hook_unrunnable(adapter.fmt):
+        return f"  {adapter.label}: {BLOCKED_HOOK_WORDS}. {BLOCKED_HOOK_FIX}."
     if is_installed_for(adapter) and python is None:
         if adapter.fmt == "kimi":
             cmds = [c for c in re.findall(r"command\s*=\s*'([^']*)'",
@@ -1289,7 +1391,7 @@ def install_for(adapter, *, python: str | None = None, keep_form: bool = False) 
         else:
             cmds = _our_commands(_load_settings(adapter.config))
         if cmds and all(_still_runs(c) for c in cmds) and not _short_timeouts(adapter):
-            if not stale_problem_for(adapter):
+            if not stale_problem_for(adapter, strict=True):
                 return (f"  {adapter.label}: already protected — hook left where it is "
                         f"({adapter.config})")
             # Runs, but its launcher or knob is not this mode's: rewrite it IN PLACE, each entry

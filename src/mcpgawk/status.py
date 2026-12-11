@@ -22,6 +22,8 @@ from collections.abc import Iterable
 from typing import Any
 
 from .outcome import BLOCKED, outcome_word  # noqa: F401 - the one source of the outcome word
+# A managed hook this account cannot run (guard.BLOCKED): one place for its words.
+from .guard import BLOCKED_HOOK_FIX, BLOCKED_HOOK_WORDS  # noqa: F401
 
 
 def connector_words(n: int) -> str:
@@ -103,6 +105,28 @@ def account_connectors(home=None, exclude=None) -> dict[str, int]:
     return {"claude-code": n} if n else {}
 
 
+def undeclared_servers(home=None, exclude=None) -> dict[str, int]:
+    """{client: count} of servers Claude Code knows by name that are NOT claude.ai connectors and
+    that no config file mcpgawk reads here declares (discover.NOT_DECLARED_HERE). They were counted
+    as connectors until 2026-12-10 (claude-artifacts, a second macOS account), which put the row on
+    the connectors-only words. The hook holds a call to one as a server it has no record of."""
+    from .discover import NOT_DECLARED_HERE, detect_unscannable
+    n = sum(1 for f in detect_unscannable(home, exclude=exclude) if f.get("kind") == NOT_DECLARED_HERE)
+    return {"claude-code": n} if n else {}
+
+
+def known_names(entries: dict | None) -> set[str]:
+    """Every name a configured server goes by (cli._known_names without the skipped list): the scan
+    and the panel exclude these from the unscannable list, and status excluded only the keys."""
+    names: set[str] = set()
+    for n, e in (entries or {}).items():
+        names.add(str(n))
+        if isinstance(e, dict):
+            names.update(str(v) for v in (e.get("_names") or {}).values())
+            names.update(str(a) for a in (e.get("_aliases") or ()))
+    return names
+
+
 def hook_health_by_client() -> dict[str, str]:
     """{client id: "absent"|"broken"|"ok"} — asked of EACH agent's own config.
 
@@ -135,6 +159,7 @@ def hook_health_by_client() -> dict[str, str]:
 
 
 def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors: int,
+             others: int = 0,
              approved: int, by_name: int = 0, error: str | None = None,
              copy: str | None = None, org_untrusted: str | None = None, no_key: bool = False,
              builtins: bool = False) -> str:
@@ -187,12 +212,37 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
     no_key = bool(no_key) and mode == "locked"
     if no_key:
         from .approval_lock import NO_KEY_WORDS
-    if servers == 0 and connectors and no_key:
-        return ("hook running; a call to a claude.ai connector is blocked; this machine is locked "
-                "and " + NO_KEY_WORDS + named)
+    # LOCKED, NO SERVER COUNTED, CONNECTORS NAMED (Mac mini second account, 2026-12-10): the row
+    # said "a call to a claude.ai connector is blocked until you allow that connector by name",
+    # while the guard refused claude-artifacts, a local server, with LOCKED_REFUSAL. Locked, the
+    # hook has ONE rule for every name (guard_hook._decide: `strict_refuse` before any connector
+    # branch): no approval signed with the approval passphrase = refused. The connector rule
+    # (NOT_APPROVED_PERSON["connector"]) fires only unlocked, and only for a `claude_ai_` name;
+    # and the connector count can name servers that are not claude.ai connectors at all (Claude
+    # Code's needs-auth cache, discover.detect_unscannable), so the row may not lean on it here.
+    locked_held = ("this machine is locked, so a call to any MCP server or claude.ai connector "
+                   "that has no approval signed with the approval passphrase is blocked"
+                   + (" (Claude Desktop's own tools are not)" if builtins else ""))
+    if mode == "locked" and servers == 0 and (connectors or others):
+        if no_key:
+            return "hook running; " + locked_held + "; " + NO_KEY_WORDS + named
+        return ("hook running; " + locked_held + " until the person at this machine reviews it "
+                "and approves it in their own terminal" + named)
     if servers == 0 and connectors:
+        # Unlocked (personal): a `claude_ai_` name is held until allowed by name; any other name
+        # mcpgawk has no record of is held as "unseen" (guard_hook._decide, class G).
         return ("hook running; a call to a claude.ai connector is blocked until you allow that "
-                "connector by name in your own terminal (its tools are then not checked)" + named)
+                "connector by name in your own terminal (its tools are then not checked); a call "
+                "to any other MCP server is blocked"
+                + (" (Claude Desktop's own tools are not)" if builtins else "")
+                + " until you run `mcpgawk` in your own terminal to scan your servers and approve "
+                "them" + named)
+    if servers == 0 and others:
+        # Names Claude Code knows that no config file here declares and that are not claude.ai
+        # connectors (status.undeclared_servers): the hook has no record of them (class G, unseen).
+        return (f"hook running; mcpgawk has no record of {_num(others)} MCP server(s) this agent "
+                "knows by name (no config file mcpgawk reads here declares them), so a call to one "
+                "is blocked" + (" (Claude Desktop's own tools are not)" if builtins else "") + named)
     if servers == 0:
         return "hook running; no MCP server is configured for this agent yet" + named
     if approved == 0:
@@ -212,7 +262,7 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
 
 
 def hook_words(client: str, *, servers: int, connectors: int, facts: dict,
-               approved: int | None = None) -> str:
+               approved: int | None = None, others: int = 0) -> str:
     """What a running guard hook does with ONE agent's MCP calls: `on_words`, fed from
     `runtime_facts`. `mcpgawk status` and the panel's Agents tab both call THIS (release walk W5:
     the tab built its own arguments, passed no connectors, and threw the words away whenever a
@@ -221,7 +271,7 @@ def hook_words(client: str, *, servers: int, connectors: int, facts: dict,
     facts = facts if isinstance(facts, dict) else {}
     usable = facts.get("usable_total")
     return on_words(mode=facts.get("machine_mode"), mode_why=facts.get("machine_mode_why"),
-                    servers=servers, connectors=connectors,
+                    servers=servers, connectors=connectors, others=others,
                     approved=(approved or 0) if usable is None else usable,
                     by_name=facts.get("name_only_total") or 0, error=facts.get("facts_error"),
                     copy=facts.get("copy_problem"), org_untrusted=facts.get("org_untrusted"),
@@ -314,17 +364,21 @@ def hook_cover(hook_health: dict[str, str] | None,
     if not hook_health:
         return "some"
     # A hook set up for a personal machine (guard.STALE) runs and checks: cover, never "none".
-    on = {c for c, h in hook_health.items() if h in ("ok", "stale")}
+    # ...and so does one that blocks every call (guard.BLOCKED): a hook is there and acting.
+    on = {c for c, h in hook_health.items() if h in ("ok", "stale", "blocked")}
     if not on:
         return "none"
     if agents is None:
         return "some"
     present = set(agents)
+    # A hook that blocks every call (guard.BLOCKED) is not "all checked": "some" claims neither,
+    # and the words about a changed server say BLOCKED through hold.cover_here.
+    blocked = {c for c, h in hook_health.items() if h == "blocked"}
     if not present:
-        return "all"
+        return "some" if blocked else "all"
     if not present & on:
         return "none"
-    return "all" if present <= on else "some"
+    return "all" if present <= on and not present & blocked else "some"
 
 
 def hold_cover(hook_health: dict[str, str] | None,
@@ -401,6 +455,11 @@ def log_activity() -> dict:
 #: How status names a Claude Code hook that is the organisation's managed one (plan S6).
 #: FOUNDER "go" 7 Dec 2026 (0.1.98 changelog and its new words).
 MANAGED_HOOK_WORDS = "your organisation's managed hook"
+#: A managed hook this account cannot run (guard.BLOCKED). PROPOSED by Claude, NOT founder
+#: decisions (2026-12-10).
+MANAGED_UNREADABLE_WORDS = ("a machine-wide settings file is here that this account cannot read; "
+                            "Claude Code cannot load it either, so it does not apply to this "
+                            "account. Ask whoever manages this machine")
 
 
 def managed_hook_where() -> str | None:
@@ -453,12 +512,14 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            appeared: dict | None = None, appeared_since: str | None = None,
            appeared_states: dict | None = None, appeared_error: str | None = None,
            hook_problems: dict | None = None, connectors: dict | None = None,
+           undeclared: dict | None = None,
            machine_mode: str | None = None, machine_mode_why: str | None = None,
            name_only_total: int = 0, usable_total: int | None = None,
            facts_error: str | None = None, copy_problem: str | None = None,
            org_untrusted: str | None = None, no_key: bool = False,
            gateway: dict | None = None, monitor: dict | None = None,
-           managed_hook: str | None = None, managed_hooks: dict | None = None) -> str:
+           managed_hook: str | None = None, managed_hooks: dict | None = None,
+           managed_unreadable: list | None = None) -> str:
     """The whole picture, ordered by what the reader must act on.
 
     `behaviour_tools is None` means "no profile" — distinct from 0, which would mean a profile that
@@ -497,13 +558,18 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         if gs.hook and gs.running != CANNOT_TELL:
             out.append(f"      {gs.hook}")
         if gs.offers_subscription:
-            # FOUNDER "yes" 8 Dec 2026 (lapse words).
+            # FOUNDER "yes" 8 Dec 2026 (lapse words); the link is PROPOSED (one destination, 11 Dec).
+            _by = gs.renew_by
+            from .liveness import RENEW_URL, SUBSCRIBE_URL
+            _url = RENEW_URL if gs.lapse == "lapsed" else SUBSCRIBE_URL
             out.append("      " + ("Renew" if gs.lapse == "lapsed" else "Subscribe")
-                       + " at https://mcp.gawk.dev/pricing.html to use the paid features again.")
+                       + (f" at {_url} before {_by} to keep the paid features." if _by else
+                          f" at {_url} to use the paid features again."))
 
     connectors = {c: n for c, n in (connectors or {}).items() if isinstance(n, int) and n > 0}
-    if connectors and not agents_error:
-        agents = {**{c: 0 for c in connectors}, **agents}
+    undeclared = {c: n for c, n in (undeclared or {}).items() if isinstance(n, int) and n > 0}
+    if (connectors or undeclared) and not agents_error:
+        agents = {**{c: 0 for c in (*connectors, *undeclared)}, **agents}
     if not agents:
         if agents_error:
             out.append(f"      Agent discovery FAILED ({agents_error}) — whether anything on this")
@@ -528,6 +594,7 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
             # row claiming "checked" with nothing approved; its replacement, "seen and logged, not
             # checked", became false when class G made the hook hold those calls.
             words = hook_words(client, servers=count, connectors=connectors.get(client, 0),
+                               others=undeclared.get(client, 0),
                                approved=baseline_total,
                                facts={"machine_mode": machine_mode,
                                       "machine_mode_why": machine_mode_why,
@@ -536,6 +603,13 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                                       "facts_error": facts_error, "copy_problem": copy_problem,
                                       "org_untrusted": org_untrusted, "no_key": no_key})
             out.append(f"      {name:<{width}}  ON   {words}")
+        elif client in HOOK_CAPABLE and health == "blocked":
+            # A machine-wide (managed) guard hook this account cannot run (Mac mini, 2026-12-10):
+            # the agent runs it, it fails, and fail-closed denies the call. Never "not installed",
+            # never "unchecked": every call is BLOCKED. PROPOSED by Claude, NOT a founder decision.
+            why = (hook_problems or {}).get(f"{client}:blocked") or ""
+            out.append(f"      {name:<{width}}  BLOCKED  {BLOCKED_HOOK_WORDS}"
+                       + (f" ({why})" if why else "") + f". {BLOCKED_HOOK_FIX}")
         elif client in HOOK_CAPABLE and (health == "stale" or (
                 health == "broken" and (hook_problems or {}).get(f"{client}:stale"))):
             # Runs and checks, but its fail-closed setting or launcher is not what this machine's
@@ -564,6 +638,10 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                        f"without a check")
         if connectors.get(client):
             out.append(f"      {'':<{width}}  {connector_words(connectors[client])}")
+    for unreadable in managed_unreadable or []:
+        # Claude Code runs as this account, so it cannot load the file either: never BLOCKED on
+        # its account, and the account's own hook (above) is what runs.
+        out.append(f"      ! {MANAGED_UNREADABLE_WORDS}: {unreadable}")
     # EACH AGENT'S OWN HOOK FILE, and only where that agent has one. One path — Claude Code's
     # settings.json — was printed whenever ANY agent had a hook, so a Cursor-only machine read
     # "hook: ~/.claude/settings.json", a file that did not exist (e2e, 2026-10-05). A bare Path is
@@ -574,6 +652,10 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         managed_where = _managed_by_client(managed_hook, managed_hooks).get(client)
         if managed_where and hook_health[client] == "ok":
             out.append(f"      {_label(client)} hook: {MANAGED_HOOK_WORDS}, {managed_where}")
+        elif hook_health[client] == "blocked":
+            where = (hook_problems or {}).get(f"{client}:blocked-where")
+            if where:
+                out.append(f"      {_label(client)} hook: {MANAGED_HOOK_WORDS}, {where}")
         elif hook_health[client] != "absent" and paths.get(client):
             out.append(f"      {_label(client)} hook: {paths[client]}")
 
@@ -965,6 +1047,10 @@ def collect() -> dict:
         from . import guard as _guard
         from .agents import ADAPTERS as _ADAPTERS
         for _k, _a in _ADAPTERS.items():
+            if hook_health.get(_k) == _guard.BLOCKED:
+                _blk = _guard.managed_hook_unrunnable(_a.fmt)
+                if _blk:
+                    hook_problems[f"{_k}:blocked-where"], hook_problems[f"{_k}:blocked"] = _blk
             if hook_health.get(_k) in ("broken", "stale"):
                 _why = _guard.hook_problem_for(_a)
                 if _why:
@@ -978,12 +1064,22 @@ def collect() -> dict:
     except Exception:                              # noqa: BLE001
         hook_problems = {}
     try:
-        connectors = account_connectors(exclude={str(k) for k in (entries or {})}) if not agents_error else {}
+        connectors = account_connectors(exclude=known_names(entries)) if not agents_error else {}
     except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
         connectors = {}
+    try:
+        undeclared = undeclared_servers(exclude=known_names(entries)) if not agents_error else {}
+    except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
+        undeclared = {}
+    try:
+        from . import managed_policy as _mp
+        managed_unreadable = _mp.unreadable_files()
+    except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
+        managed_unreadable = []
     return dict(hook_health=hook_health, hook_problems=hook_problems, guard_path=guard_path,
-                managed_hook=managed_hook, managed_hooks=managed_hooks, agents=agents,
-                connectors=connectors,
+                managed_hook=managed_hook, managed_hooks=managed_hooks,
+                managed_unreadable=managed_unreadable, agents=agents,
+                connectors=connectors, undeclared=undeclared,
                   agents_error=agents_error,
                   baseline_total=baseline_total, baseline_words=baseline_words,
                   pending=pending, pending_keys=pending_keys, pending_queued=pending_queued,
@@ -1097,6 +1193,10 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
         # on an organisation machine (guard.STALE) is "broken" here, as it was before 8 Dec 2026.
         if hook == "stale":
             hook = "broken"
+        # A managed hook this account cannot run (guard.BLOCKED) refuses every call: "blocked", as
+        # the text says (wording review 11 Dec, I-8: "broken" read as checking nothing). The
+        # additive `hook_blocks_all` stays true for readers that predate the value.
+        blocks_all = hook == "blocked"
         if hook is None:
             hook = "off" if client in capable else "unsupported"
         # Additive (S6): the file the hook that covers this agent lives in, and whose it is: the
@@ -1106,12 +1206,16 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
         # decision).
         if managed_by.get(client) and hook == "ok":
             hook_file, hook_from = managed_by[client], "managed"
+        elif blocks_all:
+            hook_file = (collected.get("hook_problems") or {}).get(f"{client}:blocked-where")
+            hook_from = "managed"
         elif hook not in ("off", "absent", "unsupported") and paths.get(client):
             hook_file, hook_from = str(paths[client]), "user"
         else:
             hook_file, hook_from = None, None
         agents_rows.append({"client": client, "label": _label(client), "servers": int(n),
-                            "hook": hook, "hook_file": hook_file, "hook_from": hook_from})
+                            "hook": hook, "hook_file": hook_file, "hook_from": hook_from,
+                            "hook_blocks_all": blocks_all})
 
     out: dict = {
         "schema": STATUS_SCHEMA,
@@ -1137,6 +1241,10 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
         "behavioural_unavailable": collected.get("behavioural_unavailable"),
         "enforce_available": bool(collected.get("enforce_available")),
         "unprotected": collected.get("unprotected"),
+        # Additive (wording review 11 Dec): "lapsed" above with a date here is the founder's
+        # "renewal due" (everything keeps working until that date); with none, it has lapsed.
+        "licence_renew_by": ((collected.get("gateway") or {}).get("renew_by")
+                             if isinstance(collected.get("gateway"), dict) else None),
         "monitor_open": collected.get("monitor_open"),
         "last_activity": collected.get("last_activity"),
         "errors": {k: v for k, v in (("agents", collected.get("agents_error")),

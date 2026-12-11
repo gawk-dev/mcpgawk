@@ -70,11 +70,30 @@ def licence_lapse() -> tuple[str | None, str | None]:
     try:
         if importlib.util.find_spec("gawk_platform") is None:
             return None, None
-        from gawk_platform.cli import ENDED, GRACE, LAPSED, license_state
-        state, _ = license_state()
-        return (state if state in (GRACE, ENDED, LAPSED) else None), None
+        from gawk_platform.cli import ENDED, GRACE, LAPSED, laptop_dated_lapse, laptop_licence, license_state
+        state, check = license_state()
+        if state in (GRACE, ENDED, LAPSED):
+            return state, None
+        # A paid key Lemon Squeezy could not be asked about for 7 days after its last valid answer
+        # counts as lapsed (spec-licence-lapse-degradation C20), as the gateway's audit rows say.
+        return ("lapsed" if laptop_dated_lapse(laptop_licence(check=check)) else None), None
     except Exception as exc:                       # noqa: BLE001 - recorded, not swallowed
         return None, f"{type(exc).__name__}: {exc}"
+
+
+def licence_renew_by() -> str | None:
+    """The refusal date (ISO) of a paid licence that has lapsed but is still inside its renewal
+    window (spec-licence-lapse-degradation-2026-12-10, RENEW_DUE): until then nothing paid is off,
+    so a line saying "to use the paid features again" would be false. None otherwise, and on any
+    error (the caller then says what it said before)."""
+    import importlib.util
+    try:
+        if importlib.util.find_spec("gawk_platform") is None:
+            return None
+        from gawk_platform.cli import laptop_renew_by
+        return laptop_renew_by()
+    except Exception:                               # noqa: BLE001 - the older line is said instead
+        return None
 
 
 def gateway_facts(runs_db: str | None = None) -> dict[str, Any]:
@@ -83,6 +102,8 @@ def gateway_facts(runs_db: str | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"live": None, "unprotected": None}
     lapse, lic_err = licence_lapse()
     out["unprotected"] = lapse
+    if lapse == "lapsed":
+        out["renew_by"] = licence_renew_by()
     if lic_err:
         out["licence_error"] = lic_err
     run, err = live_run("enforce", runs_db)
@@ -129,7 +150,8 @@ def monitor_word(mon: dict[str, Any] | None) -> MonitorWord:
 
 # ----------------------------------------------------------------------------------- the gateway
 
-#: FOUNDER "yes" 8 Dec 2026 (lapse words): every user-facing string changed here.
+#: FOUNDER "yes" 8 Dec 2026 (lapse words): every user-facing string changed here. The renewal-due
+#: title and sentences (11 Dec 2026) are PROPOSED, in the founder's two names.
 #: The gateway's states. Two facts folded: is one running (yes / no / cannot tell) and what the
 #: licence lets a running one do (enforce / pass everything through / could not be checked).
 ENFORCING = "live and enforcing"
@@ -164,6 +186,9 @@ class GatewayState:
     body: str = ""        # the banner's sentence(s), plain text
     hook: str = ""        # what the guard hook still does; set when the licence has lapsed
     lapse: str | None = None   # "grace", "ended" or None
+    #: The refusal date (ISO) while a lapsed paid licence is still renew-due: until then nothing
+    #: paid is off (spec-licence-lapse-degradation, build step 5). None otherwise.
+    renew_by: str | None = None
     why: str = ""         # the error behind a "cannot tell" / "could not check"
 
     @property
@@ -175,7 +200,25 @@ class GatewayState:
         return self.lapse is not None
 
 
-def _ended_words(lapse: str) -> str:
+#: THE one renewal destination (wording review 11 Dec, I-3): the Lemon Squeezy checkout the site's
+#: /subscribe redirects to, one of the places the price may appear. "Renew" for a lapse,
+#: "Subscribe" only for someone who never paid.
+SUBSCRIBE_URL = "https://mcp.gawk.dev/subscribe"
+#: Where a PAID customer renews (FOUNDER 11 Dec: renewal continues the earlier subscription, never a
+#: new purchase). The site redirects it to the payment provider's customer portal, so it outlives a
+#: provider change.
+RENEW_URL = "https://mcp.gawk.dev/renew"
+
+
+def _due_title(renew_by: str) -> str:
+    """FOUNDER 11 Dec 2026: "renewal due" is always said with the date refusals start (the body
+    beside the title names it: "Everything keeps working until {renew_by}")."""
+    return "Licence renewal due"
+
+
+def _ended_words(lapse: str, renew_by: str | None = None) -> str:
+    if lapse == "lapsed" and renew_by:
+        return f"your licence renewal is due (everything keeps working until {renew_by})"
     if lapse == "lapsed":
         return "your licence has lapsed"
     return "your trial has ended" + ("" if lapse == "ended" else " (the grant is still valid)")
@@ -199,17 +242,22 @@ def gateway_state(gw: dict[str, Any] | None, hook: str | None = None) -> Gateway
     lapse = gw.get("unprotected") if gw.get("unprotected") in ("grace", "ended", "lapsed") else None
     lic_err = str(gw.get("licence_error") or "")
     runs_err = str(gw.get("runs_error") or "")
+    renew_by = gw.get("renew_by") if lapse == "lapsed" and isinstance(gw.get("renew_by"), str) else None
     hook_words = _HOOK_STILL.get(hook or "some", _HOOK_STILL["some"])
     if live:
         if lapse:
-            ended = _ended_words(lapse)
+            ended = _ended_words(lapse, renew_by)
+            # PROPOSED (wording review 11 Dec, I-7): while renewal is due the title says so, with
+            # the date, as the CLI does; "Licence lapsed" only once it has.
             return GatewayState(
                 ENFORCING, RUNNING,
                 "gateway running — allowlists enforced; " + ended,
-                "warn", False, ended[0].upper() + ended[1:],
-                "The gateway keeps checking every call against what you approved. No new servers "
-                f"can be added to it until you {_renew(lapse)}.",
-                hook_words, lapse)
+                "warn", False, _due_title(renew_by) if renew_by else ended[0].upper() + ended[1:],
+                "The gateway keeps checking every call against what you approved. "
+                + (f"Everything keeps working until {renew_by}; from then, no new servers can be "
+                   "added to it until you renew." if renew_by else
+                   f"No new servers can be added to it until you {_renew(lapse)}."),
+                hook_words, lapse, renew_by=renew_by)
         if lic_err:
             return GatewayState(
                 LIVE_UNCHECKED, RUNNING,
@@ -232,7 +280,7 @@ def gateway_state(gw: dict[str, Any] | None, hook: str | None = None) -> Gateway
         unread = False
     if runs_err:
         if lapse:
-            ended = _ended_words(lapse)
+            ended = _ended_words(lapse, renew_by)
             body += (f". {ended[0].upper()}{ended[1:]}: a gateway, if one is up, keeps checking "
                      "calls against what you approved")
         if lic_err:
@@ -244,15 +292,22 @@ def gateway_state(gw: dict[str, Any] | None, hook: str | None = None) -> Gateway
             "warn", False, "Cannot tell whether a gateway is running", body,
             lapse=lapse, why=runs_err)
     if lapse:
+        # "nothing narrows what an agent may call" is about the gateway being off, true in every
+        # licence state, so it stays beside the licence words (wording review I-7).
         return GatewayState(
             OFF_LAPSED, NOT_RUNNING,
-            "gateway not running — " + _ended_words(lapse)
+            "gateway not running — " + _ended_words(lapse, renew_by)
             + "; nothing narrows what an agent may call",
-            "warn", False, "Licence lapsed" if lapse == "lapsed" else "Trial ended",
-            _ended_words(lapse) + ", and no gateway is running on this machine. A gateway started "
-            "now checks calls against what you approved, but takes no new servers until you "
-            + _renew(lapse) + ".",
-            hook_words, lapse)
+            "warn", False,
+            _due_title(renew_by) if renew_by else
+            ("Licence lapsed" if lapse == "lapsed" else "Trial ended"),
+            ("No gateway is running on this machine. A gateway started now checks calls against "
+             f"what you approved. Everything keeps working until {renew_by}; from then, it takes "
+             "no new servers until you renew." if renew_by else
+             _ended_words(lapse) + ", and no gateway is running on this machine. A gateway "
+             "started now checks calls against what you approved, but takes no new servers until "
+             "you " + _renew(lapse) + "."),
+            hook_words, lapse, renew_by=renew_by)
     if lic_err:
         return GatewayState(
             OFF, NOT_RUNNING, "gateway not running — nothing narrows what an agent may call",

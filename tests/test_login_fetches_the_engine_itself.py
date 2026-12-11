@@ -209,13 +209,13 @@ def test_login_without_a_key_on_a_free_install_names_the_key_as_the_one_missing_
     monkeypatch.setitem(sys.modules, "gawk_platform.cli", None)
     rc = cli.main(["login"])
     err = capsys.readouterr().err
-    assert rc == 3 and "mcpgawk login '<license-key>'" in err, err
+    assert rc == 3 and "mcpgawk login '<licence-key>'" in err, err
     assert "email has the one-line" not in err and "installed" not in err.lower(), err
     # -h on a free install prints usage and exits 0, exactly as the paid `login -h` does
     rc = cli.main(["login", "--help"])
     out = capsys.readouterr().out
     assert rc == 0 and out.startswith("usage: mcpgawk login "), out
-    assert "mcpgawk login '<license-key>'" in out and "--stdin" in out, out
+    assert "mcpgawk login '<licence-key>'" in out and "--stdin" in out, out
 
 
 def test_a_key_the_shell_split_at_a_pipe_is_caught_before_any_network_call(free_install, capsys):

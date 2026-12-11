@@ -31,9 +31,9 @@ def test_connectors_only_claude_code_is_listed_not_no_agents():
 
 
 def test_connectors_are_counted_from_claude_json(tmp_path):
-    (tmp_path / ".claude.json").write_text(json.dumps({"claudeAiMcpEverConnected": ["a", "b", "c"]}))
+    (tmp_path / ".claude.json").write_text(json.dumps({"claudeAiMcpEverConnected": ["claude.ai A", "claude.ai B", "claude.ai C"]}))
     assert status.account_connectors(home=tmp_path, exclude=set()) == {"claude-code": 3}
-    assert status.account_connectors(home=tmp_path, exclude={"a"}) == {"claude-code": 2}
+    assert status.account_connectors(home=tmp_path, exclude={"claude.ai A"}) == {"claude-code": 2}
 
 
 def test_with_no_servers_and_no_connectors_the_sentence_stays():

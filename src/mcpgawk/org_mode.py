@@ -92,6 +92,22 @@ def _reporting(store_path: Path, read=None) -> bool:
         return False
 
 
+def _org_ids(projection: dict[str, Any] | None, org_report):
+    """`key -> [organisation id, old id?]` from the projection's `org_ids` (history._org_ids;
+    FOUNDER 9 Dec 2026). A projection written before it, or a malformed row: `server_id(key)`, the
+    id every record had until then."""
+    import re
+    table = projection.get("org_ids") if isinstance(projection, dict) else None
+
+    def ids(key: str) -> list[str]:
+        got = table.get(key) if isinstance(table, dict) else None
+        if (isinstance(got, list) and 1 <= len(got) <= 2
+                and all(isinstance(i, str) and re.match(r"^[a-f0-9]{20}$", i) for i in got)):
+            return list(got)
+        return [org_report.server_id(key)]
+    return ids
+
+
 def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str, Any] | None,
                 store_path: Path, now: datetime, read=None) -> OrgCall:
     """The organisation's answer for one call. `keys` are the record keys the configured name
@@ -121,7 +137,8 @@ def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str
                      f"Every MCP call is blocked until an approver signs a new one.")
     org_report = _sibling("org_report")
     keys = list(keys) or [f"mcp:{server}"]
-    if len({org_report.server_id(k) for k in keys}) > 1:
+    ids_of = _org_ids(projection, org_report)
+    if len({ids_of(k)[0] for k in keys}) > 1:
         return _hold("ambiguous", server, tool,
                      "two different servers in your agent's configuration answer to this name. "
                      "Rename one.")
@@ -134,10 +151,14 @@ def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str
     allowed = None
     for key in keys:
         seen = seen_all.get(key) if isinstance(seen_all, dict) else None
+        ids = ids_of(key)
+        # ids[1]: MIGRATION, a list an earlier-release approver signed under the old config-name id
+        # still applies, for one release (org_guard.entry_for_ids). Remove in the release after
+        # next (FOUNDER 9 Dec 2026).
         d = org_guard.decide(verdict.catalogue, group=anchor.group,
-                             server_id=org_report.server_id(key), tool=tool,
+                             server_id=ids[0], tool=tool,
                              seen=seen if isinstance(seen, dict) else None, server=server,
-                             reporting=reporting)
+                             reporting=reporting, also_id=ids[1] if len(ids) > 1 else None)
         if not d.allow:
             return OrgCall(False, d.code, d.reason, notice=notice)
         allowed = d

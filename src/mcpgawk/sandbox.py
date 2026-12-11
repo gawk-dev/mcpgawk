@@ -32,6 +32,7 @@ from typing import Optional, Protocol, Sequence
 
 from .adapters.pulled.invariant_redact import redact_absolute_paths, redact_command_args
 from .evidence import Evidence
+from .launch_env import server_env
 
 
 # --------------------------------------------------------------------------- #
@@ -252,7 +253,7 @@ class SubprocessSandbox:
             proc = subprocess.run(
                 list(spec.command), capture_output=True, text=True,
                 timeout=limits.wall_clock_s,
-                env={**os.environ, **spec.env},
+                env=server_env(spec.env),           # F10: never the agent's environment
                 # rlimits are POSIX; on Windows subprocess refuses any preexec_fn outright.
                 preexec_fn=_apply_rlimits(limits) if os.name == "posix" else None,
             )

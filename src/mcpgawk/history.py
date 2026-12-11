@@ -820,6 +820,24 @@ def projection_path(path: str | None = None) -> str:
     return os.path.join(os.path.dirname(path or default_path()), PROJECTION_NAME)
 
 
+#: Key on a server ENTRY holding a nameless server's organisation identity (org_identity.ref_for):
+#: `{"by": "url"|"package", "id": <digest>}` or `{"by": "config"}`. Digest only, never the URL.
+ORG_REF_KEY = "org_ref"
+
+
+def _org_ids(store: dict[str, Any]) -> dict[str, list[str]]:
+    """`{key: [organisation id, old id]}` (old id only for a re-keyed nameless server), the ids
+    org_report puts in the report, for the hook (org_mode.decide_call)."""
+    from . import org_report
+    out: dict[str, list[str]] = {}
+    for key, entry in (store.get("servers") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        sid, also, _by_config = org_report.org_ids(str(key), entry.get(ORG_REF_KEY))
+        out[str(key)] = [sid, also] if also else [sid]
+    return out
+
+
 def _org_seen(store: dict[str, Any]) -> dict[str, dict[str, str]]:
     from . import org_guard
     out: dict[str, dict[str, str]] = {}
@@ -990,7 +1008,10 @@ def _write_projection(store: dict[str, Any], path: str,
                       # the approver's side uses (org_guard.tool_fingerprints). Top level, never in
                       # `servers`: older readers treat a row there as approved. A record whose last
                       # sighting lacks an axis is absent, and the hook then holds its tools.
-                      "org_seen": _org_seen(store)}
+                      "org_seen": _org_seen(store),
+                      # The organisation id(s) of every record (FOUNDER 9 Dec 2026): a nameless
+                      # server is matched by its URL or package, not by its config name.
+                      "org_ids": _org_ids(store)}
         proj = projection_path(path)
         tmp = f"{proj}.{os.getpid()}.tmp"
         try:
@@ -1199,8 +1220,12 @@ def _scrub_leaked_identities(store: dict[str, Any]) -> int:
 
 def record(key: str, rec: dict[str, Any], path: str | None = None,
            keep: int = 50, migrate_from: tuple[str, ...] = (),
-           alias: str | None = None, adopt_first: bool = True) -> dict[str, Any] | None:
+           alias: str | None = None, adopt_first: bool = True,
+           org: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Append `rec` under `key` and return the APPROVED baseline, the whole cycle under one lock.
+
+    `org`: a nameless server's organisation identity (snapshot.org_ref), kept on the ENTRY, not the
+    sighting, so a writer that has no config entry (wrap, a reduced record) never makes it flap.
 
     Returning the baseline from inside the lock is what makes drift correct under concurrency:
     reading "what am I diffing against" and writing "what I see now" have to be one indivisible
@@ -1259,6 +1284,8 @@ def record(key: str, rec: dict[str, Any], path: str | None = None,
             # The key is the server's asserted identity; the user thinks in config names. Remember
             # every name this server has been configured under so `approve <name>` resolves.
             entry["aliases"] = sorted(set(entry.get("aliases", [])) | {alias})
+        if isinstance(org, dict) and org.get("by") in ("url", "package", "config"):
+            entry[ORG_REF_KEY] = {k: str(v) for k, v in org.items() if k in ("by", "id")}
         append(store, key, rec, keep=keep)
         save(store, path)
     return base

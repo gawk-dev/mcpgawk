@@ -96,6 +96,32 @@ def _entry_for(cat: dict[str, Any], group: str, server_id: str) -> dict[str, Any
     return best[1] if best else None
 
 
+_TWIN_FIELDS = ("group", "surface", "tools", "props", "approved_by", "approved_at")
+
+
+def entry_for_ids(cat: dict[str, Any], group: str, server_id: str,
+                  also_id: str | None = None) -> dict[str, Any] | None:
+    """The entry for `server_id`; failing that, for a re-keyed nameless server's OLD config-name id
+    `also_id`, but only an entry an approver on the EARLIER release signed (FOUNDER 9 Dec 2026).
+
+    An up-to-date approver signs a nameless server under its new id AND its old id, two entries alike
+    in everything but the id. An old-id entry with such a twin was therefore signed for a server
+    whose new id is another one (another URL or package under the same config name): it is never
+    taken. One without a twin came from an earlier-release approver, who could sign nothing else.
+    MIGRATION: remove the `also_id` path in the release after next."""
+    entry = _entry_for(cat, group, server_id)
+    if entry is not None or not also_id or also_id == server_id:
+        return entry
+    old = _entry_for(cat, group, also_id)
+    if old is None:
+        return None
+    for e in cat.get("entries") or []:
+        if (isinstance(e, dict) and e is not old and e.get("server_id") != also_id
+                and all(e.get(f) == old.get(f) for f in _TWIN_FIELDS)):
+            return None
+    return old
+
+
 def _hold(code: str, server: str, tool: str, why: str) -> Decision:
     return Decision(False, code, f"mcpgawk is blocking {server}.{tool}: {why} Your organisation's "
                                  f"security team approves it; your other approved tools keep working.")
@@ -111,14 +137,15 @@ NOT_APPROVED_SILENT = ("your organisation has not approved this server yet, and 
 
 def decide(cat: dict[str, Any] | None, *, group: str, server_id: str, tool: str,
            seen: dict[str, str] | None, server: str = "this server",
-           reporting: bool = False) -> Decision:
+           reporting: bool = False, also_id: str | None = None) -> Decision:
     """Allow only a tool whose fingerprint on this laptop equals the approved one. `cat` is an
     ACCEPTED catalogue (org_sign.accept_catalogue), never a raw file; `seen` is
-    tool_fingerprints() of this laptop's last sighting of the server."""
+    tool_fingerprints() of this laptop's last sighting of the server. `also_id`: a re-keyed nameless
+    server's old id (entry_for_ids)."""
     if not isinstance(cat, dict):
         return _hold("no-catalogue", server, tool,
                      "this laptop has no current approved list from your organisation.")
-    entry = _entry_for(cat, group, server_id)
+    entry = entry_for_ids(cat, group, server_id, also_id)
     if entry is None:
         return _hold("not-approved", server, tool,
                      NOT_APPROVED_REPORTING if reporting else NOT_APPROVED_SILENT)

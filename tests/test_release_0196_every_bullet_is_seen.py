@@ -141,15 +141,19 @@ def scan_home(tmp_path, monkeypatch):
     monkeypatch.setenv("MCPGAWK_SPOOL", str(tmp_path / "calls.jsonl"))
     monkeypatch.setenv("MCPGAWK_RUNS", str(tmp_path / "runs.db"))
     monkeypatch.setenv("MCPGAWK_NO_UPDATE_CHECK", "1")
-    monkeypatch.setenv("SKILLS_FILE", str(tmp_path / "skills.json"))
-    for var in ("SKILLS_MODE", "SKILLS_TOOLS", "SKILLS_PAGE", "SKILLS_QUIET", "SKILLS_NONE",
-                "SKILLS_LOG"):
-        monkeypatch.delenv(var, raising=False)
     monkeypatch.chdir(tmp_path)
     cfg = tmp_path / "mcp.json"
-    cfg.write_text(json.dumps({"mcpServers": {"skills": {"command": sys.executable,
-                                                         "args": [SKILLS_SERVER]}}}))
+    _configure(cfg, {})
     return tmp_path, cfg
+
+
+def _configure(cfg: Path, extra_env: dict) -> None:
+    # The fixture is steered through the server's own config env: a launched server no longer
+    # inherits the scanner's environment (F10).
+    env = {"SKILLS_FILE": str(cfg.parent / "skills.json"), **extra_env}
+    cfg.write_text(json.dumps({"mcpServers": {"skills": {"command": sys.executable,
+                                                         "args": [SKILLS_SERVER],
+                                                         "env": env}}}))
 
 
 def _serve(root: Path, skills: list) -> None:
@@ -195,9 +199,9 @@ def test_row_12_the_scan_report_names_a_skill_not_yet_approved(scan_home, capsys
     assert "skill added" not in out
 
 
-def test_row_12b_a_server_with_skills_and_no_tools_now_scans(scan_home, monkeypatch, capsys):
+def test_row_12b_a_server_with_skills_and_no_tools_now_scans(scan_home, capsys):
     root, cfg = scan_home
-    monkeypatch.setenv("SKILLS_TOOLS", "no")
+    _configure(cfg, {"SKILLS_TOOLS": "no"})
     _serve(root, [_skill()])
     out = _scan(cfg, capsys)
     assert "UNREACHABLE" not in out and "FAILED" not in out, out

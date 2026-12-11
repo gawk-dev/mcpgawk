@@ -5,9 +5,12 @@ OAuth-protected server can be scanned: on first connect the system browser opens
 once, and the token is stored locally (`~/.gawk/oauth`, mode 0600) and refreshed automatically
 thereafter. No Node/`mcp-remote`, no from-scratch OAuth stack — and the token never leaves the
 machine (the local-first posture buyers in the MCP ecosystem explicitly ask for; the SDK handles
-DCR + PKCE + refresh). A server that refuses Dynamic Client Registration is a DEAD END for this
-flow — measured on figma 2026-08-14: its registration endpoint answers 403 and the SDK raises,
-there is no automatic fallback. Naming that honestly is `last_flow_error`'s job below.
+PKCE + refresh). How the client identifies itself follows the MCP 2026-07-28 order: a client the
+operator pre-registered for this server (`store_preregistered_client`), else our Client ID
+Metadata Document (`CLIENT_METADATA_URL`) where the server advertises
+`client_id_metadata_document_supported`, else Dynamic Client Registration. A server that offers
+neither and refuses registration (figma 2026-08-14: 403) leaves only the operator's own client;
+`last_flow_error` and the CLI's sign-in failure line say so and name `--oauth-client-id`.
 """
 from __future__ import annotations
 
@@ -631,6 +634,12 @@ class FileTokenStorage:
         _with_rfc7591_default(client_info)
         d = self._read()
         d["client_info"] = client_info.model_dump(mode="json", exclude_none=True)
+        # WHICH WAY this client got its identity (MCP 2026-07-28 order: pre-registered, then a
+        # Client ID Metadata Document where the server supports it, then Dynamic Client
+        # Registration). The SDK only writes here after CIMD or DCR; an operator's client is
+        # written by `store_preregistered_client` and keeps its own label.
+        if not d.get("preregistered"):
+            d[REGISTRATION_KEY] = "cimd" if client_info.client_id == CLIENT_METADATA_URL else "dcr"
         self._write(d)
 
 
@@ -652,6 +661,25 @@ CLIENT_METADATA_URL = "https://mcp.gawk.dev/oauth/client-metadata.json"
 #: sign-ins (the random port broke Supabase, 2026-09-24) and every one is listed in the CIMD document.
 #: Not 33418: that is VS Code's documented loopback port (and PINNED_CALLBACK_PORT's legacy value).
 CALLBACK_PORTS = (47391, 47392, 47393)
+
+#: The store field naming how the stored client got its identity: "preregistered", "cimd" or "dcr".
+REGISTRATION_KEY = "registration"
+
+
+def registration_path(server_url: str) -> Optional[str]:
+    """How the stored client for `server_url` was identified, or None when none is stored.
+
+    A store written before the field existed is read the same way it would be written now: the
+    operator flag, else the CIMD URL as client_id, else a dynamic registration."""
+    d = FileTokenStorage(server_url)._read()
+    info = d.get("client_info") or {}
+    if not info:
+        return None
+    if d.get("preregistered"):
+        return "preregistered"
+    if d.get(REGISTRATION_KEY) in ("cimd", "dcr"):
+        return d[REGISTRATION_KEY]
+    return "cimd" if info.get("client_id") == CLIENT_METADATA_URL else "dcr"
 
 
 def store_preregistered_client(server_url: str, client_id: str,
@@ -688,6 +716,7 @@ def store_preregistered_client(server_url: str, client_id: str,
     # registration (with an ephemeral redirect port), and pinning THAT port broke every
     # second login. Only a client the operator supplied carries an immovable redirect.
     d["preregistered"] = True
+    d[REGISTRATION_KEY] = "preregistered"
     storage._write(d)
     return uri
 
@@ -873,6 +902,7 @@ def build_login_provider(server_url: str, scope: str = "") -> tuple[OAuthClientP
                 server = LoopbackHTTPServer(("127.0.0.1", _dyn_port), _Handler)
             except OSError:
                 _pre_doc.pop("client_info", None)
+                _pre_doc.pop(REGISTRATION_KEY, None)
                 _pre_store._write(_pre_doc)
         # A fresh sign-in binds the first free fixed port: every one is listed in the CIMD document,
         # and a DCR registration made on it stays valid for the next sign-in.

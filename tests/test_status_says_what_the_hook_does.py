@@ -112,6 +112,11 @@ def test_personal_connectors_only_are_held_until_allowed_by_name(tmp_path, monke
     assert held, said
     assert "claude.ai connector is blocked until you allow that connector by name" in row
     assert "by name" in said and "in your own terminal" in said
+    # Any other name the hook has no record of is held too, with the hook's own "unseen" step.
+    other_held, other_said = _call(m, "claude-artifacts")
+    step = "run `mcpgawk` in your own terminal to scan your servers and approve them"
+    assert other_held, other_said
+    assert step in row and step in other_said.lower(), (row, other_said)
 
 
 def test_personal_allowed_by_name_passes_and_status_says_unchecked(tmp_path, monkeypatch):

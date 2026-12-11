@@ -149,6 +149,29 @@ def _our_hooks_by_source() -> list[tuple[str, list[str]]]:
             for where, doc in docs]
 
 
+def unreadable_files() -> list[str]:
+    """Managed settings files that exist and this account cannot read (Claude Code, running as this
+    account, cannot load them either). Never raises; a folder that cannot be listed is named."""
+    out: list[str] = []
+    for d in _system_dirs():
+        parts = [d / "managed-settings.json"]
+        drop = d / "managed-settings.d"
+        try:
+            if drop.is_dir():
+                if not os.access(drop, os.R_OK | os.X_OK):
+                    out.append(str(drop))
+                parts += sorted(p for p in drop.glob("*.json") if not p.name.startswith("."))
+        except OSError:
+            out.append(str(drop))
+        for p in parts:
+            try:
+                if p.exists() and not os.access(p, os.R_OK):
+                    out.append(str(p))
+            except OSError:
+                out.append(str(p))
+    return out
+
+
 def _ours_in_hooks(hooks: Any) -> bool:
     return MARKER in json.dumps(hooks) if hooks else False
 

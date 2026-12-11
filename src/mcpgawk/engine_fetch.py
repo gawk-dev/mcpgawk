@@ -157,7 +157,7 @@ def _own_binary() -> str:
 USAGE = (
     "usage: mcpgawk login             (asks for the key, input hidden)\n"
     "       mcpgawk login --stdin     (reads the key from standard input)\n"
-    "       mcpgawk login '<license-key>'\n\n"
+    "       mcpgawk login '<licence-key>'\n\n"
     "The first two keep the key out of your shell history and off the command line, where other\n"
     "users on this machine can see it. If you pass it as an argument, keep it in single quotes so\n"
     "your shell passes it through whole.\n\n"

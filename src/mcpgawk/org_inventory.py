@@ -1,4 +1,5 @@
-"""`mcpgawk org inventory`: the organisation's MCP servers BY NAME, across every machine (enterprise
+"""`mcpgawk org inventory`: the organisation's MCP servers, one row per server id with the names
+machines give it (FOUNDER 9 Dec 2026; by name before), across every machine (enterprise
 step 3, FOUNDER 8 Dec 2026).
 
 Built on the approver's machine from what the plane already serves an approver (GET
@@ -49,8 +50,10 @@ def state_of(row: dict[str, Any], m: dict[str, Any], cat: dict[str, Any] | None)
         return NOT_APPROVED if _managed(m) else UNCHECKED
     entry = None
     if cat is not None:
-        from .org_guard import _entry_for
-        entry = _entry_for(cat, "*", str(row.get("id") or ""))
+        from .org_guard import entry_for_ids
+        # `also_id`: MIGRATION, the laptop's own rule for an old-id entry. Remove in the release
+        # after next (FOUNDER 9 Dec 2026).
+        entry = entry_for_ids(cat, "*", str(row.get("id") or ""), str(row.get("also_id") or "") or None)
     if entry is None:
         return NOT_APPROVED
     want, now = str(entry.get("surface") or ""), str(row.get("current_surface") or "")
@@ -61,32 +64,57 @@ def state_of(row: dict[str, Any], m: dict[str, Any], cat: dict[str, Any] | None)
 
 def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: float,
           list_version: int | None = None, list_note: str = "") -> dict[str, Any]:
-    by_name: dict[str, dict[str, Any]] = {}
-    for m in machines:
+    # ONE ROW PER SERVER, by its organisation id, not by the name each machine's config gives it
+    # (FOUNDER 9 Dec 2026): "github" and "gh" on one URL are one server. A row from a laptop on the
+    # earlier release carries only its old config-name id; it joins the server that claims that id
+    # as its `also_id`, but only when exactly one server does (two URLs both called "x" share one
+    # old id, and then it belongs to neither).
+    # MIGRATION: drop the also_id join in the release after next.
+    rows: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        (m, row) for m in machines for row in (m.get("servers") or []) if isinstance(row, dict)]
+    claims: dict[str, set[str]] = {}
+    for _m, row in rows:
+        if row.get("also_id"):
+            claims.setdefault(str(row["also_id"]), set()).add(str(row.get("id") or ""))
+
+    def group_of(row: dict[str, Any]) -> str:
+        sid = str(row.get("id") or "")
+        if row.get("state") != "unchecked" and not row.get("also_id"):
+            owners = claims.get(sid, set()) - {sid}
+            if len(owners) == 1:
+                return next(iter(owners))
+        return sid or "name:" + _clean(row.get("name"))
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for m, row in rows:
         who = machine_name(m)
+        mid = str(m.get("install_id") or who)
         seen_at = {str(c.get("server_id")): str(c.get("seen_at") or "")
                    for c in (m.get("changes") or []) if isinstance(c, dict)}
-        for row in m.get("servers") or []:
-            if not isinstance(row, dict):
-                continue
-            name = _clean(row.get("name")) or str(row.get("id") or "")
-            sv = by_name.setdefault(name, {"name": name, "tool_count": None, "_rows": {}})
-            st = state_of(row, m, cat)
-            if row.get("state") != "unchecked":
-                tc = row.get("tool_count")
-                if isinstance(tc, int) and not isinstance(tc, bool):
-                    sv["tool_count"] = max(sv["tool_count"] or 0, tc)
-            slot = sv["_rows"].setdefault(st, {"state": st, "machine_names": [], "since": None,
-                                               "_ids": set()})
-            mid = str(m.get("install_id") or who)
-            if mid not in slot["_ids"]:              # a machine is its install, not its label
-                slot["_ids"].add(mid)
-                slot["machine_names"].append(who)
-            when = seen_at.get(str(row.get("id") or ""))
-            if when and (slot["since"] is None or when < slot["since"]):
-                slot["since"] = when
+        name = _clean(row.get("name")) or str(row.get("id") or "")
+        sv = by_id.setdefault(group_of(row), {"tool_count": None, "_rows": {}, "_names": {},
+                                              "named_by_config": False})
+        sv["_names"].setdefault(name, set()).add(mid)
+        if row.get("named_by_config") is True:
+            sv["named_by_config"] = True
+        st = state_of(row, m, cat)
+        if row.get("state") != "unchecked":
+            tc = row.get("tool_count")
+            if isinstance(tc, int) and not isinstance(tc, bool):
+                sv["tool_count"] = max(sv["tool_count"] or 0, tc)
+        slot = sv["_rows"].setdefault(st, {"state": st, "machine_names": [], "since": None,
+                                           "_ids": set()})
+        if mid not in slot["_ids"]:                  # a machine is its install, not its label
+            slot["_ids"].add(mid)
+            slot["machine_names"].append(who)
+        when = seen_at.get(str(row.get("id") or ""))
+        if when and (slot["since"] is None or when < slot["since"]):
+            slot["since"] = when
     servers = []
-    for sv in by_name.values():
+    for sv in by_id.values():
+        # The name most machines use leads (ties: alphabetical); the others are listed after it.
+        names = sorted(sv["_names"], key=lambda n: (-len(sv["_names"][n]), n.lower(), n))
+        sv["name"], sv["also_names"] = names[0], sorted(names[1:], key=str.lower)
         states = [sv["_rows"][s] for s in ORDER if s in sv["_rows"]]
         for s in states:
             s["machine_names"].sort()
@@ -96,7 +124,9 @@ def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: fl
             # org_approver.sign refuses an entry with no tool fingerprints ("lacks what a signed
             # entry needs"), so a server that lists no tools (probe-cfg style) cannot be signed yet.
             note = "no-tools"
-        servers.append({"name": sv["name"], "tool_count": sv["tool_count"], "note": note,
+        servers.append({"name": sv["name"], "also_names": sv["also_names"],
+                        "tool_count": sv["tool_count"], "note": note,
+                        "named_by_config": sv["named_by_config"],
                         "states": [{"state": s["state"], "machines": s["machines"],
                                     "machine_names": s["machine_names"], "since": s["since"]}
                                    for s in states]})
@@ -130,6 +160,13 @@ _HOOK_WORDS = {"never": "no guard hook", "removed": "guard hook removed",
                "blocked-by-policy": "guard hook stopped by a managed setting"}
 
 
+def label(sv: dict[str, Any]) -> str:
+    """The server's name, and the other names machines give it. PROPOSED wording (Claude, 9 Dec
+    2026), not yet a founder decision: "github (also: gh)"."""
+    also = sv.get("also_names") or []
+    return f"{sv['name']} (also: {', '.join(also)})" if also else sv["name"]
+
+
 def _names(names: list[str]) -> str:
     more = len(names) - NAMES_SHOWN
     return ", ".join(names[:NAMES_SHOWN]) + (f", and {more} more" if more > 0 else "")
@@ -145,7 +182,7 @@ def text_lines(inv: dict[str, Any]) -> list[str]:
     if not inv["servers"]:
         out.append("    no machine has reported a server yet.")                  # APPROVED wording (FOUNDER 8 Dec 2026)
     for sv in inv["servers"]:
-        out.append(f"  {sv['name']}")
+        out.append(f"  {label(sv)}")
         for s in sv["states"]:
             since = f"  (since {s['since'][:10]})" if s["since"] else ""
             # APPROVED wording (FOUNDER 8 Dec 2026)
@@ -154,6 +191,10 @@ def text_lines(inv: dict[str, Any]) -> list[str]:
         if sv["note"] == "no-tools":
             # APPROVED wording (FOUNDER 8 Dec 2026)
             out.append("    it lists no tools, so `mcpgawk org sign` cannot approve it yet")
+        if sv.get("named_by_config"):
+            # APPROVED wording (FOUNDER 9 Dec 2026)
+            out.append("    known only by its name in the agent's settings, so an approval reaches "
+                       "only machines that use the same name")
     # APPROVED wording (FOUNDER 8 Dec 2026)
     out.append("\n  Machines whose agent runs without a working guard hook:")
     if not inv["unprotected_machines"]:
@@ -182,7 +223,7 @@ def csv_text(inv: dict[str, Any]) -> str:
     w.writerow(CSV_HEADER)
     for sv in inv["servers"]:
         for s in sv["states"]:
-            w.writerow([_csv_safe(sv["name"]), s["state"], s["machines"], s["since"] or "",
+            w.writerow([_csv_safe(label(sv)), s["state"], s["machines"], s["since"] or "",
                         _csv_safe("; ".join(s["machine_names"])),
                         "" if sv["tool_count"] is None else sv["tool_count"], sv["note"]])
     return buf.getvalue()

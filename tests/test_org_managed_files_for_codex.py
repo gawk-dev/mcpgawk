@@ -37,6 +37,9 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(managed_policy, "_remote_cache", lambda: tmp_path / "no-remote.json")
     req = tmp_path / "etc-codex" / "requirements.toml"
     monkeypatch.setattr(managed_policy, "_codex_requirements_files", lambda: [req])
+    # This suite runs from a venv under a 0700 home: the every-account refusal (2026-12-10) has
+    # its own tests (test_a_machine_wide_hook_runs_in_every_account.py).
+    monkeypatch.setattr(org_managed, "every_account_problem", lambda *_a: None)
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     (home / ".codex").mkdir(parents=True)
@@ -71,7 +74,7 @@ def test_codex_print_is_requirements_toml_carrying_the_guards_own_entry(machine,
     for words in ("/etc/codex/requirements.toml", r"%ProgramData%\OpenAI\Codex\requirements.toml",
                   "requirements_toml_base64", "admin rights", "do not overwrite",
                   "allow_managed_hooks_only", "Codex 0.173.0 or later blocks", "Codex only",
-                  "Another account on this machine"):
+                  "If an account cannot run them"):
         assert words in err, (words, err)
 
 
@@ -99,6 +102,7 @@ def test_the_file_status_reads_is_the_file_the_notes_name(monkeypatch, capsys, p
     spec.loader.exec_module(fresh)
     monkeypatch.setattr(managed_policy, "_codex_requirements_files", fresh._codex_requirements_files)
     monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(org_managed, "every_account_problem", lambda *_a: None)
     if program_data:
         monkeypatch.setenv("ProgramData", program_data)
     assert [str(p) for p in managed_policy._codex_requirements_files()] == [str(Path(want))]

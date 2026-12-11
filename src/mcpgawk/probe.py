@@ -11,7 +11,6 @@ about the captured inventory is sent anywhere else.
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import shutil
 import sys
@@ -107,6 +106,11 @@ class ServerSnapshot:
     #: no query string (a key can ride in the URL). None when unknown — stdio (env vars) or any
     #: header at all. It gates advice that presumes a token exists (T6, 2026-09-25).
     anonymous: bool | None = None
+    #: WHAT A NAMELESS SERVER IS, for matching it across an organisation's machines
+    #: (org_identity.ref_for; FOUNDER 9 Dec 2026): `{"by": "url"|"package", "id": <digest>}` or
+    #: `{"by": "config"}`. None for a server that says its name (it keeps today's id) and for a
+    #: snapshot not built from a config entry. A digest only: never the URL or the package.
+    org_ref: dict[str, str] | None = None
 
     @property
     def transport_corrected(self) -> bool:
@@ -700,8 +704,11 @@ async def probe_stdio(name: str, command: str, args: list[str] | None = None,
     answered: list = []
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errlog:
         async def _do():
+            # F10: the server's own config env plus what a process needs to run; never the
+            # agent's environment (launch_env.py).
+            from .launch_env import server_env
             params = StdioServerParameters(command=command, args=args or [],
-                                           env={**os.environ, **(env or {})})
+                                           env=server_env(env))
             async with stdio_client(params, errlog=errlog) as (read, write):
                 async with ClientSession(read, write) as session:
                     return await _snapshot(session, name, "stdio", answered)
@@ -1076,7 +1083,7 @@ async def probe(entry: dict[str, Any], name: str) -> ServerSnapshot:
     """
     snap = await _probe(entry, name)
     return replace(snap, credential_fingerprint=credential_fingerprint(entry),
-                   login_id=entry.get(LOGIN_ID_KEY))
+                   login_id=entry.get(LOGIN_ID_KEY), org_ref=_org_ref(snap, entry))
 
 
 async def probe_held(session: ClientSession, entry: dict[str, Any],
@@ -1106,7 +1113,18 @@ async def probe_held(session: ClientSession, entry: dict[str, Any],
     snap = await _bounded(lambda: _snapshot(session, name, transport), name, transport,
                           DEFAULT_TIMEOUT)
     return replace(snap, credential_fingerprint=credential_fingerprint(entry),
-                   login_id=entry.get(LOGIN_ID_KEY))
+                   login_id=entry.get(LOGIN_ID_KEY), org_ref=_org_ref(snap, entry))
+
+
+def _org_ref(snap: ServerSnapshot, entry: dict[str, Any]) -> dict[str, str] | None:
+    """The organisation identity of a NAMELESS server (org_identity); None when it says its name,
+    which keeps the id it has today. Decided from what the server said, never from the store key:
+    a named server whose name collided is keyed by config name too, and keeps today's id."""
+    asserted = (snap.server_info or {}).get("name")
+    if isinstance(asserted, str) and asserted.strip():
+        return None
+    from .org_identity import ref_for
+    return ref_for(entry)
 
 
 async def _probe(entry: dict[str, Any], name: str) -> ServerSnapshot:

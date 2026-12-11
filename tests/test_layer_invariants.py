@@ -299,8 +299,9 @@ PAID_CROSSINGS = {
     "panel.py": 7,    # monitor status/store, never_succeeded, the staleness rule (twice: the Monitor
                       # tab, and monitor_watched_live for Trust's count), issue_key,
                       # update_registry (review Q14: the role bundle goes through the registry's one locked writer)
-    "liveness.py": 1,  # license_state: the ONE licence read the panel and status both print from
-                       # (it moved here from panel.py and status.py, which each derived the lapse)
+    "liveness.py": 2,  # license_state: the ONE licence read the panel and status both print from
+                       # (it moved here from panel.py and status.py, which each derived the lapse);
+                       # laptop_renew_by: the refusal date while a lapse is still renew-due
     "verify.py": 1,   # run_source_audit
 }
 

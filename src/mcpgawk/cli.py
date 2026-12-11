@@ -250,7 +250,8 @@ async def _run(args) -> tuple[list[ServerSnapshot], dict[str, dict], list[tuple[
             if refused_snap is not None:
                 return [refused_snap], {"cli-stdio": entry}, []
         args._rescan["cli-stdio"] = lambda: probe_stdio("cli-stdio", parts[0], parts[1:])
-        return [await probe_stdio("cli-stdio", parts[0], parts[1:])], {"cli-stdio": entry}, []
+        return [_with_org_ref(await probe_stdio("cli-stdio", parts[0], parts[1:]), entry)], \
+            {"cli-stdio": entry}, []
     if (args.http or args.sse) and (routed := _configured_as(args.http or args.sse, args)):
         # Scanning a configured server BY URL is still scanning that server. Say so, then let the
         # config path below do it — see _configured_as for why relabelling would split the record.
@@ -320,7 +321,7 @@ async def _run(args) -> tuple[list[ServerSnapshot], dict[str, dict], list[tuple[
             # inventory never left this machine.").
             from .oauth_login import last_flow_error
             snap.error = _honest_login_error(url, snap.error, last_flow_error())
-        return [snap], {f"cli-{transport}": entry}, []
+        return [_with_org_ref(snap, entry)], {f"cli-{transport}": entry}, []
     only = set(args.only.split(",")) if args.only else None
     # Zero-config: with no path given, DISCOVER every MCP server configured across the machine's IDE
     # clients (Claude Desktop/Code, Cursor, VS Code, Windsurf, …), deduped. `mcpgawk scan` just works.
@@ -643,6 +644,15 @@ def _label_for(sn: ServerSnapshot, m, entry: dict, args, shadow: dict | None = N
         # not head a CLEAN report while its row says REVIEW).
         label["x-mcpgawk"]["narrative"] = build_narrative(label)
     return label
+
+
+def _not_an_organisation_key(value: str) -> str:
+    """`org`'s second word: never an organisation key, which is never echoed back either."""
+    if "gawkorg." in value.lower():
+        # PROPOSED wording
+        raise argparse.ArgumentTypeError("an organisation key is never taken on the command line "
+                                         "(`org join` asks for it, hidden, or reads --stdin)")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1036,7 +1046,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # APPROVED wording (FOUNDER 8 Dec 2026): the "inventory:" sentence of this help
     og.add_argument("action", choices=["report", "join", "leave", "status", "send", "key", "sign",
-                                       "machines", "inventory", "managed-files"],
+                                       "machines", "inventory", "managed-files", "member"],
                     help="report: build this machine's report. join: start reporting to your "
                          "organisation (asks first). leave: stop. status: is this machine "
                          "joined. send: send one report now. key create: make your approver key. "
@@ -1045,11 +1055,18 @@ def build_parser() -> argparse.ArgumentParser:
                          "machines, by state, then machines without a working guard hook or "
                          "silent for a day. managed-files --print: the Claude Code "
                          "managed settings file that makes the guard hook the organisation's (--agent "
-                         "codex: the Codex requirements.toml lines)")
-    # ONLY "create": a free-text positional here would take `org join <key>` and put the organisation
-    # key on the command line, where any process can read it (test_the_key_cannot_be_given_...).
-    og.add_argument("org_sub", nargs="?", default=None, choices=["create"],
-                    help="with key: create")
+                         "codex: the Codex requirements.toml lines)"
+                         # PROPOSED wording (FOUNDER 9 Dec 2026 "1 yes": the command)
+                         ". member LABEL: set or change your label on a joined machine, no key "
+                         "needed (asks first; --clear removes it)")
+    # `create` after key, the label after member, nothing else (_dispatch says so). Never an
+    # organisation key: a free-text positional would take `org join <key>` and put the key on the
+    # command line, where any process can read it (test_the_key_cannot_be_given_...).
+    og.add_argument("org_sub", nargs="?", default=None, type=_not_an_organisation_key,
+                    # PROPOSED wording: "with member: your label"
+                    help="with key: create. with member: your label (an email or a name)")
+    og.add_argument("--clear", dest="org_clear", action="store_true",
+                    help="with member: remove your label")                   # PROPOSED wording
     og.add_argument("--id", dest="org_key_id", metavar="KEY_ID",
                     help="with key create: the id your administrator lists your key under")
     og.add_argument("--plane", dest="org_plane", metavar="URL",
@@ -2481,7 +2498,7 @@ ACCOUNT_COMMANDS = {
 #: "you typed something wrong".
 _ACCOUNT_NEEDS_PLATFORM = (
     "mcpgawk {cmd}: the paid engine is not in this environment yet.\n"
-    "Your licence key is the one thing that adds it: run `mcpgawk login '<license-key>'` and the\n"
+    "Your licence key is the one thing that adds it: run `mcpgawk login '<licence-key>'` and the\n"
     "engine is fetched, checksum-verified and put beside the free scanner in one step. The\n"
     "quotes matter: they let your shell pass the key through whole.\n"
     "Lost the key? It is in your subscription or trial email; reply to that email, or see\n"
@@ -3240,6 +3257,17 @@ class _Sighting(NamedTuple):
     appeared: bool = False
 
 
+def _with_org_ref(snap, entry: dict[str, Any]):
+    """An AD-HOC scan (`--http`/`--sse`/`--stdio`) measured without `probe.probe`: stamp the
+    nameless server's organisation identity from what was typed, as `probe` does for a config entry,
+    so an approver who scans ad hoc matches a laptop's config entry for the same server."""
+    from dataclasses import is_dataclass, replace
+    from .probe import _org_ref
+    if not is_dataclass(snap):
+        return snap
+    return replace(snap, org_ref=_org_ref(snap, entry))
+
+
 def _collisions(snaps) -> set[str]:
     """The identity keys that more than one recordable server asserts — ONE rule for every
     recording path. Two config entries asserting the same name would otherwise overwrite each
@@ -3320,8 +3348,11 @@ def _record_sighting(sn, m, *, now: str, collided=frozenset(),
         was = None
     # `alias` names the record for an AD-HOC target (`_adhoc_name`); a config scan's label IS
     # the config name, so the default stands there.
+    # `org`: a nameless server's organisation identity (URL or package digest; FOUNDER 9 Dec 2026),
+    # only for a key that is not the server's own asserted name.
     previous = history.record(key, current, migrate_from=migrate_keys, alias=alias or sn.name,
-                              adopt_first=not hold)
+                              adopt_first=not hold,
+                              org=None if key.startswith("mcp:") else getattr(sn, "org_ref", None))
     # Held: kept, not adopted. Read back rather than inferred from `hold`, because `record` also
     # holds a server that was ALREADY awaiting approval whatever this caller passed.
     held_now = previous is None and key in history.held(history.load())
@@ -3412,6 +3443,78 @@ _SCAN_TAKES_VALUE = {"--header", "--only", "--oauth-client-id", "--oauth-client-
 _SCAN_MEASURED_NOTHING: list[bool] = []
 
 
+def _org_member(args) -> int:
+    """`mcpgawk org member LABEL | --clear` (FOUNDER 9 Dec 2026 "1 yes"): set, change or clear the
+    label on a machine that already joined, without the enrolment key. What leaves the machine
+    changes, so it is the person's decision exactly as the join is: no agent session, a question on
+    the terminal only, and the screen says what is sent and to which plane first."""
+    from . import history, org, org_send
+    err = "mcpgawk org member:"
+    label = args.org_sub
+    if (label is None) == (not args.org_clear):
+        # PROPOSED wording
+        print(f"{err} give the label (an email or a name), or --clear to remove it.", file=sys.stderr)
+        return 2
+    if label is not None:
+        why = org.member_problem(label)
+        if why:
+            # PROPOSED wording
+            print(f"{err} {why}. Nothing changed.", file=sys.stderr)
+            return 2
+        label = label.strip()
+    new = "" if args.org_clear else label
+    # PROPOSED wording
+    blocked = history.approval_blocked_reason("Changing the label your organisation sees")
+    if blocked:
+        # PROPOSED wording
+        print(f"{err} refusing — {blocked}", file=sys.stderr)
+        return 4
+    doc = org.joined()
+    if doc is None:
+        # PROPOSED wording
+        print(f"{err} this machine has not joined an organisation, so there is no label to "
+              "change. `mcpgawk org join --member LABEL` joins with one.", file=sys.stderr)
+        return 1
+    managed = org_send.managed_member()
+    if managed:
+        # PROPOSED wording
+        print(f"{err} your organisation sets the label on this laptop ({managed}) through its "
+              "device management, so it cannot be changed here. Your IT team changes it.",
+              file=sys.stderr)
+        return 1
+    plane = org_send.plane()
+    if plane is None:
+        # PROPOSED wording
+        print(f"{err} {org_send.NO_PLANE} Nothing changed.", file=sys.stderr)
+        return 3
+    now = str(doc.get("member") or "")
+    if new == now:
+        # PROPOSED wording
+        print(f"  the label is already {now or 'not set'}. Nothing changed.")
+        return 0
+    # PROPOSED wording
+    print(f"\n  Your label in this machine's reports to your organisation's plane, {plane}:\n"
+          f"    now:   {now or 'none'}\n"
+          f"    after: {new or 'none'}\n"
+          "\n  Everything else in the report stays as it is. See it any time:  "
+          "mcpgawk org report --print\n")
+    # PROPOSED wording
+    question = "  Clear the label? [y/N] " if not new else "  Send this label from now on? [y/N] "
+    if not org._confirm(question):
+        # PROPOSED wording
+        print("  label not changed. Nothing was stored.")
+        return 1
+    org.set_member(new)
+    if new:
+        # PROPOSED wording
+        print(f"  label set to {new}. The next report carries it (within 15 minutes; "
+              "`mcpgawk org send` sends one now).")
+    else:
+        # PROPOSED wording
+        print("  label cleared. Reports carry no label from the next one on.")
+    return 0
+
+
 def _org(args) -> int:
     """`mcpgawk org join | leave | status | send`, and the approver's key, sign and machines."""
     from . import history, org
@@ -3444,7 +3547,7 @@ def _org(args) -> int:
         print(f"  organisation: joined {doc.get('joined_at', '')} with key {doc.get('key_id')}\n"
               f"    names of changed tools: {'yes' if doc.get('tool_names') else 'no'} · "
               f"hostname: {'yes' if doc.get('hostname') else 'no'} · "
-              f"label: {doc.get('member') or 'no'}\n"
+              f"label: {org_send.member_label(doc) or 'no'}\n"
               f"    last report sent: {last}")
         cover = _org_cover_here()
         said = org_send.notice(always=True, cover=cover)
@@ -3489,6 +3592,7 @@ def _org(args) -> int:
                  "not-joined": "  not joined: nothing was sent. `mcpgawk org join` starts it.",
                  "off": "  sending is switched off (MCPGAWK_NO_ORG_SEND): nothing was sent.",
                  "too-soon": "  a report was sent less than a minute ago; nothing more was sent.",
+                 "another-copy": "  the report was not accepted.",
                  "refused": "  the report was not accepted.", "failed": "  the report could not be sent.",
                  "no-plane": f"  {org_send.NO_PLANE} Nothing was sent."}
         print(words.get(out["result"], "  the report could not be sent."))
@@ -3498,6 +3602,8 @@ def _org(args) -> int:
         if said and out["result"] != "sent":
             print(f"  {said}")
         return 0 if out["result"] in ("sent", "too-soon") else 1
+    if args.action == "member":
+        return _org_member(args)
     # Joining decides what leaves this machine; leaving removes oversight. Both are a person's.
     blocked = history.approval_blocked_reason({
         "join": "Joining an organisation", "leave": "Leaving your organisation",
@@ -3519,7 +3625,9 @@ def _org(args) -> int:
                   "management, so it reports while it stays enrolled. Your IT team removes it.",
                   file=sys.stderr)
             return 1
-        print("  left the organisation: this machine reports to nobody now." if org.leave()
+        # Spec slice e, J1 (PROPOSED wording): the row stays, and keeps counting, until the admin removes it.
+        print("  left the organisation: this machine reports to nobody now. Its last report stays on "
+              "your organisation's page until the admin removes it." if org.leave()
               else "  organisation: not joined, nothing to leave.")
         return 0
     from .terminal import clean_secret
@@ -3542,11 +3650,14 @@ def _org(args) -> int:
         print(f"mcpgawk org: {_os.NO_PLANE} Nothing was stored and nothing was sent.",
               file=sys.stderr)
         return 3
-    print(org.what_is_sent(tool_names=args.tool_names, hostname=args.hostname, member=args.member))
+    # The screen names the label the reports will carry: the anchor's when it sets one
+    # (org_send.member_label), never a --member the reports would not send.
+    member = _os.managed_member() or args.member
+    print(org.what_is_sent(tool_names=args.tool_names, hostname=args.hostname, member=member))
     if not org._confirm("  Join and report to this organisation? [y/N] "):
         print("  not joined. Nothing was stored and nothing was sent.")
         return 1
-    doc = org.join(key, tool_names=args.tool_names, hostname=args.hostname, member=args.member)
+    doc = org.join(key, tool_names=args.tool_names, hostname=args.hostname, member=member)
     from . import org_send
     first = org_send.send(force=True)
     if first["result"] == "sent":
@@ -3560,7 +3671,10 @@ def _org(args) -> int:
     # The first check set this machine's own hook up for the organisation, if it needed it.
     for line in first.get("hooks_set_up") or []:
         print(f"  {line}")
-    if first["result"] not in ("sent", "off"):
+    if first.get("refusal") == "machine-removed":
+        # Spec slice e, J5: joining again does not undo the admin's removal.
+        print(f"  {org_send.REJOIN_REMOVED_WORDS.replace('{id12}', org_send._id12())}")
+    elif first["result"] not in ("sent", "off") or first.get("joined_as_new"):
         said = org_send.notice(always=True, cover=_org_cover_here())
         if said:
             print(f"  {said}")
@@ -3953,6 +4067,13 @@ def _dispatch(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
 
+    if args.cmd == "org" and args.org_sub is not None:
+        # The second word is `create` after `key` and the label after `member`; nowhere else.
+        if args.action == "key" and args.org_sub != "create":
+            p.error("org key: the only sub-command is create")              # PROPOSED wording
+        if args.action not in ("key", "member"):
+            p.error(f"org {args.action} takes no further word")              # PROPOSED wording
+
     if args.cmd == "baseline":
         return _baseline(args)
 
@@ -4060,6 +4181,13 @@ def _dispatch(argv: list[str] | None = None) -> int:
             print("mcpgawk org managed-files: add --print to see the file, or --check to test the "
                   "one placed on this machine. Nothing is written.", file=sys.stderr)
             return 2
+        # A machine-wide file naming a Python another account cannot run blocks every MCP call
+        # there with a bare "Permission denied" (measured 2026-12-10): refused, exit 3 ("could
+        # not"), as --check says for a hook that cannot run.
+        refused = org_managed.refusal(args.org_agent)
+        if refused:
+            print(refused, file=sys.stderr)
+            return 3
         if args.org_agent == "codex":
             sys.stdout.write(org_managed.codex_text())
             print(org_managed.codex_notes(), file=sys.stderr)
@@ -4085,7 +4213,9 @@ def _dispatch(argv: list[str] | None = None) -> int:
         print(_json.dumps(org_report.build(
             tool_names=args.tool_names or bool(chosen.get("tool_names")),
             hostname=args.hostname or bool(chosen.get("hostname")),
-            member=args.member or str(chosen.get("member") or ""),
+            # The anchor's label wins over the flag too: it is what would be sent.
+            member=org_send.managed_member() or args.member or org_send.member_label(chosen),
+            member_source=org_send.member_source({"member": args.member} if args.member else chosen),
             # Not joined: a join now shows the checks, so they would be sent.
             checks=org.sends_checks(chosen) if chosen else True,
             # ...and the servers never checked, once the plane's last reply said it takes them.
@@ -4595,6 +4725,10 @@ def _protection_nudge(has_servers: bool) -> None:
               "guard probe failed. Run `mcpgawk guard status`.\n")
         return
     off, broken, on, personal = coverage
+    if _HOOK_BLOCKED:
+        # PROPOSED by Claude, NOT a founder decision (2026-12-10): the words status uses.
+        from .status import BLOCKED_HOOK_FIX, BLOCKED_HOOK_WORDS
+        print(f"  {_and_join(_HOOK_BLOCKED)}: {BLOCKED_HOOK_WORDS}. {BLOCKED_HOOK_FIX}.\n")
     if personal:
         # Runs and checks, set up for a personal machine on an organisation machine: APPROVED
         # words (FOUNDER 8 Dec 2026, hold.STALE_HOOK_WORDS), never "cannot run".
@@ -4727,6 +4861,10 @@ def _and_join(names: "list[str]") -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
+#: The agents `_hook_coverage` last found BLOCKED (guard.BLOCKED), as display names.
+_HOOK_BLOCKED: list = []
+
+
 def _hook_coverage() -> "tuple[list[str], list[str], list[str], list[str]] | None":
     """(off, broken, on, personal): the hook-capable agents WITH SERVERS ON THIS MACHINE, by the
     state of their own hook, as display names. None when the probe itself failed. `personal` (a
@@ -4745,6 +4883,7 @@ def _hook_coverage() -> "tuple[list[str], list[str], list[str], list[str]] | Non
 
     Never raises — an advisory probe must not fail a completed scan — but "I could not tell" is
     its own answer, and the caller says so instead of picking the reassuring one."""
+    _HOOK_BLOCKED[:] = []
     try:
         from .discover import discover_servers
         from .status import HOOK_CAPABLE, _label, agents_on_this_machine, hook_health_by_client
@@ -4756,8 +4895,11 @@ def _hook_coverage() -> "tuple[list[str], list[str], list[str], list[str]] | Non
             if any(h in ("ok", "stale") for h in health.values()):
                 return [], [], [], []
             present = ["claude-code"]
+        # A machine-wide hook this account cannot run (guard.BLOCKED) is neither off nor checking:
+        # every call is refused. Kept apart (`_HOOK_BLOCKED`) so the 4-tuple stays as it was.
+        _HOOK_BLOCKED[:] = [_label(c) for c in present if health.get(c) == "blocked"]
         off = [_label(c) for c in present
-               if health.get(c, "absent") not in ("ok", "broken", "stale")]
+               if health.get(c, "absent") not in ("ok", "broken", "stale", "blocked")]
         broken = [_label(c) for c in present if health.get(c) == "broken"]
         on = [_label(c) for c in present if health.get(c) in ("ok", "stale")]
         personal = [_label(c) for c in present if health.get(c) == "stale"]

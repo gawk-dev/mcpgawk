@@ -18,7 +18,8 @@ approved (its name holds a fresh random part). It does NOT prove the agent loade
 "hook in a real session" check in `mcpgawk org status` (org_ticks) shows that.
 
 Exits, from the CLI's table: 0 the file is there and the hook blocked; 1 the hook ran but did not
-block, or did not answer in time; 3 no file, or its hook cannot run.
+block, or did not answer in time; 3 no file, or its hook cannot run (in this account, or, since
+2026-12-10, in any other account on this machine).
 
 Stated limit: the command is run by /bin/sh as written (shell form). An exec-form entry (Claude Code
 on Windows) is run as its joined text.
@@ -55,14 +56,37 @@ def _placed(agent: str) -> tuple[str | None, str | None, str | None]:
     if not pinned:
         return where, cmds[0], ("it does not set hooks = true in [features], so a user who turned "
                                 "hooks off runs none")
-    if not guard._still_runs(cmds[0]):
+    m = guard._HOOK_CMD.match(cmds[0])
+    here = None
+    if m is not None:
+        from . import hook_access
+        here = (hook_access.this_account_problem(m.group(1), executable=True)
+                or hook_access.this_account_problem(m.group(2), executable=False))
+    if here and not here.endswith(" is missing"):
+        return where, cmds[0], f"this account cannot run the hook it names: {here}"
+    if not guard._still_runs(cmds[0]) or here:
         return where, cmds[0], "the Python or hook script it names is gone, so the hook cannot run"
+    # Every account, not only this one (2026-12-10): the file is machine-wide.
+    from . import org_managed
+    if m is not None and (why := org_managed.every_account_problem(m.group(1), m.group(2))):
+        return where, cmds[0], ("another account on this machine cannot run the hook it names: "
+                                f"{why}. In that account every MCP call is blocked")
     return where, cmds[0], None
+
+
+def _cwd() -> str:
+    """The folder the check runs from, or the home folder when this account cannot open it
+    (`sudo -u other mcpgawk org managed-files --check` from a private home): the probe call needs a
+    cwd, not this one."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.path.expanduser("~")
 
 
 def _event(fmt: str, server: str, call_id: str) -> dict[str, Any]:
     return {"session_id": call_id, "tool_use_id": call_id, "hook_event_name": "PreToolUse",
-            "cwd": os.getcwd(), "tool_name": f"mcp__{server}__probe", "tool_input": {}}
+            "cwd": _cwd(), "tool_name": f"mcp__{server}__probe", "tool_input": {}}
 
 
 def _blocked(stdout: str) -> bool:
@@ -98,7 +122,7 @@ def _run(command: str, stdin: str, timeout: float) -> tuple[int | None, str, str
 
 
 def check(agent: str = "claude-code", say=print) -> int:
-    from . import guard, guard_hook
+    from . import guard, guard_hook, org_managed
     name, fmt = NAMES[agent]
     say(f"mcpgawk org managed-files --check ({name})")
     where, command, why = _placed(agent)
@@ -110,6 +134,9 @@ def check(agent: str = "claude-code", say=print) -> int:
     say(f"  file: {where}")
     if why:
         say(f"  ✗ {why}.")
+        if "account" in why:
+            for line in org_managed.fix_lines(agent):
+                say(f"    {line}")
         return 3
     call_id = f"mcpgawk-check-{uuid.uuid4().hex}"
     server = f"mcpgawk-check-{call_id[-12:]}"

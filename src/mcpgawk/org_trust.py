@@ -62,6 +62,8 @@ _GROUP = re.compile(r"^(\*|[A-Za-z0-9._-]{1,64}(/[A-Za-z0-9._-]{1,64}){0,7})$")
 #: and the machine token in the clear, so it is refused.
 PLANE_ADDRESS = re.compile(r"^(https://[^/\s]+|http://(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?)(/\S*)?$")
 _ENROLMENT = re.compile(r"^gawkorg\.[a-z0-9]{8,24}\.[A-Za-z0-9_-]{32,128}$")
+#: The characters the plane's report cleaner turns into spaces.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,7 @@ class OrgAnchor:
     enrolment_key: str | None = None
     keys: tuple[ApproverKey, ...] = ()
     group: str = "*"
+    member: str | None = None
     why: str | None = None
     path: Path | None = None
 
@@ -175,8 +178,15 @@ def _parse(doc: Any) -> dict[str, Any]:
     group = doc.get("group", "*")
     if not isinstance(group, str) or not _GROUP.match(group):
         raise _Bad("the group is malformed (use names like engineering/backend)")
+    # The person's label, when device management writes one per laptop (`org member`, FOUNDER 9 Dec
+    # 2026 "1 yes"; PROPOSED by Claude: the field and that a person cannot change it). Optional, and
+    # a malformed one is ignored rather than distrusting the anchor: a label never decides a block.
+    member = doc.get("member")
+    member = member.strip() if isinstance(member, str) and member.strip() else None
+    if member is not None and (len(member) > 200 or _CONTROL.search(member)):
+        member = None
     return {"organisation": org.strip(), "name": name, "plane": plane.rstrip("/"),
-            "enrolment_key": enrol, "keys": tuple(keys), "group": group}
+            "enrolment_key": enrol, "keys": tuple(keys), "group": group, "member": member}
 
 
 def read_org_anchor() -> OrgAnchor:

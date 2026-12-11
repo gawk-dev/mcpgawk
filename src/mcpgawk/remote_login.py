@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import state_home
+from .launch_env import server_env
 
 #: Launchers that proxy to a remote server behind an interactive browser sign-in.
 _WRAPPERS = ("mcp-remote", "mcp_remote")
@@ -472,7 +473,7 @@ def inband_login(url: str | None = None, headers: dict[str, str] | None = None,
         if command:
             from mcp.client.stdio import StdioServerParameters, stdio_client
             params = StdioServerParameters(command=command, args=list(args or []),
-                                           env=dict(env or {}))
+                                           env=server_env(env))
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
                     return await _drive(session)
@@ -555,7 +556,7 @@ def inband_setup(command: str, args: list[str], env: dict[str, str],
     async def _go() -> tuple[str, str] | None:
         from mcp.client.session import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
-        params = StdioServerParameters(command=command, args=list(args), env=dict(env))
+        params = StdioServerParameters(command=command, args=list(args), env=server_env(env))
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -764,7 +765,7 @@ def held_session(url: str | None = None, *, command: str | None = None,
             if command:
                 from mcp.client.stdio import StdioServerParameters, stdio_client
                 params = StdioServerParameters(command=command, args=list(args or []),
-                                               env=dict(env or {}))
+                                               env=server_env(env))
                 # The child's stderr is CAPTURED, as `probe_stdio` captures it: through the
                 # inherited stderr, mcp-remote's `[pid] [Local→Remote] tools/call` chatter and its
                 # shutdown `DOMException [AbortError]` stack trace landed in the middle of the

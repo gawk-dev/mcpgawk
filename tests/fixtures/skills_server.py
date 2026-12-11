@@ -41,7 +41,9 @@ def send(msg: dict) -> None:
 
 
 def skills() -> list:
-    with open(os.environ["SKILLS_FILE"]) as fh:
+    # SKILLS_FILE, else the first argument: a test that must give two launchers the same server
+    # without a config env (which the scan fingerprints into the key) names the file in argv.
+    with open(os.environ.get("SKILLS_FILE") or sys.argv[1]) as fh:
         return json.load(fh)
 
 

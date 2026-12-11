@@ -398,9 +398,9 @@ def test_every_surface_gives_the_same_answer_about_the_gateway(machine, monkeypa
                 f"{where}: {name} confuses grace with ended"
         if run != "unreadable":
             verb = _LAPSE_VERB[lic].capitalize()
-            assert (f"{verb} at https://mcp.gawk.dev/pricing.html to use the paid features again."
+            assert (f"{verb} at https://mcp.gawk.dev/{verb.lower()} to use the paid features again."
                     in stat), f"{where}: status omits the {verb} link: {stat[:600]}"
-            assert (f'<a href="https://mcp.gawk.dev/pricing.html">{verb}</a> to use the paid '
+            assert (f'<a href="https://mcp.gawk.dev/{verb.lower()}">{verb}</a> to use the paid '
                     "features again.</div>") in html, f"{where}: the Gateway pane omits the {verb} link"
     if lic == "unchecked":
         assert "could not check the licence" in tab.lower(), f"{where}: {tab[:400]}"
