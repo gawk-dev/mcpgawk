@@ -6,6 +6,7 @@ and it's the user's own machine. No sync, no cloud.
 from __future__ import annotations
 
 import hashlib
+import copy
 import json
 import os
 import re
@@ -1025,6 +1026,12 @@ def projection_path(path: str | None = None) -> str:
 #: `{"by": "url"|"package", "id": <digest>}` or `{"by": "config"}`. Digest only, never the URL.
 ORG_REF_KEY = "org_ref"
 
+#: Key on a server ENTRY keyed by its config identity (`legacy_key_for`) because another entry
+#: asserts the same name: the asserted key it stands in for (`mcp:<name>`, with any login
+#: discriminator). Written by the sighting writer so the split is a durable fact of the store, not
+#: something re-derived from which siblings answered this time (spec-stable-entry-key, C4).
+SPLIT_OF_KEY = "split_of"
+
 
 def _org_ids(store: dict[str, Any]) -> dict[str, list[str]]:
     """`{key: [organisation id, old id]}` (old id only for a re-keyed nameless server), the ids
@@ -1602,8 +1609,15 @@ def _scrub_leaked_identities(store: dict[str, Any]) -> int:
 def record(key: str, rec: dict[str, Any], path: str | None = None,
            keep: int = 50, migrate_from: tuple[str, ...] = (),
            alias: str | None = None, adopt_first: bool = True,
-           org: dict[str, Any] | None = None) -> dict[str, Any] | None:
+           org: dict[str, Any] | None = None, split_of: str | None = None,
+           converge: bool = False, judged_by: str | None = None) -> dict[str, Any] | None:
     """Append `rec` under `key` and return the APPROVED baseline, the whole cycle under one lock.
+
+    `split_of`: the asserted key this config-identity record stands in for (SPLIT_OF_KEY).
+    `converge`: after writing, take `alias` off other records that carry the same surface
+    (`_converge_alias`, spec-stable-entry-key C8/C9). Only the sighting writer asks for it.
+    `judged_by`: the asserted record this entry was judged by before it was kept apart; its
+    person approval is taken onto `key` when `key` has none (`_take_person_approval`).
 
     `org`: a nameless server's organisation identity (snapshot.org_ref), kept on the ENTRY, not the
     sighting, so a writer that has no config entry (wrap, a reduced record) never makes it flap.
@@ -1637,7 +1651,8 @@ def record(key: str, rec: dict[str, Any], path: str | None = None,
     if alias and _is_adhoc_target(alias):
         alias = adhoc_target(alias)      # at the write, so no caller can store a key in a URL
     try:
-        return _record_locked(key, rec, path, keep, migrate_from, alias, adopt_first, org)
+        return _record_locked(key, rec, path, keep, migrate_from, alias, adopt_first, org,
+                              split_of, converge, judged_by)
     except Exception:
         # A record that fails must not leave yesterday's row saying ok: the store as it was on
         # disk (nothing half-written is saved) gains a mark, the row goes unverified, and the
@@ -1670,10 +1685,13 @@ def mark_record_failed(key: str, path: str | None = None, when: str | None = Non
 
 def _record_locked(key: str, rec: dict[str, Any], path: str, keep: int,
                    migrate_from: tuple[str, ...], alias: str | None, adopt_first: bool,
-                   org: dict[str, Any] | None) -> dict[str, Any] | None:
+                   org: dict[str, Any] | None, split_of: str | None = None,
+                   converge: bool = False, judged_by: str | None = None) -> dict[str, Any] | None:
     with locked(path):
         store = load(path)
         adopted = _migrate(store, key, migrate_from, alias)
+        if judged_by and judged_by != key and not adopted:
+            _take_person_approval(store, key, judged_by, alias)
         base = approved(store, key)
         entry = server_entry(store, key)
         entry.pop(RECORD_FAILED_KEY, None)
@@ -1703,7 +1721,11 @@ def _record_locked(key: str, rec: dict[str, Any], path: str, keep: int,
             entry["aliases"] = sorted(set(entry.get("aliases", [])) | {alias})
         if isinstance(org, dict) and org.get("by") in ("url", "package", "config"):
             entry[ORG_REF_KEY] = {k: str(v) for k, v in org.items() if k in ("by", "id")}
+        if isinstance(split_of, str) and split_of.startswith("mcp:") and not key.startswith("mcp:"):
+            entry[SPLIT_OF_KEY] = split_of
         append(store, key, rec, keep=keep)
+        if converge:
+            _converge_alias(store, key, alias)
         surfaces = _signed_surfaces(path)
         if surfaces:
             _keep_org_surfaces(entry, surfaces)
@@ -2656,9 +2678,27 @@ def _migrate(store: dict[str, Any], key: str, legacy_keys: tuple[str, ...],
             continue
         if not _may_adopt(servers[old], old, alias):
             continue
+        source = servers[old]
+        others = [a for a in (source.get("aliases") or []) if a != alias]
         # Creates the new key, so it goes through the same gate as any other creation — a
         # migration must not be the one path that can mint an entry nothing validated.
-        server_entry(store, key).update(servers.pop(old))
+        if alias and others and old.startswith("mcp:") and not key.startswith("mcp:"):
+            # THE SOURCE STILL SERVES OTHER CONFIG NAMES (review M2b, 14 Dec 2026). Popping it
+            # took the record, and the approval, away from every other entry it answered to: their
+            # next sighting was a first sighting, so a hostile surface became its own baseline.
+            # Copy it whole (history, approval, holds, signatures as they are) and take only the
+            # migrating name off the source. A signature binds its key, so on a locked machine the
+            # copy's does not verify and the copy is held until a person approves (fails closed).
+            # ONLY for a split (a shared `mcp:` record onto an entry's config identity), where the
+            # other names assert the same name with the same login, so the approval was already
+            # theirs. A move onto a login-discriminated key (`mcp:N#fp`) still pops: there the
+            # other names may be a different account, and keeping the approval for them is the
+            # conflation the login discriminator exists to end (R4). A move between config
+            # identities (re-masked ad-hoc keys, transport variants) is one entry's own record.
+            server_entry(store, key).update(copy.deepcopy(source))
+            source["aliases"] = others
+        else:
+            server_entry(store, key).update(servers.pop(old))
         return True
     return False
 
@@ -2764,6 +2804,212 @@ def key_for(snap: ServerSnapshot, target: str | None = None) -> str:
         # revision is nameless: `server/discover` carries no serverInfo (probe._snapshot).
         return f"{snap.transport}:{adhoc_target(target)}"
     return legacy_key_for(snap)
+
+
+def _latest_pin(entry: Any) -> str | None:
+    hist = entry.get("history") if isinstance(entry, dict) else None
+    last = hist[-1] if isinstance(hist, list) and hist else None
+    pin = last.get("pin") if isinstance(last, dict) else None
+    return pin if isinstance(pin, str) and pin else None
+
+
+def _person_approved(entry: Any) -> bool:
+    """An approval a PERSON gave (`approve`), not trust-on-first-use, not `approved()`'s fallback
+    to the oldest sighting, and not a server held as appeared."""
+    return (isinstance(entry, dict) and isinstance(entry.get("approved"), dict)
+            and entry.get("approved_via") == "approve"
+            and isinstance(entry.get("approved_at"), str) and bool(entry.get("approved_at"))
+            and not entry.get(AWAITING_APPROVAL))
+
+
+#: Holds kept on an entry OFF its pins. A record carrying any of them still refuses calls whatever
+#: its pins say, so convergence never takes an alias off it.
+_HOLD_KEYS = ("changed_since_approval", "tools_changed_since_approval", "record_failed",
+              "awaiting_approval")
+
+
+def _full_length(entry: dict[str, Any], key: str, lock: Any) -> "tuple[Any, Any] | None":
+    """`(approved strong, latest strong)` as comparable tuples, or None when this entry cannot give
+    full-length evidence for BOTH, or this machine may not trust its approval's (`strong_trust`).
+    Pin-only evidence is never enough: equal 16-hex pins are the weakness 0.1.105 closed."""
+    from . import surface_judge
+    if strong_trust(entry, key, lock) != "trusted":
+        return None
+    approved_strong = surface_judge.valid_strong(entry.get("approved"))
+    hist = entry.get("history")
+    latest = hist[-1] if isinstance(hist, list) and hist else None
+    latest_strong = surface_judge.strong_of(latest)
+    if approved_strong is None or latest_strong is None:
+        return None
+
+    def core(st: dict[str, Any]) -> Any:
+        return (st.get("pin"), st.get("names_digest"),
+                tuple(sorted((st.get("items2") or {}).items())),
+                tuple(sorted((st.get("schemas2") or {}).items())))
+    return core(approved_strong), core(latest_strong)
+
+
+def split_exists(servers: dict[str, Any], snap: ServerSnapshot, asserted: str) -> bool:
+    """Does the store already keep this config entry apart from others asserting `asserted`?
+
+    True when the entry's config-identity record (`legacy_key_for`) lists the entry and either
+    carries SPLIT_OF_KEY naming `asserted`, or (a store written before the marker) the asserted
+    record lists the entry too AND both records' latest sightings carry the same pin. The pin is
+    what ties an unmarked config-identity record to the asserted name; without it a lone record
+    from when the server was signed out (it asserted nothing) would capture every later signed-in
+    sighting. A lone config-identity record with no asserted twin is not a split, so it still
+    migrates onto the asserted key as before (B3, the signed-out re-sighting)."""
+    name = snap.name
+    if not isinstance(name, str) or name in SYNTHETIC_NAMES or not asserted.startswith("mcp:"):
+        return False
+    own = servers.get(legacy_key_for(snap))
+    if not isinstance(own, dict) or name not in (own.get("aliases") or []):
+        return False
+    marked = own.get(SPLIT_OF_KEY)
+    if isinstance(marked, str) and marked:
+        return marked == asserted
+    twin = servers.get(asserted)
+    if not isinstance(twin, dict) or name not in (twin.get("aliases") or []):
+        return False
+    pin = _latest_pin(own)
+    return pin is not None and pin == _latest_pin(twin)
+
+
+def entry_key(store: dict[str, Any], snap: ServerSnapshot, alias: str | None = None,
+              collided: "frozenset[str] | set[str]" = frozenset()) -> str:
+    """THE key a sighting of this config entry is written under, for every writer (the scan's main
+    pass, the sign-in pass, a failed record, wrap). A function of the entry and the store, never of
+    which siblings answered or which writer wrote (spec-stable-entry-key, 14 Dec 2026).
+
+    A named server keys `mcp:<name>` (C1) unless another configured entry asserts the same name
+    (`collided`, C2/C3) or the store already keeps this entry apart (`split_exists`, C4); then its
+    config identity. Nameless and ad-hoc servers are unchanged (C6)."""
+    asserted = key_for(snap, target=alias)
+    if not asserted.startswith("mcp:"):
+        return asserted
+    if asserted in collided or split_exists(store.get("servers") or {}, snap, asserted):
+        return legacy_key_for(snap)
+    return asserted
+
+
+def stored_assertions(servers: dict[str, Any], name: str) -> set[str]:
+    """The asserted keys config entry `name` is ALREADY kept apart from, by a split on file: its
+    config-identity record carrying SPLIT_OF_KEY, or (before the marker) that record listing it
+    beside an `mcp:` record that lists it too with the same latest pin (`split_exists`'s rule).
+    Feeds `_collisions` for a configured sibling that did not answer this scan (C3).
+
+    An `mcp:N` record that merely lists the sibling creates no split (review M2a, 14 Dec 2026):
+    counting it split a shared record whenever one twin was quiet, and the migration then moved
+    the approval away from the twin. A bare config-identity record ties `name` to nothing either:
+    it may be a nameless server's (C6)."""
+    if not isinstance(name, str) or name in SYNTHETIC_NAMES:
+        return set()
+    found: set[str] = set()
+    for t in _TRANSPORTS:
+        own = servers.get(f"{t}:{name}")
+        if not isinstance(own, dict) or name not in (own.get("aliases") or []):
+            continue
+        marked = own.get(SPLIT_OF_KEY)
+        if isinstance(marked, str) and marked:
+            if marked.startswith("mcp:"):
+                found.add(marked)
+            continue
+        pin = _latest_pin(own)
+        if pin is None:
+            continue
+        for key, rec in servers.items():
+            if (isinstance(key, str) and key.startswith("mcp:") and isinstance(rec, dict)
+                    and name in (rec.get("aliases") or []) and _latest_pin(rec) == pin):
+                found.add(key)
+    return found
+
+
+#: What `_take_person_approval` never copies: the record's own identity, sightings and holds.
+_NOT_APPROVAL = frozenset({"aliases", "history", "split_of", "org_ref", "record_failed",
+                           "awaiting_approval", "appeared_at", "changed_since_approval",
+                           "tools_changed_since_approval"})
+
+
+def _take_person_approval(store: dict[str, Any], key: str, source: str,
+                          alias: str | None) -> bool:
+    """A split record no person approved takes the approval of the record this entry was judged
+    by (second review, 14 Dec 2026). INVARIANT: a hostile later surface is judged as a CHANGE
+    against a person's approval, never as not-approved or a first sighting. Without this a split
+    landing on an existing config-identity record held as appeared, or approved only on first
+    sight, reported nothing and latched nothing, while `source`, approved by a person and listing
+    the entry, had judged it until then.
+
+    Copies only when `key` exists without a person approval and `source` has one and lists
+    `alias`. The approval copied is one a person gave, of the surface they saw: nothing is
+    approved that a person did not approve, and a trust-on-first-use baseline (possibly of the
+    hostile surface) is replaced by the stricter one. The record's own sightings and holds stay;
+    `source`'s latches come along when the record has none. A signature binds its key, so on a
+    locked machine the copy does not verify and the call is held (fails closed)."""
+    servers = store.get("servers") or {}
+    dest, src = servers.get(key), servers.get(source)
+    if (not isinstance(dest, dict) or _person_approved(dest) or not _person_approved(src)
+            or not alias or alias not in (src.get("aliases") or [])):
+        return False
+    for f in [f for f in dest if f not in _NOT_APPROVAL]:
+        dest.pop(f)
+    dest.update({f: copy.deepcopy(v) for f, v in src.items() if f not in _NOT_APPROVAL})
+    dest.pop(AWAITING_APPROVAL, None)
+    dest.pop("appeared_at", None)
+    for latch in (REVIEW_KEY, REVIEW_TOOLS_KEY):
+        if latch not in dest and latch in src:
+            dest[latch] = copy.deepcopy(src[latch])
+    return True
+
+
+def _converge_alias(store: dict[str, Any], keeper: str, alias: str | None) -> list[str]:
+    """Take `alias` off every OTHER record once the keeper (where this entry's sightings now go)
+    provably carries the same surface, so the guard resolves the alias to one record
+    (spec-stable-entry-key C8, tightened after review, 14 Dec 2026).
+
+    Removed from record R only when ALL hold:
+      (a) the keeper K was approved by a person (`approve`, not trust-on-first-use);
+      (b) R carries no hold kept off the pins (`_HOLD_KEYS`: the latch, the per-tool latch, a
+          failed record, appeared);
+      (c) R is approved, and the surface judge finds R's latest sighting identical to R's approval
+          (S0, verified, every item ok), so R's own guard row gives no deny for any tool;
+      (d) full-length evidence on both, trusted on this machine: R's approved and latest
+          `strong` records equal K's approved and latest.
+    Anything else leaves everything as it is: the alias stays on several records and the guard
+    keeps refusing it as ambiguous (C9, fails closed). Never deletes a record, never moves or
+    creates an approval: only the alias list changes. Returns the records the alias was taken
+    off."""
+    from . import surface_judge
+    servers = store.get("servers") or {}
+    k = servers.get(keeper)
+    if (not alias or alias in SYNTHETIC_NAMES or _is_adhoc_target(alias)
+            or not _person_approved(k)):
+        return []
+    lock = _machine_lock()
+    k_evidence = _full_length(k, keeper, lock)
+    if k_evidence is None:
+        return []
+    shed: list[str] = []
+    for other, rec in servers.items():
+        if other == keeper or not isinstance(rec, dict):
+            continue
+        aliases = rec.get("aliases")
+        if not isinstance(aliases, list) or alias not in aliases:
+            continue
+        if any(rec.get(h) for h in _HOLD_KEYS) or not isinstance(rec.get("approved"), dict):
+            continue
+        hist = rec.get("history")
+        latest = hist[-1] if isinstance(hist, list) and hist else None
+        verdict = judgement(rec, other, latest, lock)
+        # A schema change alone is never a hold (surface_judge, N1), so it is not checked here:
+        # R's row would deny nothing for it, and (d) makes the keeper carry the same change.
+        if (verdict is None or verdict.state != surface_judge.S0 or not verdict.verified
+                or verdict.differs):
+            continue
+        if _full_length(rec, other, lock) != k_evidence:
+            continue
+        rec["aliases"] = [a for a in aliases if a != alias]
+        shed.append(other)
+    return shed
 
 
 def legacy_key_for(snap: ServerSnapshot) -> str:

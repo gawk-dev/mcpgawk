@@ -1754,11 +1754,46 @@ def _approve(args) -> int:
     return 0
 
 
+def _unseen_split(store: dict, unseen: list[str]) -> "tuple[list[str], list[str]] | None":
+    """(did not answer, no settings reach it) for approvals with no full-length record, or None
+    when the agent settings cannot be read (the caller then says the older, general sentence).
+
+    A record that names a URL is reached when that URL is in the settings now, as a server's url
+    or in its launch line (mcp-remote, wrap): zoho-mail-hello now points at a different URL, so
+    the record of the old URL is reached by nothing, though the name is still listed. A record
+    with no URL is reached when one of its settings names is listed. A second record answering to
+    the same name proves nothing (MEASURED 14 Dec 2026: kite answered as Kite MCP Server in one
+    scan and as its own stdio record in the next), so it never makes a listed server "gone".
+    Reached and still without a full-length record means the last scan got no answer from it."""
+    try:
+        from .discover import discover_servers
+        found = discover_servers()
+        entries = found[0] if isinstance(found, tuple) else found
+    except Exception:                              # noqa: BLE001 - fall back, never guess
+        return None
+    listed_names: set[str] = set()
+    listed_urls: set[str] = set()
+    for disp, e in (entries or {}).items():
+        listed_names.add(str(disp))
+        e = e if isinstance(e, dict) else {}
+        for part in [e.get("url")] + list(e.get("args") or []):
+            if isinstance(part, str) and "://" in part:
+                listed_urls.add(part)
+    servers = store.get("servers") or {}
+    silent, gone = [], []
+    for key in unseen:
+        aliases = [str(a) for a in ((servers.get(key) or {}).get("aliases") or [])]
+        urls = {a for a in aliases if "://" in a}
+        reached = bool(urls & listed_urls) if urls else bool(set(aliases) & listed_names)
+        (silent if reached else gone).append(key)
+    return silent, gone
+
+
 def _approve_stronger(args) -> int:
     """`mcpgawk approve --stronger` (FOUNDER, 12 Dec 2026): approve again, exactly as last seen,
     every server that has NOT changed since an approval made on the older check. The same
     gate, the same preview and the same passphrase as `approve`; a changed server is left for
-    `approve SERVER`. Every sentence here is PROPOSED, awaiting approval."""
+    `approve SERVER`. Its sentences were approved by the founder on 14 Dec 2026."""
     path = history.default_path()
     store, _store_err = _store_or_say_why(path)
     _warn_if_store_unreadable(_store_err)
@@ -1778,10 +1813,23 @@ def _approve_stronger(args) -> int:
             print(f"Not moved ({len(changed)}), because mcpgawk cannot confirm they are unchanged: "
                   f"{', '.join(name(k) for k in changed)}. Approve each one on its own: "
                   f"`mcpgawk approve SERVER` (it shows what changed first).")
-        if unseen:
+        split = _unseen_split(store, unseen) if unseen else None
+        if split is None and unseen:
             print(f"Not moved ({len(unseen)}), because this version of mcpgawk has not scanned them "
                   f"yet: {', '.join(name(k) for k in unseen)}. Run `mcpgawk scan`, then "
                   f"`mcpgawk approve --stronger` again.")
+        elif split is not None:
+            silent, gone = split
+            # FOUNDER 14 Dec 2026 ("yes"): the founder had just scanned, and the one sentence
+            # above told him to scan again for servers a scan cannot reach. Two cases, two answers.
+            if silent:
+                print(f"Not moved ({len(silent)}), because they did not answer the last scan: "
+                      f"{', '.join(name(k) for k in silent)}. When they are reachable, run "
+                      f"`mcpgawk scan`, then `mcpgawk approve --stronger` again.")
+            if gone:
+                print(f"Nothing to do for {len(gone)} that no agent's settings reach any more: "
+                      f"{', '.join(name(k) for k in gone)}. If you add one back, run "
+                      f"`mcpgawk scan`, then `mcpgawk approve --stronger`.")
     if not targets:
         return 0
     shown = {key: history.last(store, key) for key in targets}
@@ -3645,18 +3693,36 @@ def _with_org_ref(snap, entry: dict[str, Any]):
     return replace(snap, org_ref=_org_ref(snap, entry))
 
 
-def _collisions(snaps) -> set[str]:
+def _collisions(snaps, configured=()) -> set[str]:
     """The identity keys that more than one recordable server asserts — ONE rule for every
     recording path. Two config entries asserting the same name would otherwise overwrite each
     other's history every scan (drift flaps forever); where a scan sees a collision, those entries
     stay distinct by their config identity (`legacy_key_for`). The sign-in re-probe used to skip
     this and key by the asserted name alone, so two auth-gated servers sharing a name keyed
-    differently depending on which path measured them (recorded 2026-08-27, fixed 2026-09-03)."""
+    differently depending on which path measured them (recorded 2026-08-27, fixed 2026-09-03).
+
+    A configured sibling that did NOT answer this time still counts, by what the store says it
+    asserts (`history.stored_assertions`): counting only the siblings that answered put an entry
+    on `mcp:<name>` whenever its twin failed and on its config identity whenever both answered,
+    three records for one server on the founder's machine (spec-stable-entry-key C3, 14 Dec 2026).
+    `configured`: every configured entry name, beyond the snapshots given."""
     seen: dict[str, int] = {}
+    answered: set[str] = set()
     for sn in snaps:
         if history.should_record(sn):
             k = history.key_for(sn)
             seen[k] = seen.get(k, 0) + 1
+            answered.add(sn.name)
+    quiet = ({sn.name for sn in snaps} | set(configured or ())) - answered
+    if quiet and seen:
+        try:
+            servers = history.load(history.default_path()).get("servers") or {}
+        except Exception:                           # noqa: BLE001 - this scan's siblings still count
+            servers = {}
+        for name in quiet:
+            for k in history.stored_assertions(servers, name):
+                if k in seen:
+                    seen[k] += 1
     return {k for k, n in seen.items() if n > 1}
 
 
@@ -3672,7 +3738,8 @@ MEASURE_FAILED_WORDS = ("mcpgawk: could not check {name} ({why}); the other serv
                         "scanned.")
 
 
-def _measure_each(snaps: list, *, track: bool, now: str, alias_of=None) -> tuple[list, list]:
+def _measure_each(snaps: list, *, track: bool, now: str, alias_of=None,
+                  configured=()) -> tuple[list, list]:
     """`(snaps, measurements)` with every server that could not be measured left out, said, and
     (when the scan records) marked as a failed record, so its guard row goes unverified until a
     scan records it (third review, round 2, 13 Dec 2026). The measuring step sat outside the
@@ -3685,8 +3752,11 @@ def _measure_each(snaps: list, *, track: bool, now: str, alias_of=None) -> tuple
             if track:
                 try:
                     alias = alias_of(sn) if alias_of is not None else None
-                    history.mark_record_failed(history.key_for(sn, target=alias),
-                                               history.default_path(), now)
+                    # The key the scan would have recorded it under: the same collision set.
+                    history.mark_record_failed(
+                        history.entry_key(history.load(history.default_path()), sn, alias,
+                                          _collisions(snaps, configured=configured)),
+                        history.default_path(), now)
                 except Exception:                   # noqa: BLE001 - the words still say it
                     pass
             words = RECORD_FAILED_WORDS if track else MEASURE_FAILED_WORDS
@@ -3709,8 +3779,7 @@ def _record_sighting(sn, m, *, now: str, collided=frozenset(),
         return _record_sighting_unguarded(sn, m, now=now, collided=collided, alias=alias, hold=hold)
     except Exception as e:                          # noqa: BLE001 - one server, never the scan
         try:
-            asserted = history.key_for(sn, target=alias)
-            key = history.legacy_key_for(sn) if asserted in collided else asserted
+            key = history.entry_key(history.load(history.default_path()), sn, alias, collided)
             history.mark_record_failed(key, history.default_path(), now)
         except Exception:                           # noqa: BLE001 - the words still say it
             pass
@@ -3748,14 +3817,16 @@ def _record_sighting_unguarded(sn, m, *, now: str, collided=frozenset(),
     # load()/save() pair, two concurrent scans each diff against a baseline the other has already
     # replaced, and one server's drift history is silently lost.
     current = drift.build_record(sn, m, measured_at=now)
-    asserted = history.key_for(sn, target=alias)
-    key = history.legacy_key_for(sn) if asserted in collided else asserted
     store, _store_err = history.load_checked(history.default_path())
     if _store_err and os.path.exists(history.default_path()):
         # Every recording path comes through here (the main pass and the batched sign-in pass):
         # never record over a store that exists and cannot be read (review I2). The main pass
         # says so once and fails the scan.
         return None
+    # ONE key rule for every writer (spec-stable-entry-key, 14 Dec 2026): the entry and the store
+    # decide, not which siblings answered this scan nor whether a scan or wrap is writing.
+    asserted = history.key_for(sn, target=alias)
+    key = history.entry_key(store, sn, alias, collided)
     # `migrate_from` carries every key this server could already be recorded under — the legacy
     # `transport:name` variants (B3), the un-discriminated `mcp:<asserted>` from before the login
     # joined the identity, and `credential_shed_keys` for the reverse move made on 2026-08-27, when
@@ -3763,6 +3834,13 @@ def _record_sighting_unguarded(sn, m, *, now: str, collided=frozenset(),
     # resets must not itself cause one, in any direction.
     migrate_keys = tuple(history.legacy_identity_keys(sn)) + history.credential_shed_keys(
         store, key, sn.name)
+    if key != asserted and (alias or sn.name) in (
+            ((store.get("servers") or {}).get(asserted) or {}).get("aliases") or []):
+        # KEPT APART FROM A RECORD THIS ENTRY WAS JUDGED BY (review M2b): OUR key changed, the
+        # server did not, so the entry takes that record's approval with it (copied while the
+        # record still serves other names) and any change is drift against it, never a first
+        # sighting.
+        migrate_keys = migrate_keys + (asserted,)
     # C2 — a server that changes the name it ASSERTS gets a new key, and a new key is a first
     # sighting, which is silence. Check before recording, or the entry we would be comparing
     # against is the one we just created.
@@ -3789,7 +3867,9 @@ def _record_sighting_unguarded(sn, m, *, now: str, collided=frozenset(),
     # only for a key that is not the server's own asserted name.
     previous = history.record(key, current, migrate_from=migrate_keys, alias=alias or sn.name,
                               adopt_first=not hold,
-                              org=None if key.startswith("mcp:") else getattr(sn, "org_ref", None))
+                              org=None if key.startswith("mcp:") else getattr(sn, "org_ref", None),
+                              split_of=asserted if key != asserted else None, converge=True,
+                              judged_by=asserted if key != asserted else None)
     # Held: kept, not adopted. Read back rather than inferred from `hold`, because `record` also
     # holds a server that was ALREADY awaiting approval whatever this caller passed.
     held_now = previous is None and key in history.held(history.load())
@@ -4713,7 +4793,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
     snaps, measurements = _measure_each(
         snaps, track=bool(getattr(args, "track", False)),
         now=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        alias_of=lambda sn: _adhoc_name(sn.name, entries.get(sn.name)))
+        alias_of=lambda sn: _adhoc_name(sn.name, entries.get(sn.name)), configured=entries)
     # Cross-server signals need all snapshots together; merge into each involved server's signals.
     # Two DISTINCT techniques, both requiring the whole inventory:
     #   name-collision      — two servers expose the same tool name (one shadows the other)
@@ -4770,7 +4850,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
         # other's history every scan and drift flaps forever — and a false alarm that fires every
         # run trains the user to ignore the one signal that matters. Where a scan sees a collision,
         # keep those entries distinct by their config identity instead.
-        collided = _collisions(snaps)
+        collided = _collisions(snaps, configured=entries)
         # AN UNREADABLE STORE IS NOT AN EMPTY ONE (review I2, 2026-11-12). `record` loads through
         # `history.load`, which reads a corrupt file as {}: every server then looked like a first
         # sighting, its CURRENT tools became the approved baseline, drift was never reported and
@@ -5473,7 +5553,7 @@ def _offer_batched_auth(rows: list, args, entries: dict, *,
                   file=sys.stderr)
             continue
         measured.append((row, snap))
-    collided = _collisions(list(fleet_snaps) + [snap for _, snap in measured])
+    collided = _collisions(list(fleet_snaps) + [snap for _, snap in measured], configured=entries)
     for row, snap in measured:
         # The row is replaced by a REAL measurement of the now-authenticated server, built through
         # the same label path as the original pass — so the refreshed row cannot disagree with the

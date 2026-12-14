@@ -80,3 +80,37 @@ def test_a_real_rename_with_a_CHANGED_surface_still_fires(monkeypatch, tmp_path)
     out = cli._record_sighting(_snap(None), _meas("PIN-CHANGED"), now=NOW)    # new key AND new surface
     assert out.reidentified_from == "mcp:Kite MCP Server", (
         "a rename with a changed tool surface was silently suppressed — rug-pull evasion is back")
+
+
+# ── spec-stable-entry-key (14 Dec 2026): a key that already exists ─────────────────────────────
+def test_a_signed_in_sighting_with_a_split_already_on_file_stays_on_it(monkeypatch, tmp_path):
+    """C4: kite already kept apart under its config identity (both entries answered once) stays
+    there when signed in alone, with no rename alarm and no third record."""
+    _store(monkeypatch, tmp_path)
+    cli._record_sighting(_snap("Kite MCP Server"), _meas("PIN-A"), now=NOW,
+                         collided={"mcp:Kite MCP Server"})
+    out = cli._record_sighting(_snap("Kite MCP Server"), _meas("PIN-A"), now=NOW)
+    assert out.key == "stdio:kite"
+    assert out.reidentified_from is None
+    assert set(history.load()["servers"]) == {"stdio:kite"}
+
+
+def test_a_lone_signed_out_record_still_moves_to_the_asserted_name(monkeypatch, tmp_path):
+    """The split rule must not capture the signed-out record: with no asserted twin it is not a
+    split, so signing in moves it onto `mcp:<name>` exactly as before."""
+    _store(monkeypatch, tmp_path)
+    cli._record_sighting(_snap(None), _meas("PIN-A"), now=NOW)
+    out = cli._record_sighting(_snap("Kite MCP Server"), _meas("PIN-A"), now=NOW)
+    assert out.key == "mcp:Kite MCP Server"
+    assert out.reidentified_from is None
+
+
+def test_an_unmarked_twin_with_a_different_pin_is_not_a_split(monkeypatch, tmp_path):
+    """A signed-out record with a different surface beside the signed-in one ties the entry to
+    nothing: the signed-in sighting stays on `mcp:<name>`."""
+    _store(monkeypatch, tmp_path)
+    cli._record_sighting(_snap("Kite MCP Server"), _meas("PIN-A"), now=NOW)
+    cli._record_sighting(_snap(None), _meas("PIN-CHANGED"), now=NOW)
+    assert {"mcp:Kite MCP Server", "stdio:kite"} <= set(history.load()["servers"])
+    out = cli._record_sighting(_snap("Kite MCP Server"), _meas("PIN-A"), now=NOW)
+    assert out.key == "mcp:Kite MCP Server"

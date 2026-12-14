@@ -214,7 +214,10 @@ def record_baseline(session: Session, *, now: str | None = None) -> str | None:
         sighting = _record_sighting(sn, m, now=stamp)
         session.recorded = True
         session.recorded_surface = surface
-        session.key = history.key_for(sn)
+        # The key the sighting was written under (C4/C5: a split already in the store holds), so
+        # a call is checked against the record this session writes, not a sibling's.
+        session.key = (sighting.key if sighting is not None
+                       else history.entry_key(history.load(), sn))
         if sighting is None:
             return None
         if relisted is not None:
