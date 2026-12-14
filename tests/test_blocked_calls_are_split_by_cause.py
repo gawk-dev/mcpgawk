@@ -54,7 +54,7 @@ def test_the_buckets_come_from_one_function_and_unknown_is_its_own_bucket():
     rows = [{"code": decision.REASON_TOOL_CHANGED}, {"code": "something-new"}, {"code": None}, {}]
     # Every cause blocked_cause knows is a key (N2 added the not-approved code and the causes the
     # hook records in the basis); a code this build does not know is still "unrecorded".
-    assert panel.denial_causes(rows) == {"locked": 0, "changed": 1, "no_baseline": 0,
+    assert panel.denial_causes(rows) == {"locked": 0, "changed": 1, "unverified": 0, "no_baseline": 0,
                                          "stale_copy": 0, "not_approved": 0, "call": 0,
                                          "internal": 0, "fault": 0, "organisation": 0,
                                          "unrecorded": 3}

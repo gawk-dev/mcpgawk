@@ -230,7 +230,10 @@ def _printed_safely(out: str) -> None:
         assert ch == "\n" or ch.isprintable(), repr(ch)
     lines = out.splitlines()
     assert len(lines) <= cli.APPROVAL_PREVIEW_LINES + 40
-    assert max(len(line) for line in lines) <= 400
+    # A difference is printed whole (third review, round 2, 13 Dec 2026), and the store keeps at
+    # most drift.MAX_TEXT characters of a description: that, not a line width, bounds a line.
+    from mcpgawk import drift
+    assert max(len(line) for line in lines) <= drift.MAX_TEXT + 100
 
 
 def test_a_hostile_description_is_printed_safely_and_capped(store, person, capsys):  # noqa: F811

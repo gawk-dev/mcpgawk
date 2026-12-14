@@ -135,7 +135,7 @@ def test_organisation_and_undecidable_machines_say_who_decides():
     org = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 2}, baseline_total=5,
                   machine_mode="organisation")
     row = next(ln for ln in org.splitlines() if "Claude Code" in ln)
-    assert "your organisation's signed list" in row and "your administrator approves it" in row
+    assert "your organisation's signed list" in row and "your security team approves it" in row
     assert "checked against your baseline" not in row
     odd = _render(hook_health={"claude-code": "ok"}, agents={"claude-code": 2}, baseline_total=5,
                   machine_mode="undecidable", machine_mode_why="its approval anchor could not be read")

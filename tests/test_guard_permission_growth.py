@@ -45,7 +45,9 @@ def _no_behaviour(tmp_path, monkeypatch):
 
 
 def _store(tmp_path, approved_tool: dict, later_tool: dict, *, strict: bool) -> Path:
-    approved = _record(approved_tool, AT0)
+    # As `approve` keeps it: with the full-length evidence of the sighting it adopted (a default
+    # written down moves the pin; without that evidence the server is held as unverified).
+    approved = history.with_strong(_record(approved_tool, AT0))
     store = {"servers": {"mcp:notes": {"aliases": ["notes"], "approved": approved,
                                        "approved_at": AT0, "approved_via": "approve",
                                        "history": [approved, _record(later_tool, AT1)]}}}

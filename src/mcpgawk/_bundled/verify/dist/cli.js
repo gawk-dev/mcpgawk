@@ -7,7 +7,7 @@ import { serversOf, toConfig } from "./config.js";
 import { readSharedBaseline } from "./fleet.js";
 import { renderHtml } from "./html.js";
 import { toJUnit } from "./junit.js";
-import { LEGACY_PINS_SCHEMA_VERSIONS, PINS_SCHEMA_VERSION, compareSharedBaseline, diffPins, hasDrift, } from "./pins.js";
+import { LEGACY_PINS_SCHEMA_VERSIONS, PINS_SCHEMA_VERSION, compareSharedBaseline, diffServerPins, hasDrift, sharedDrift, } from "./pins.js";
 import { redactAuditEvent, redactDocument, redactText } from "./redact.js";
 import { buildReport, drifted, exitCodeForStatus, groupCheckErrors, groupEgressByHost, toCsv, } from "./report.js";
 import { fetchWithinOrigin } from "./safe-fetch.js";
@@ -333,7 +333,7 @@ licenseOpts = {}) {
             // like basis: the two halves of why this hop used to be silently inert (pins.ts).
             const results = compareSharedBaseline(shared, reports.map((r) => r.pins));
             for (const [server, c] of Object.entries(results)) {
-                driftByServer[server] = c.drift;
+                driftByServer[server] = sharedDrift(c);
                 if (hasDrift(c.drift))
                     anyDrift = true;
             }
@@ -375,12 +375,14 @@ licenseOpts = {}) {
                 ].join(""));
                 return 2;
             }
-            const priorByServer = new Map(base.pins.map((p) => [p.server, p.tools]));
+            const priorByServer = new Map(base.pins.map((p) => [p.server, p]));
             const unlisted = [];
             for (const r of reports) {
                 const prior = priorByServer.get(r.server);
                 if (prior) {
-                    const d = diffPins(prior, r.pins.tools);
+                    // The twelve-character hashes, plus the whole digests when the file carries them
+                    // (a file written before them compares as it always did).
+                    const d = diffServerPins(prior, r.pins);
                     driftByServer[r.server] = d;
                     if (hasDrift(d))
                         anyDrift = true;
@@ -675,8 +677,9 @@ export function printText(report, log) {
         const d = s.drift;
         if (d && (d.changed.length || d.removed.length || d.added.length)) {
             const parts = [];
+            // PROPOSED (wording pass W95, 13 Dec 2026): tools verify cannot confirm are not "changed".
             if (d.changed.length)
-                parts.push(`changed: ${d.changed.join(", ")}`);
+                parts.push(`${d.unverified ? "cannot confirm" : "changed"}: ${d.changed.join(", ")}`);
             if (d.removed.length)
                 parts.push(`removed: ${d.removed.join(", ")}`);
             if (d.added.length)
@@ -779,8 +782,16 @@ export function printText(report, log) {
     // Drift since the baseline is part of the verdict (status `at-risk`), so the verdict line names
     // it. Until 0.1.91 a drifted run printed "no findings reproduced — status clean" and exited 1.
     const driftedServers = report.servers.filter((s) => drifted(s.drift)).map((s) => s.server);
+    // PROPOSED (wording pass W95, 13 Dec 2026): when every drifted server is one verify cannot
+    // confirm (W81), the summary never says "changed".
+    const onlyUnconfirmed = driftedServers.length > 0 &&
+        report.servers.filter((s) => drifted(s.drift)).every((s) => s.drift?.unverified === true);
+    const driftShort = onlyUnconfirmed ? "tools verify cannot confirm" : "tools added, removed or changed";
+    const driftLong = onlyUnconfirmed
+        ? "tools verify cannot confirm against the baseline"
+        : "tools added, removed or changed since the baseline";
     const driftNote = driftedServers.length > 0
-        ? ` DRIFT since baseline on ${driftedServers.length} server(s): ${driftedServers.join(", ")} (tools added, removed or changed — see above).`
+        ? ` DRIFT since baseline on ${driftedServers.length} server(s): ${driftedServers.join(", ")} (${driftShort} — see above).`
         : "";
     if (report.summary.findings > 0) {
         log(`\nmcpgawk verify: CONVICTED ${report.summary.findings} finding(s) — status ${report.summary.status}.${partial}${suppressedNote}${driftNote}`);
@@ -796,7 +807,7 @@ export function printText(report, log) {
     }
     else if (driftedServers.length > 0) {
         log(`\nmcpgawk verify: DRIFT since baseline on ${driftedServers.length} server(s) — status ${report.summary.status}. ` +
-            `${driftedServers.join(", ")}: tools added, removed or changed since the baseline (possible rug-pull; see above). ` +
+            `${driftedServers.join(", ")}: ${driftLong} (possible rug-pull; see above). ` +
             `No findings reproduced (${report.summary.checksCompleted}/${report.summary.checksPlanned} check(s) completed).${suppressedNote}`);
     }
     else {

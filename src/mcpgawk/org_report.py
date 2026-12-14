@@ -212,6 +212,15 @@ def _machine(hostname: bool, member: str = "", checks: bool = True, *, member_so
         m["catalogue_version"] = stored_catalogue_version()
     except Exception:                              # noqa: BLE001 - a missing number, never a crash
         m["catalogue_version"] = None
+    try:
+        # Catalogue v2: the strong list this laptop holds and verified. Present only when it holds
+        # one, so a report from a laptop without one is the report it always sent.
+        from .org_catalogue import stored_strong_version
+        held2 = stored_strong_version()
+        if held2 is not None:
+            m["strong_list"] = held2
+    except Exception:                              # noqa: BLE001
+        pass
     if not checks:
         # A machine that joined before the checks were named, whose person has not seen them yet
         # (org.sends_checks): it sends exactly what it agreed to.
@@ -337,11 +346,29 @@ def _org_view(store: dict[str, Any], tool_names: bool):
         approved = org_guard.entry_for_ids(cat, anchor.group, sid, also) if cat else None
         have = approved.get("tools") if isinstance(approved, dict) else None
         have = have if isinstance(have, dict) else {}
-        if approved is not None and have == fp and fp:
+        # The table O1 to O4 (spec 2026-12-12 section 6), from the same function the hook asks.
+        # O3 (the surface moved, every fingerprint agrees, nothing says which tool it was) holds
+        # every tool, and O2 can name a tool the fingerprints cannot. Both are reported in the
+        # EXISTING shape: a change row whose `changed` count is the tools held for it. No new
+        # field: a plane that predates this would drop one (plane/clean.py).
+        sightings = entry.get("history")
+        candidates = org_guard.strong_candidates(sightings)
+        state = (org_guard.surface_state(approved, fp, latest.get("pin"), candidates,
+                                         org_guard.tool_digests(latest))
+                 if isinstance(approved, dict) and fp else None)
+        beyond: list[str] = []
+        if state == org_guard.O3:
+            beyond = sorted(fp)
+        elif state == org_guard.O2:
+            mine = org_guard.strong_for(approved, candidates) or {}
+            now2 = org_guard.tool_digests(latest) or {}
+            beyond = sorted(t for t in fp if t in have and have[t] == fp[t]
+                            and mine.get(t) != now2.get(t))
+        if approved is not None and have == fp and fp and not beyond:
             continue
         added = [t for t in fp if t not in have]
         removed = [t for t in have if t not in fp]
-        changed = [t for t in fp if t in have and have[t] != fp[t]]
+        changed = [t for t in fp if t in have and have[t] != fp[t]] + beyond
         if not (added or removed or changed) and not latest.get("tools"):
             # Phase A step A1 (9 Dec 2026): a server with no tools that the list does not approve
             # (probe-cfg) differs in nothing an approver could sign. Not a request. A server WITH

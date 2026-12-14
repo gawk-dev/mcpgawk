@@ -17,12 +17,15 @@ import pytest
 
 from mcpgawk import approval_lock as al
 from mcpgawk import guard_hook, history
+from strong_digest_fixture import with_digests
 from test_the_suite_env_is_portable import play_root
 
 PASS = "correct horse battery staple"
-SIGHTING = {"pin": "p1", "tools": {"read": "aaaaaaaaaaaa"}, "items": {"tool.read": "aaaaaaaaaaaa"},
-            "props": {"tool.read": ["path"]}, "tools_basis": 1,
-            "measured_at": "2026-11-06T00:00:00+00:00"}
+#: A scan by this build: since the third review (13 Dec 2026) a locked machine allows a call only
+#: on the signed full-length evidence an approval of such a sighting carries.
+SIGHTING = with_digests({"pin": "p1", "tools": {"read": "aaaaaaaaaaaa"}, "items": {"tool.read": "aaaaaaaaaaaa"},
+                         "props": {"tool.read": ["path"]}, "tools_basis": 1,
+                         "measured_at": "2026-11-06T00:00:00+00:00"})
 EVENT = {"tool_name": "mcp__srv__read", "tool_input": {}}
 
 

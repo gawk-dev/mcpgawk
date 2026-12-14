@@ -181,8 +181,8 @@ def test_organisation_the_signed_list_decides_and_status_says_who_approves(tmp_p
     row = _row(m)
     assert not listed_held, said_listed
     assert other_held, said_other
-    assert "your organisation's signed list" in row and "administrator" in row
-    assert "administrator" in said_other
+    assert "your organisation's signed list" in row and "your security team" in row
+    assert "your security team" in said_other
     assert "checked against your baseline" not in row
 
 

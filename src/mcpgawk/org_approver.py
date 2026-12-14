@@ -90,6 +90,22 @@ def own_sighting(store: dict[str, Any], server_id: str) -> tuple[str, dict[str, 
     return None
 
 
+def _marked_surface(store: Any, e: dict[str, Any]) -> bool:
+    """Whether this machine's own record of the entry's server at the entry's signed surface
+    carries the lone-surrogate mark (`org_guard.lone_marked`): its approval or any kept scan whose
+    pin is the entry's `surface`. Never raises."""
+    from . import org_guard
+    try:
+        mine = own_sighting(store, str(e.get("server_id") or "")) if isinstance(store, dict) else None
+        if mine is None:
+            return False
+        rec = (store.get("servers") or {}).get(mine[0]) or {}
+        return any(isinstance(r, dict) and r.get("pin") == e.get("surface") and org_guard.lone_marked(r)
+                   for r in [rec.get("approved"), *(rec.get("history") or [])])
+    except Exception:                               # noqa: BLE001 - an unreadable record marks nothing
+        return False
+
+
 def _record_with(store: dict[str, Any], key: str, tools: Any) -> dict[str, Any] | None:
     """This machine's newest stored record of the server whose per-tool fingerprints are `tools`:
     its own approval first, then its scans, newest first. None when no record here measured it."""
@@ -121,7 +137,10 @@ def _changes_here(store: dict[str, Any], key: str, name: str, sighting: dict[str
     from . import cli, drift
     if approved is not None:
         if approved.get("tools") == fp:
-            return []
+            # The fingerprints agree. That says "nothing changed" only when the SURFACE agrees too:
+            # the same names and fingerprints under another surface is the colliding rewrite
+            # (spec 2026-12-12 section 6, row O3), and it is shown before the question.
+            return _same_fingerprints_other_surface(store, key, name, sighting, approved)
         before = _record_with(store, key, approved.get("tools"))
         if before is None:
             # APPROVED wording (FOUNDER 8 Dec 2026)
@@ -150,6 +169,73 @@ def _changes_here(store: dict[str, Any], key: str, name: str, sighting: dict[str
         lines[0] = head
     else:
         lines = drift.render(name, report, head=head).splitlines()
+    return cli._safe_lines(lines, indent="", cap=cli.APPROVAL_PREVIEW_LINES)
+
+
+#: This build's own wording (awaiting approval).
+CANNOT_SAY_WHICH = ("    {name} is not the version the signed list approves, and from what this "
+                    "machine keeps, mcpgawk cannot say which tool changed. Read every tool as your "
+                    "scan sees it now:")
+NO_TEXT_KEPT = "(your scan kept no text for this tool)"
+
+
+def _whole(label: str, text: object, indent: str = "      ") -> list[str]:
+    """`label: text` with ALL of the text, over as many lines as it needs. The approver signs
+    this text, so it is wrapped, never cut at one line's width (`cli._cut` would end it in "…")."""
+    from . import cli, drift
+    first = f"{indent}{label}: "
+    rest = indent + "    "
+    body = drift._one_line(text)
+    room = max(40, cli.APPROVAL_LINE_WIDTH - len(first))
+    parts = [body[i:i + room] for i in range(0, len(body), room)] or [""]
+    return [first + parts[0], *(rest + part for part in parts[1:])]
+
+
+def _same_fingerprints_other_surface(store: dict[str, Any], key: str, name: str,
+                                     sighting: dict[str, Any],
+                                     approved: dict[str, Any]) -> list[str]:
+    """What to show when the approver's scan has the signed entry's tool names and fingerprints
+    and a DIFFERENT surface. Empty only when the surface is the signed one.
+
+    Where this machine holds a scan of the signed surface with full-length digests, the changed
+    tool is named with its stored old and new text, in the words every drift report uses. Where
+    it does not, that is said, and every tool's current description is shown."""
+    from . import cli, drift, history, org_guard
+    surface = approved.get("surface")
+    if not (isinstance(surface, str) and surface) or sighting.get("pin") == surface:
+        return []
+    entry = (store.get("servers") or {}).get(key) or {}
+    before = None
+    for rec in [entry.get("approved"), *reversed(entry.get("history") or [])]:
+        if (isinstance(rec, dict) and rec.get("pin") == surface
+                and org_guard.tool_fingerprints(rec) == approved.get("tools")
+                and org_guard.tool_digests(rec) is not None):
+            before = rec
+            break
+    if before is not None and org_guard.tool_digests(sighting) is not None:
+        report = drift.compare(history.with_strong(before), sighting)
+        if report is not None and (report.changed or report.schema_changed or report.added
+                                   or report.removed or report.annotation_changed):
+            lines = drift.render(name, report).splitlines()
+            # APPROVED wording (FOUNDER 8 Dec 2026), the headline `_changes_here` uses
+            lines[0] = f"    ⟳ DRIFT on {name} — changed since the organisation's signed list approved it:"
+            # Both stored texts in full, under the report's own lines (this build's own wording):
+            # the approver signs the text, and reads it rather than a fragment of it.
+            # They come first, under the headline: if the screen runs out of lines it is the
+            # report's fragments that are counted as "more", never the texts being signed.
+            whole: list[str] = []
+            for item in sorted(report.texts):
+                was, now = report.texts[item]
+                tool = _item_words(item)
+                whole += _whole(f"{tool}, as approved", was, indent="        ")
+                whole += _whole(f"{tool}, as it is now", now, indent="        ")
+            return cli._safe_lines([lines[0], *whole, *lines[1:]], indent="",
+                                   cap=cli.APPROVAL_PREVIEW_LINES)
+    texts = sighting.get("texts") if isinstance(sighting.get("texts"), dict) else {}
+    lines = [CANNOT_SAY_WHICH.format(name=name)]
+    for item in sorted(k for k in (sighting.get("items") or {}) if str(k).startswith("tool.")):
+        text = texts.get(item)
+        lines += _whole(item[len("tool."):], text if isinstance(text, str) and text else NO_TEXT_KEPT)
     return cli._safe_lines(lines, indent="", cap=cli.APPROVAL_PREVIEW_LINES)
 
 
@@ -284,20 +370,19 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
     upload it. Returns {"version": n, "signed": [server_id...], "skipped": [...]}."""
     from . import history, org_guard, org_plane, org_report, org_sign
     now = now or datetime.now(timezone.utc)
+    signed_out = False
     try:
         got = org_plane.call(plane, "GET", "/api/org/requests", signer=signer, key_id=key_id)
     except org_plane.PlaneError as exc:
         # The plane requires company sign-in and this approver is not signed in. A NEW approval
         # stops here, before any question is asked, with the plane's one instruction. A renewal
-        # carries on without the queue (oidc spec N4: renewing an unchanged list never needs the
-        # identity provider): the stored list alone is fetched and signed again as it is.
+        # carries on without the queue (oidc spec N4: a renewal never needs the identity
+        # provider): the stored list alone is fetched and signed again, for longer.
         if exc.code != "sign-in-required" or not renew:
             raise
         got = org_plane.call(plane, "GET", "/api/org/catalogue", signer=signer, key_id=key_id)
         got = {**got, "requests": []}
-        # APPROVED wording (FOUNDER 11 Dec 2026)
-        say("\n  You are not signed in, so mcpgawk renewed the list unchanged and did not read new "
-            f"requests from machines. To review them, sign in: `mcpgawk org login --plane {plane}`.")
+        signed_out = True
     organisation = got.get("organisation")
     if not isinstance(organisation, str) or not organisation:
         raise ApproverError("the plane did not say which organisation it serves")
@@ -325,14 +410,25 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
             raise ApproverError(f"the plane's current list does not verify ({verdict.code}: "
                                 f"{verdict.why}). Nothing was signed.{hint}")
         cur = verdict.catalogue
+    # CATALOGUE V2 (spec 2026-12-12 section 11). Strong entries carried forward come ONLY from a
+    # strong list that verifies beside the current list against the same trusted keys: the plane
+    # could otherwise hand back digests of its own choosing for this key to sign.
+    carried2: dict[tuple[str, str], dict[str, Any]] = {}
+    new2: dict[tuple[str, str], dict[str, Any]] = {}
+    if current is not None and got.get("catalogue2") is not None:
+        held2 = org_sign.accept_strong(got["catalogue2"], current, trusted, now=now)
+        if held2.ok:
+            carried2 = held2.entries
     entries = [dict(e) for e in (cur or {}).get("entries", [])]
     store, _err = history.load_checked(store_path)
     signed, skipped = [], []
     if past_grace:
         # Only the identical list: nothing is asked or approved in this run, so no entry is added,
         # changed or removed. Changes are approved in a later run, once this list is current.
-        say("\n  The approved list is past its grace, so it is signed again unchanged. Approve "
-            "changes after this, with `mcpgawk org sign`.")
+        # FOUNDER decision 5 (13 Dec 2026): never "unchanged"; a renewal may leave servers out.
+        # These exact words await the founder's yes (W103).
+        say("\n  The approved list is past its grace, so mcpgawk signs it again for longer, with no "
+            "new approvals. Approve changes after this, with `mcpgawk org sign`.")
         skipped = [str(r.get("server_id") or "") for r in got.get("requests") or []]
     done: set[str] = set()                         # ids already decided in this run
     refused: set[str] = set()                      # C7 P3: a typed confirmation refused this run
@@ -390,6 +486,16 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
             say(f"    not signed: your scan of {name} lacks what a signed entry needs. Scan it again.")
             skipped.append(sid)
             continue
+        if org_guard.lone_marked(sighting):
+            # Second review, 13 Dec 2026 (B1): such a surface has no full-length record that can
+            # vouch for it, and laptops on this version block it whatever the list says. It was
+            # signed and silently left out of the strong list. PROPOSED wording.
+            say(f"    not signed: a tool name or description of {name} contains a malformed "
+                f"character mcpgawk cannot check, so laptops would block it whatever the list says. "
+                f"Ask its maintainer to remove that character, then run `mcpgawk scan` on this "
+                f"machine and sign again.")
+            skipped.append(sid)
+            continue
         for line in _changes_here(store, key, name, sighting, tools, approved):
             say(line)
         found = _injection_findings(sighting)
@@ -413,19 +519,207 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
             entries.append({"group": "*", "server_id": i, "surface": want, "tools": tools,
                             "props": org_guard.approved_props(sighting), "approved_by": key_id,
                             "approved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
+            mine2 = org_sign.strong_entry(sighting, "*", i)
+            if mine2 is not None:
+                new2[("*", i)] = mine2
         signed.append(sid)
         done.update(ids)
     if not signed and not (renew and cur is not None):
         return {"version": cur.get("version") if cur else None, "signed": [], "skipped": skipped,
                 "expires_at": cur.get("expires_at") if cur else None}
+    # Third review, 13 Dec 2026 (MJ1): an entry carried forward whose approved surface, as this
+    # machine scanned it, carries the lone-surrogate mark is left out. Laptops that never saw the
+    # mark could not tell a hostile version without it from the approved one (spec O0, O4), so the
+    # entry protected nothing. Left out, every laptop holds the server as not approved.
+    marked = [e for e in entries if _marked_surface(store, e)]
+    left: list[str] = []
+    if marked:
+        entries = [e for e in entries if e not in marked]
+        names = _names(store, marked, got.get("requests") or [])
+        left = list(dict.fromkeys(str(names.get(e["server_id"]) or e["server_id"]) for e in marked))
     # RENEW: a list expires (VALID_DAYS); with nothing new approved it is re-signed unchanged, as the
     # next version, so managed laptops never fall into holding every call when it lapses.
     cat = {"v": 1, "organisation": organisation, "version": int((cur or {}).get("version") or 0) + 1,
            "entries": entries}
     doc = org_sign.sign_catalogue(cat, signer, key_id, now=now, valid_days=VALID_DAYS)
-    put = org_plane.call(plane, "PUT", "/api/org/catalogue", signer=signer, key_id=key_id, body=doc)
+    try:
+        put = org_plane.call(plane, "PUT", "/api/org/catalogue", signer=signer, key_id=key_id, body=doc)
+    except org_plane.PlaneError as exc:
+        # A lapsed plane takes the identical list from any key (decision 6 of 8 Dec), and one that
+        # leaves out only marked servers from the key that signed the current list (lapse spec C7,
+        # FOUNDER decision 6 of 13 Dec 2026). Refused for another key, its own words would send the
+        # approver back to `--renew`, the command that was just refused, so say why and the ways
+        # through. Only a run that approves nothing new: one with new approvals is refused for
+        # those, and the plane's words say so.
+        listed = str((cur or {}).get("key_id") or "")
+        if left and not signed and exc.code == "licence-lapsed" and listed and listed != key_id:
+            raise ApproverError(LAPSED_LEFT_OUT.format(names=", ".join(left), key=listed)) from None
+        # Where company sign-in is connected, the plane takes a list with servers left out only from
+        # a signed-in approver (oidc spec section 4, 14 Dec 2026), on the signed-out and the lapsed
+        # path alike. The bare sign-in line would not say why, nor that nothing was signed.
+        if left and not signed and exc.code == "sign-in-required":
+            raise ApproverError(SIGN_IN_LEFT_OUT.format(names=", ".join(left), plane=plane)) from None
+        raise
+    if signed_out:
+        # Approved 11 Dec 2026 (FOUNDER), "unchanged" dropped on FOUNDER decision 5 (13 Dec 2026,
+        # exact words await the founder's yes, W102): since 14 Dec 2026 the plane refuses a signed-out renewal that leaves servers out where sign-in is connected (SIGN_IN_LEFT_OUT), so nothing is left out here. Said
+        # once the plane took the list, never before a refusal.
+        say(SIGNED_OUT_RENEWED.format(plane=plane))
+    if left:
+        # Said once the plane took the list (wording-pass code finding): before, a refused list
+        # read "were left out of this list" above "Nothing was signed".
+        say(STRONG_UNCHECKABLE.format(n=len(left), names=", ".join(left)))
+    strong = _send_strong(plane, store, doc, entries, new2, carried2, signer, key_id, now, say,
+                          _names(store, entries, got.get("requests") or []))
     return {"version": put.get("version"), "signed": signed, "skipped": skipped,
-            "expires_at": doc["catalogue"]["expires_at"]}
+            "expires_at": doc["catalogue"]["expires_at"], "strong": strong}
+
+
+#: PROPOSED (wording-pass code finding, 13 Dec 2026; rewritten for FOUNDER decision 6, 13 Dec 2026):
+#: a renewal that left out marked servers (STRONG_UNCHECKABLE), refused by a plane whose licence
+#: has lapsed because another key signed it: the plane takes that removal only from the key that
+#: signed the current list. Laptops keep the list they have.
+LAPSED_LEFT_OUT = ("the plane's licence has lapsed, so it takes this list, which leaves out "
+                   "{names}, only from the key that signed the current list ({key}). Nothing was "
+                   "signed, and machines keep the list they have. Ask whoever holds {key} to run "
+                   "`mcpgawk org sign --renew`, or renew the plane's licence and run it again.")
+#: PROPOSED (14 Dec 2026, awaiting approval; wording list W113): a renewal that left out marked
+#: servers (STRONG_UNCHECKABLE), refused because company sign-in is connected and this approver is
+#: not signed in. Laptops keep the list they have.
+SIGN_IN_LEFT_OUT = ("this list leaves out {names}, and because your plane uses company sign-in, it "
+                    "takes a list with servers left out only from an approver who is signed in. "
+                    "Nothing was signed, and machines keep the list they have. Sign in first: "
+                    "`mcpgawk org login --plane {plane}`, then run `mcpgawk org sign --renew` again.")
+#: Approved 11 Dec 2026 (FOUNDER); "renewed the list unchanged" replaced on FOUNDER decision 5
+#: (13 Dec 2026), whose exact words await the founder's yes (wording list W102): a renewal while
+#: the approver is not signed in to a plane that requires it.
+SIGNED_OUT_RENEWED = ("\n  You are not signed in, so mcpgawk signed the list again for longer, with no "
+                      "new approvals, and did not read new requests from machines. To review them, "
+                      "sign in: `mcpgawk org login --plane {plane}`.")
+#: PROPOSED (catalogue v2, awaiting approval).
+STRONG_MISSING = ("\n  {n} approved server(s) have no full-length record in this list, so laptops "
+                  "stay on the older check for them. To add one: run `mcpgawk scan` on this "
+                  "machine, then `mcpgawk org sign --renew`.")
+#: PROPOSED (second review, 13 Dec 2026, B1; third review, MJ1): approved servers whose approved
+#: surface, as this machine scanned it, has a tool name or description with a character that
+#: cannot be checked. They are left out of the list (laptops could not tell a changed version from
+#: the approved one), so they are held as not approved. No scan fixes that.
+STRONG_UNCHECKABLE = ("\n  {n} approved server(s) left out of this list: {names}. Each has a tool "
+                      "name or description with a malformed character mcpgawk cannot check, so "
+                      "laptops could not tell a changed version from the approved one, and they "
+                      "block these servers until you approve them again. Ask each server's "
+                      "maintainer to remove that character, then run `mcpgawk scan` and approve "
+                      "the server again.")
+#: PROPOSED (wording pass W55, 13 Dec 2026): one sentence and one remedy per plane code. {why} is
+#: the plane's own sentence (its `detail`), never its code. "Update the plane" only for a plane
+#: that does not know the route (404): one older than this client.
+STRONG_NOT_TAKEN = ("\n  The plane did not take the full-length record of the approved tools "
+                    "({why}), so laptops stay on the older check. The approved list itself was "
+                    "stored.")
+STRONG_OLD_PLANE = ("\n  The plane is older than this mcpgawk and does not take the full-length "
+                    "record of the approved tools, so laptops stay on the older check. The approved "
+                    "list itself was stored. Update the plane, then run `mcpgawk org sign --renew`.")
+STRONG_ALREADY = ("\n  The plane already stores a different full-length record for this version of "
+                  "the list and kept it. The approved list itself was stored. To replace it, sign a "
+                  "new version: `mcpgawk org sign --renew`.")
+STRONG_NO_LIST = ("\n  The plane has no approved list for this full-length record to belong to, so "
+                  "it did not take it, and laptops stay on the older check. To store both again: "
+                  "`mcpgawk org sign --renew`.")
+#: PROPOSED (12 Dec 2026, awaiting approval): a 402 from the plane. Its licence lapsed, and while it
+#: is lapsed it takes a full-length record only when it is valid for the list it holds.
+STRONG_LAPSED = ("\n  The plane's licence has lapsed, so it did not take the full-length record of "
+                 "the approved tools, and laptops stay on the older check. The approved list itself "
+                 "was stored. Renew the plane's licence, then run `mcpgawk org sign --renew`.")
+#: PROPOSED (12 Dec 2026, awaiting approval): a 409 fewer-entries from the plane (second review,
+#: finding 6). The plane kept the record it holds, which covers more servers.
+STRONG_FEWER = ("\n  The plane kept the full-length record it already stores for this list, because "
+                "this one leaves out {left}. Laptops keep the stronger check for "
+                "those servers. To replace it: run `mcpgawk scan` on this machine so every approved "
+                "server is scanned, then `mcpgawk org sign --renew`.")
+
+
+def _send_strong(plane: str, store: dict[str, Any], doc: dict[str, Any], entries: list[dict[str, Any]],
+                 new2: dict, carried2: dict, signer: al.Signer, key_id: str, now: datetime,
+                 say: Callable[[str], None], names: dict[str, str] | None = None) -> int | None:
+    """Sign and upload the strong list for the list just stored. Per entry, in this order: this
+    run's own scan, a verified entry carried forward, this machine's latest scan when it IS the
+    approved surface. Returns how many entries it carries; None when the plane did not take it."""
+    from . import org_guard, org_plane, org_sign
+    chosen = []
+    for e in entries:
+        k = (e["group"], e["server_id"])
+        cand = new2.get(k) or carried2.get(k)
+        if cand is None:
+            mine = own_sighting(store, e["server_id"]) if isinstance(store, dict) else None
+            if (mine is not None and mine[1].get("pin") == e["surface"]
+                    and org_guard.tool_fingerprints(mine[1]) == e["tools"]
+                    and not org_guard.lone_marked(mine[1])):    # (sign() left such entries out)
+                cand = org_sign.strong_entry(mine[1], e["group"], e["server_id"])
+        if cand is not None and org_sign.strong_agrees(cand, e):
+            chosen.append(cand)
+    if len(chosen) < len(entries):
+        say(STRONG_MISSING.format(n=len(entries) - len(chosen)))
+    if not chosen:
+        return 0
+    doc2 = org_sign.sign_strong(doc, chosen, signer, key_id, now=now)
+    try:
+        org_plane.call(plane, "PUT", "/api/org/catalogue2", signer=signer, key_id=key_id, body=doc2)
+    except org_plane.PlaneError as exc:
+        say(_strong_refused(exc, names))
+        return None
+    return len(chosen)
+
+
+def _names(store: Any, entries: list[dict[str, Any]], requests: list[dict[str, Any]]) -> dict[str, str]:
+    """{server id: the name the approver knows it by}: this run's requests first, then the
+    approver's own scan of the server. Never raises."""
+    from . import history
+    out: dict[str, str] = {}
+    for r in requests:
+        if isinstance(r, dict) and r.get("server_id") and r.get("name"):
+            out[str(r["server_id"])] = str(r["name"])
+    for e in entries:
+        sid = str(e.get("server_id") or "")
+        if sid and sid not in out and isinstance(store, dict):
+            try:
+                mine = own_sighting(store, sid)
+                if mine is not None:
+                    out[sid] = history.display_name(store, mine[0])
+            except Exception:                       # noqa: BLE001 - a name is a nicety
+                pass
+    return out
+
+
+def fewer_left(missing: list[str], names: dict[str, str]) -> str:
+    """What a fewer-entries refusal leaves out, by NAME where the approver knows one (W72), an id
+    said as an id otherwise, and a sentence that still reads when the plane named none."""
+    known = sorted({names[i] for i in missing if names.get(i)})
+    unknown = sorted(i for i in missing if not names.get(i))
+    parts = []
+    if known:
+        parts.append(f"{', '.join(known)}, which it covers")
+    if unknown:
+        parts.append(f"servers it covers that this machine has no name for (ids: "
+                     f"{', '.join(unknown)})")
+    return ", and ".join(parts) if parts else "some servers it covers"
+
+
+def _strong_refused(exc: Any, names: dict[str, str] | None = None) -> str:
+    """The approver's sentence for one plane refusal of the strong list (W55)."""
+    if exc.status == 402:
+        return STRONG_LAPSED
+    if exc.status == 404:
+        return STRONG_OLD_PLANE
+    if exc.status == 409 and exc.code == "fewer-entries":
+        missing = [m[1] for m in (getattr(exc, "doc", {}) or {}).get("missing") or []
+                   if isinstance(m, (list, tuple)) and len(m) == 2 and isinstance(m[1], str)]
+        return STRONG_FEWER.format(left=fewer_left(missing, names or {}))
+    if exc.status == 409 and exc.code == "already-stored":
+        return STRONG_ALREADY
+    if exc.status == 409 and exc.code == "no-list":
+        return STRONG_NO_LIST
+    why = exc.detail or f"the plane answered {exc.status}"
+    return STRONG_NOT_TAKEN.format(why=why)
 
 
 def machines(plane: str, signer: al.Signer, key_id: str) -> list[dict[str, Any]]:
@@ -446,6 +740,7 @@ def inventory(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
     ms = machines(plane, signer, key_id)
     got = org_plane.call(plane, "GET", "/api/org/requests", signer=signer, key_id=key_id)
     current, cat, version, note = got.get("catalogue"), None, None, ""
+    strong_entries: int | None = None
     organisation = got.get("organisation")
     if current is None:
         # APPROVED wording (FOUNDER 8 Dec 2026)
@@ -460,6 +755,12 @@ def inventory(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
             verdict = org_sign._no("no-trusted-key", str(exc))
         if verdict.ok:
             cat, version = verdict.catalogue, verdict.catalogue.get("version")
+            # Catalogue v2: counted only once the strong list verifies beside this list against
+            # the same trusted keys; the plane's word alone counts nothing.
+            if got.get("catalogue2") is not None:
+                held2 = org_sign.accept_strong(got["catalogue2"], current, trusted, now=now)
+                if held2.ok:
+                    strong_entries = len(held2.entries)
         else:
             # APPROVED wording (FOUNDER 8 Dec 2026)
             note = (f"The plane's approved list does not verify here ({verdict.code}: {verdict.why}), "
@@ -468,4 +769,4 @@ def inventory(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
     # Who approved each entry: the plane's own record, sent only while company sign-in is on.
     approvals = got.get("approved_by") if isinstance(got.get("approved_by"), list) else None
     return org_inventory.build(ms, cat, now=now.timestamp(), list_version=version, list_note=note,
-                               approvals=approvals)
+                               approvals=approvals, strong_entries=strong_entries)

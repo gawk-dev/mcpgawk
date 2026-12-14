@@ -688,16 +688,34 @@ def test_n9_schema_only_drift_reaches_the_decision_queue():
         "schema-only drift never reached the decision queue"
 
 
-def test_n9_pre_schema_approvals_do_not_flood_the_queue_on_upgrade():
+def test_n9_an_axis_one_record_lacks_is_not_compared_when_the_pin_agrees():
     """An axis is compared only when BOTH records carry it: a baseline approved before schemas
-    were recorded must not mark every server pending the moment the scanner starts recording
-    them — that silent flood would teach the user to approve without reading."""
+    were recorded is not pending for that axis alone while its pin still agrees. (Was titled "pre-
+    schema approvals do not flood the queue on upgrade", which no longer holds for a real upgrade:
+    a real approval of that era carries no current-rule pin and IS held for review, n9b. Second
+    review, 13 Dec 2026, m18.)"""
     store = {"servers": {"mcp:old": {
-        "approved": {"items": {"tool.a": "f1"}},                  # pre-schema era approval
-        "history": [{"items": {"tool.a": "f1"}, "schemas": {"tool.a": "s2"}}],
+        # pre-schema era approval; one pin on both sides under today's rule, so that the axis rule
+        # is what this tests (an approval with no pin is held on its own: the next test)
+        "approved": {"items": {"tool.a": "f1"}, "pin": "p", "pin_basis": 2},
+        "history": [{"items": {"tool.a": "f1"}, "schemas": {"tool.a": "s2"}, "pin": "p",
+                     "pin_basis": 2}],
     }}}
     from mcpgawk.history import pending
     assert pending(store) == [], "a missing-axis baseline flooded the decision queue"
+
+
+def test_n9b_an_approval_with_no_pin_is_a_persons_to_review():
+    """DECIDED in the second review of the strong check (12 Dec 2026, spec state S4 "as S3"): an
+    approval whose pin is missing or from an older rule cannot be told apart from a prepared
+    rewrite, so the server is held and waits for one `mcpgawk approve`. This is the stated cost,
+    not a flood of changes: `status` and `approve --stronger` name these servers."""
+    store = {"servers": {"mcp:old": {
+        "approved": {"items": {"tool.a": "f1"}},
+        "history": [{"items": {"tool.a": "f1"}, "schemas": {"tool.a": "s2"}}],
+    }}}
+    from mcpgawk.history import pending
+    assert pending(store) == ["mcp:old"]
 
 
 def test_a_masked_address_says_why_and_where_to_read_it():

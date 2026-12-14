@@ -123,6 +123,12 @@ def _why(server: str, tool: str, record: dict) -> str | None:
     approved, props, seen_hash, seen_at, grown, reverted = guard_hook._row_evidence(record, tool)
     origin = guard_hook._row_origin(record)
     removed = guard_hook._tool_removed(record, tool)
+    # The full-strength check, read from the row exactly as the hook reads it (spec 2026-12-12):
+    # a description changed beyond the short hash, or a surface nothing vouches for.
+    approved2, seen2, unverified = guard_hook._strong_evidence(record, tool)
+    if approved2 and seen2 and isinstance(approved, dict) and tool in approved:
+        approved = dict(approved)
+        approved[tool], seen_hash = guard_hook._shown_pair(approved2, seen2)
 
     def blocks(**evidence: Any) -> bool:
         verdict, _basis, _reason = decision.declared_verdict(
@@ -131,7 +137,7 @@ def _why(server: str, tool: str, record: dict) -> str | None:
         return verdict == decision.DENY
 
     if not blocks(live_hash=seen_hash, permission_changes=grown, reverted=reverted,
-                  removed=removed):
+                  removed=removed, unverified=unverified):
         return None
     safer = decision.safer_claims_in(grown)
     for cause, evidence in ((NOT_IN_BASELINE, {}),

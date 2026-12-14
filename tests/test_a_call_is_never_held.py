@@ -78,7 +78,7 @@ def test_status_in_an_organisation_says_a_call_to_an_unlisted_server_is_blocked(
                                                                                  monkeypatch):
     m = _machine(tmp_path, monkeypatch, "organisation")   # the signed list approves srv only
     row = _row(m)
-    assert ("every call to a server not on it is blocked until your administrator approves it"
+    assert ("every call to a server not on it is blocked until your security team approves it"
             in row), row
     _no_call_held(_status(m), "status, organisation")
 
@@ -222,7 +222,7 @@ def test_the_hook_in_an_organisation_whose_list_is_not_usable(tmp_path, monkeypa
 def test_the_last_resort_deny_says_blocked(capsys):
     v = guard_hook._last_resort_verdict("claude")
     said = json.dumps(v.output) + "\n" + "\n".join(v.err)
-    assert "so it is blocked" in said and "mcpgawk: blocked this call" in said, said
+    assert "so it blocked it" in said and "mcpgawk: blocked this call" in said, said
     _no_call_held(said, "the hook's last-resort deny")
 
 

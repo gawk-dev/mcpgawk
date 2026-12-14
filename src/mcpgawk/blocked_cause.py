@@ -35,6 +35,7 @@ from typing import Callable
 #: The cause keys, in the order a sentence names them.
 LOCKED = "locked"
 CHANGED = "changed"
+UNVERIFIED = "unverified"
 NO_BASELINE = "no_baseline"
 STALE_COPY = "stale_copy"
 NOT_APPROVED = "not_approved"
@@ -50,6 +51,8 @@ UNRECORDED = "unrecorded"
 WORDS = (
     (LOCKED, "because this machine is locked and the server has no signed approval it can read"),
     (CHANGED, "because a tool changed or appeared since its baseline"),
+    # PROPOSED (wording pass W11, 13 Dec 2026): never "changed": mcpgawk does not know that here.
+    (UNVERIFIED, "because mcpgawk cannot confirm which tools of the server stayed the same"),
     (NO_BASELINE, "because the server had no baseline and the guard is strict"),
     (STALE_COPY, "because the guard's copy of your approvals was out of date and the guard is "
                  "strict"),
@@ -66,7 +69,7 @@ WORDS = (
 #: imports nothing from the package. The test holds the two equal. Plus the one code the hook
 #: writes itself (guard_hook.STRICT_STALE_CODE, 0.1.95): a strict machine's stale copy. A row
 #: written before it keeps the `no-baseline-strict` it recorded and reads as that.
-_OF_CODE = {"tool-changed": CHANGED, "tool-added": CHANGED,
+_OF_CODE = {"tool-changed": CHANGED, "tool-added": CHANGED, "surface-unverified": UNVERIFIED,
             "no-baseline-strict": NO_BASELINE, "not-approved": NOT_APPROVED,
             "credential-smuggled": CALL, "toxic-flow": CALL,
             "stale-copy-strict": STALE_COPY}

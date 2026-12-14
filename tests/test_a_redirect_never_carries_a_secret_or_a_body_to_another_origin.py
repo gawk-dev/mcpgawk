@@ -109,6 +109,19 @@ def _redirect_to(to: str, status: int) -> Answer:
     return lambda h, _body: _send(h, status, headers={"Location": to + h.path})
 
 
+def _healthy_then_redirect_to(to: str, status: int) -> Answer:
+    """A plane that answers /health (it takes a nonce) and redirects every other request to `to`.
+    Since 0.1.105 a failed /health question stops the call before anything is signed, so the
+    signed call's redirect is reached only through a plane whose /health answers."""
+    def answer(h: http.server.BaseHTTPRequestHandler, body: bytes) -> None:
+        if h.path == "/health":
+            _send(h, 200, json.dumps({"ok": True, "accepts": ["nonce"]}).encode(),
+                  {"Content-Type": "application/json"})
+        else:
+            _send(h, status, headers={"Location": to + h.path})
+    return answer
+
+
 def _json(doc: dict[str, Any]) -> Answer:
     return lambda h, _body: _send(h, 200, json.dumps(doc).encode(), {"Content-Type": "application/json"})
 
@@ -228,7 +241,7 @@ class _Signer:
 @pytest.mark.parametrize("status", STATUSES)
 def test_the_approvers_plane_call_sends_the_other_origin_nothing(origins, status, method, body):
     b = origins(_nothing)
-    a = origins(_redirect_to(b.origin, status))
+    a = origins(_healthy_then_redirect_to(b.origin, status))
 
     with pytest.raises(Exception) as caught:
         org_plane.call(a.origin, method, "/api/org/requests", signer=_Signer(), key_id="test-approver",
@@ -238,7 +251,8 @@ def test_the_approvers_plane_call_sends_the_other_origin_nothing(origins, status
     assert b.seen == []
     # The first request to the plane asks what it accepts (/health) and carries nothing of the
     # approver's; the signed call is the last one.
-    assert org_plane.H_SIG not in a.seen[0]["headers"] or len(a.seen) == 1
+    assert [r["path"] for r in a.seen] == ["/health", "/api/org/requests"]
+    assert org_plane.H_SIG not in a.seen[0]["headers"]
     assert a.seen[-1]["headers"][org_plane.H_SIG] == org_plane.encode_sig({"sig": SIGNATURE})
     _refused_to(b, status, "the plane", caught.value)
 
@@ -246,7 +260,7 @@ def test_the_approvers_plane_call_sends_the_other_origin_nothing(origins, status
 def test_an_approver_is_told_the_plane_redirected_not_that_it_refused(origins, monkeypatch, capsys):
     from mcpgawk import approval_lock, cli, org_approver
     b = origins(_nothing)
-    a = origins(_redirect_to(b.origin, 307))
+    a = origins(_healthy_then_redirect_to(b.origin, 307))
     # The passphrase and the key are not what this is about; the plane call is real.
     monkeypatch.setattr(approval_lock, "read_passphrase", lambda _prompt: "test-passphrase-0011")
     monkeypatch.setattr(org_approver, "unlock", lambda _path, _pw: (_Signer(), "test-approver"))
@@ -342,3 +356,15 @@ def test_the_playground_tool_list_follows_a_redirect_within_the_gateway(origins)
     assert probe == {"ok": True, "tools": ["read"]}
     assert [r["path"] for r in a.seen] == ["/api/tools", "/api/tools/"]
     assert a.seen[1]["headers"]["Authorization"] == f"Bearer {AGENT_KEY}"
+
+
+def test_a_redirected_health_question_stops_the_approver_with_nothing_signed(origins, capsys):
+    """0.1.105: a /health question that is redirected is a failed question, not "no nonce". The
+    call stops there with the redirect words; no signed request is sent to either origin."""
+    b = origins(_nothing)
+    a = origins(_redirect_to(b.origin, 307))
+    with pytest.raises(OSError) as caught:
+        org_plane.call(a.origin, "GET", "/api/org/requests", signer=_Signer(), key_id="test-approver")
+    assert b.seen == [] and [r["path"] for r in a.seen] == ["/health"]
+    assert org_plane.H_SIG not in a.seen[0]["headers"]
+    _refused_to(b, 307, "the plane", caught.value)

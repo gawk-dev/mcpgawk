@@ -193,13 +193,16 @@ export function withDrift(status, drifted) {
  * thing the terminal's DRIFT line does. */
 export function driftWords(d) {
     const parts = [];
+    // PROPOSED (wording pass W95, 13 Dec 2026): an unverified server's tools are "cannot confirm",
+    // and the lead says so; "changed" only where verify saw the change.
     if (d.changed.length)
-        parts.push(`changed: ${d.changed.join(", ")}`);
+        parts.push(`${d.unverified ? "cannot confirm" : "changed"}: ${d.changed.join(", ")}`);
     if (d.removed.length)
         parts.push(`removed: ${d.removed.join(", ")}`);
     if (d.added.length)
         parts.push(`added: ${d.added.join(", ")}`);
-    return `tools changed since the baseline — ${parts.join("; ")} (possible rug-pull)`;
+    const lead = d.unverified ? "tools verify cannot confirm against the baseline" : "tools changed since the baseline";
+    return `${lead} — ${parts.join("; ")} (possible rug-pull)`;
 }
 /** True when this drift records any change at all. Absent drift (no baseline) is no drift. */
 export function drifted(d) {

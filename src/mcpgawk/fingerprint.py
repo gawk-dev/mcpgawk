@@ -36,17 +36,31 @@ def _tool_basis(t: dict) -> str:
     ])
 
 
+#: Put before the bytes of a basis that held a lone surrogate, so its pin is never the pin of the
+#: same surface with U+FFFD in its place (third review, round 2, 13 Dec 2026).
+_LONE_SURROGATE_DOMAIN = b"mcpgawk lone surrogate\x00"
+
+
+def _utf8(text: str) -> bytes:
+    """UTF-8 by `decision.utf8` (a lone surrogate written as U+FFFD, as the plugin writes it), and
+    a text that held one marked by `_LONE_SURROGATE_DOMAIN`: a name like "z\\ud800" still yields a
+    pin (second review, finding 4), and never the pin of "z\\ufffd". Every well-formed string
+    encodes to the same bytes as before."""
+    from .decision import lone_surrogate, utf8
+    return (_LONE_SURROGATE_DOMAIN if lone_surrogate(text) else b"") + utf8(text)
+
+
 def surface_pin(tools: list[dict]) -> str:
     """Deterministic 16-hex digest over the WHOLE tool surface — changes iff any tool's name,
     description, input schema, or annotations change. The rug-pull anchor. Same input → same pin."""
     basis = "\n".join(sorted(_tool_basis(t) for t in tools))
-    return hashlib.sha256(basis.encode()).hexdigest()[:16]
+    return hashlib.sha256(_utf8(basis)).hexdigest()[:16]
 
 
 def surface_hashes(tools: list[dict]) -> list[tuple[str, str]]:
     """Per-tool `(name, 12-hex surface hash)`, sorted by name — so a diff can name WHICH tool's
     schema/annotations changed, not merely that the overall pin moved. Same basis as `surface_pin`."""
     return sorted(
-        (str(t.get("name", "")), hashlib.sha256(_tool_basis(t).encode()).hexdigest()[:12])
+        (str(t.get("name", "")), hashlib.sha256(_utf8(_tool_basis(t))).hexdigest()[:12])
         for t in tools
     )

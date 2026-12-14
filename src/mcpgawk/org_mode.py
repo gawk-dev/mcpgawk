@@ -78,6 +78,29 @@ def catalogue_path(store_path: Path) -> Path:
     return Path(store_path).with_name(ORG_CATALOGUE_FILE)
 
 
+#: The signed strong list (catalogue v2, spec 2026-12-12 section 11): a second document beside
+#: the list, in its own file, so an older mcpgawk on this machine reads the list as it always did.
+ORG_STRONG_FILE = "org-catalogue2.json"
+
+
+def strong_path(store_path: Path) -> Path:
+    return Path(store_path).with_name(ORG_STRONG_FILE)
+
+
+def strong_entries(store_path: Path, signed: Any, anchor: Any, now: datetime, read=None,
+                   only: Any = None) -> dict | None:
+    """The strong list's entries when this machine holds one that verifies beside the accepted
+    list `signed`, else None: absent, unreadable, for another list, or not signed by the
+    organisation. None is never a hold; the list alone then decides, as before."""
+    try:
+        path = strong_path(store_path)
+        doc = json.loads(read(path) if read is not None else path.read_text(encoding="utf-8"))
+        v = _sibling("org_sign").accept_strong(doc, signed, anchor, now=now, only=only)
+    except Exception:                               # noqa: BLE001 - no strong list, never a crash
+        return None
+    return v.entries if v.ok else None
+
+
 def _reporting(store_path: Path, read=None) -> bool:
     """Whether this laptop reports to its organisation: `org.json` beside the store holds the machine
     token the plane issued (org.path()'s default place). Read with the hook's reader when given; the
@@ -145,20 +168,35 @@ def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str
     # Several keys with ONE id: the same server under two logins (`mcp:x#<fp>`). Every one must
     # pass; the most restrictive answer stands.
     seen_all = projection.get("org_seen") if isinstance(projection, dict) else None
+
+    def _of(table: str, key: str):
+        """One record's value in a top-level projection table, or None (an older writer)."""
+        t = projection.get(table) if isinstance(projection, dict) else None
+        return t.get(key) if isinstance(t, dict) else None
     org_guard = _sibling("org_guard")
     reporting = _reporting(store_path, read)
     notice = org_sign.expiry_notice(verdict)
     allowed = None
+    wanted = {i for k in keys for i in ids_of(k)}
+    signed2 = strong_entries(store_path, signed, anchor, now, read, only=wanted)
     for key in keys:
         seen = seen_all.get(key) if isinstance(seen_all, dict) else None
         ids = ids_of(key)
+        pin = _of("org_pin", key)
+        strong, seen2 = org_guard.candidates_from(_of("org_strong", key), pin, seen)
         # ids[1]: MIGRATION, a list an earlier-release approver signed under the old config-name id
         # still applies, for one release (org_guard.entry_for_ids). Remove in the release after
         # next (FOUNDER 9 Dec 2026).
         d = org_guard.decide(verdict.catalogue, group=anchor.group,
                              server_id=ids[0], tool=tool,
                              seen=seen if isinstance(seen, dict) else None, server=server,
-                             reporting=reporting, also_id=ids[1] if len(ids) > 1 else None)
+                             reporting=reporting, also_id=ids[1] if len(ids) > 1 else None,
+                             # The table O1 to O4 (spec 2026-12-12 section 6). Absent in a guard
+                             # file an older mcpgawk wrote: the answer is then the older one.
+                             pin=pin, strong=strong, seen2=seen2, signed2=signed2,
+                             last2=org_guard.last_scan(_of("org_strong", key), pin),
+                             # a lone-surrogate mark holds the server whole (second review, B1)
+                             lone=_of("org_lone", key))
         if not d.allow:
             return OrgCall(False, d.code, d.reason, notice=notice)
         allowed = d

@@ -57,6 +57,8 @@ def _second_account(store):  # noqa: F811
 
 
 def _says_no_remedy(text: str) -> None:
+    # The stop lines forbid, they offer nothing to run (wording pass W10).
+    text = text.replace(guard_hook.AGENT_STOP, "")
     for banned in ("approve it", "your passphrase", "your own terminal", "`", "--"):
         assert banned not in text, (banned, text)
     # The only words after the product's name are what it did: never a command to run.
@@ -69,7 +71,8 @@ def test_a_keyless_account_is_told_it_holds_no_key_and_is_given_no_remedy(store,
     out = _decide(store)
     assert _denied(out)
     reason, human = _both_texts(out)
-    assert reason == PREFIX + guard_hook.LOCKED_REFUSAL_NO_KEY.format(server="srv")
+    # every agent-facing deny carries the stop lines, then the person's sentence (wording pass W10)
+    assert reason == PREFIX + guard_hook.stopped(guard_hook.LOCKED_REFUSAL_NO_KEY.format(server="srv"), human)
     assert human == guard_hook.LOCKED_HUMAN_NO_KEY.format(server="srv", tool="read")
     for text in (reason[len(PREFIX):], human):
         assert "this account has no approval key" in text.lower(), text
@@ -96,7 +99,7 @@ def test_with_the_key_present_the_words_are_exactly_todays(store, anchor_dir, pe
     out = _decide(store)
     assert _denied(out)
     reason, human = _both_texts(out)
-    assert reason == PREFIX + KEYED_REASON.format(server="srv")
+    assert reason == PREFIX + guard_hook.stopped(KEYED_REASON.format(server="srv"), human)
     assert human == KEYED_HUMAN.format(server="srv", tool="read")
     assert guard_hook.LOCKED_REFUSAL == KEYED_REASON and guard_hook.LOCKED_HUMAN == KEYED_HUMAN
 
@@ -119,7 +122,7 @@ def test_a_key_file_that_cannot_be_looked_at_is_not_called_absent(store, anchor_
     monkeypatch.setattr(guard_hook.os, "stat", stat)
     reason, human = _both_texts(_decide(store))
     assert asked == [str(al.key_path(store))], asked     # one look, at this account's own key path
-    assert reason == PREFIX + KEYED_REASON.format(server="srv")
+    assert reason == PREFIX + guard_hook.stopped(KEYED_REASON.format(server="srv"), human)
     assert human == KEYED_HUMAN.format(server="srv", tool="read")
 
 
@@ -176,7 +179,7 @@ def test_a_skill_blocked_in_a_keyless_account_says_the_same(tmp_path, monkeypatc
     for tool, verdict in _skill_calls(path):
         assert verdict is not None
         reason, human = _both_texts(verdict.output)
-        assert reason == PREFIX + guard_hook.LOCKED_REFUSAL_NO_KEY.format(server="probe")
+        assert reason == PREFIX + guard_hook.stopped(guard_hook.LOCKED_REFUSAL_NO_KEY.format(server="probe"), human)
         assert human == guard_hook.LOCKED_HUMAN_NO_KEY.format(server="probe", tool=tool)
         _says_no_remedy(reason[len(PREFIX):])
         _says_no_remedy(human)
@@ -192,7 +195,7 @@ def test_a_skill_blocked_where_the_key_is_present_keeps_todays_words(tmp_path, m
     for tool, verdict in _skill_calls(path):
         assert verdict is not None
         reason, human = _both_texts(verdict.output)
-        assert reason == PREFIX + KEYED_REASON.format(server="probe")
+        assert reason == PREFIX + guard_hook.stopped(KEYED_REASON.format(server="probe"), human)
         assert human == KEYED_HUMAN.format(server="probe", tool=tool)
         assert blocked_cause.meaning(verdict.row) == human
 

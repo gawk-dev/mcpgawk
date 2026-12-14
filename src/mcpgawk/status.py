@@ -35,6 +35,87 @@ def connector_words(n: int) -> str:
             f"measured (no local endpoint to scan)")
 
 
+#: The first mcpgawk that keeps full-length evidence with an approval. TO CONFIRM at release.
+STRONG_CHECK_SINCE = "0.1.105"
+
+
+def weak_words(n: int) -> str | None:
+    """PROPOSED (spec 2026-12-12 section 10; remedy changed in the second review of 12 Dec 2026,
+    awaiting approval): how many approvals rest on the older evidence. None for none. What is
+    counted is `history.weak_baselines`: approvals with no full-length evidence this machine
+    trusts, whenever they were made. The remedy is the approval itself, which shows what it
+    approves before it asks, or `--stronger` for the unchanged ones."""
+    if not n:
+        return None
+    if n == 1:
+        # PROPOSED (wording pass W43): one remedy; --stronger names any server it cannot move.
+        return ("1 approved server is on the older check: its approval keeps no full-length "
+                "record of its tools. To move it to the stronger check: `mcpgawk approve "
+                "--stronger` (it shows the server first, and says if you must approve it on its "
+                "own).")
+    # PROPOSED (wording pass W44): one remedy, one entry point.
+    return (f"{n} approved servers are on the older check: their approvals keep no full-length "
+            f"record of their tools. To move them to the stronger check: `mcpgawk approve "
+            f"--stronger` (it shows each server first, and names any you must approve on its own).")
+
+
+def unprotected_words(names: "list[str]") -> str | None:
+    """PROPOSED (second review of 12 Dec 2026, awaiting approval): the servers whose approval has
+    no pin under today's rule (`history.unprotected_baselines`), by name. Since the short-check
+    pass was removed they are held (spec S4, as S3) until one approval, which is the remedy."""
+    if not names:
+        return None
+    one = len(names) == 1
+    them = "1 of them is" if one else f"{len(names)} of them are"
+    return (f"{them} blocked until you approve {'it' if one else 'each'} again, because "
+            f"{'its' if one else 'their'} approval cannot tell an unchanged server from one "
+            f"rewritten to look unchanged: {', '.join(names)}. In your own terminal: `mcpgawk "
+            f"approve --stronger` (it shows each one and asks before it approves).")
+
+
+#: PROPOSED (second review of 12 Dec 2026, finding 7, awaiting approval): an enrolled laptop
+#: whose organisation holds a strong list (it was sent one, or has a file for it) and whose own
+#: copy is missing or does not verify beside the approved list.
+STRONG_LIST_MISSING = ("Your organisation keeps a full-length record of its approved tools, but the "
+                       "copy on this machine is missing or does not verify, so servers on the "
+                       "approved list are on the older check here. The next report fetches it "
+                       "again; to fetch it now: `mcpgawk org send`.")
+
+
+def strong_list_missing() -> bool:
+    """Enrolled, the plane has sent a strong list before (any outcome) or a file for one is here,
+    and no strong list this laptop would use is held now. Never raises."""
+    try:
+        from pathlib import Path as _Path
+
+        from . import history, org_catalogue, org_mode, org_send
+        if org_send._stored_token() is None:
+            return False
+        had = isinstance(org_send.state().get("strong_list"), dict)
+        there = org_mode.strong_path(_Path(history.default_path())).exists()
+        return (had or there) and org_catalogue.stored_strong_version() is None
+    except Exception:                              # noqa: BLE001 - a missing line, never a crash
+        return False
+
+
+def older_writer_words(path: str | None) -> str | None:
+    """Spec case 17 (PROPOSED, final review round 3): an older mcpgawk on this machine wrote the
+    guard file, so its servers are held. None when this build wrote it. The guard file does not
+    record which install wrote it, so no install path is named."""
+    if not path:
+        return None
+    return (f"An older mcpgawk on this machine wrote the guard file ({path}), so mcpgawk cannot "
+            f"use the stronger check on your servers and blocks their calls. Update every mcpgawk "
+            f"installed on this machine, then run `mcpgawk scan`.")
+
+
+def _one_line_name(name: object) -> str:
+    """A server's name as one printable line of at most 80 characters (the name is the server's
+    own text)."""
+    text = "".join(ch if ch.isprintable() else " " for ch in str(name))
+    return text if len(text) <= 80 else text[:79] + "…"
+
+
 def _num(value: object) -> str:
     """One number format, the panel's (`panel._num`): thousands separated (N9)."""
     return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else str(value)
@@ -193,7 +274,7 @@ def on_words(*, mode: str | None, mode_why: str | None, servers: int, connectors
                     f"administrator repairs it")
         # guard_hook._decide_org: the signed list decides; a developer cannot approve here.
         return ("hook running; this machine follows your organisation's signed list: every call "
-                "to a server not on it is blocked until your administrator approves it")
+                "to a server not on it is blocked until your security team approves it")
     if mode == "undecidable":
         why = f" ({mode_why})" if mode_why else ""
         return (f"hook running; it cannot tell how this machine is set up{why}, so every MCP call "
@@ -519,7 +600,10 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            org_untrusted: str | None = None, no_key: bool = False,
            gateway: dict | None = None, monitor: dict | None = None,
            managed_hook: str | None = None, managed_hooks: dict | None = None,
-           managed_unreadable: list | None = None) -> str:
+           managed_unreadable: list | None = None,
+           weak_total: int = 0, older_writer: str | None = None,
+           weak_names: list | None = None, unprotected_names: list | None = None,
+           strong_list_gone: bool = False) -> str:
     """The whole picture, ordered by what the reader must act on.
 
     `behaviour_tools is None` means "no profile" — distinct from 0, which would mean a profile that
@@ -684,6 +768,11 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         # No warning mark: the proxy sandbox is the default, working as designed (FOUNDER
         # 2026-09-16). What it does not contain is still said.
         out.append(f"      {behavioural_note}")
+    for said in (weak_words(weak_total), unprotected_words(unprotected_names or []),
+                 older_writer_words(older_writer),
+                 STRONG_LIST_MISSING if strong_list_gone else None):
+        if said:
+            out.append(f"      {said}")
     if muted_total:
         # Suppression must stay a countable, visible decision — a mute the user forgot about is a
         # blind spot they chose once and inherit forever unless something keeps saying so.
@@ -1076,7 +1165,20 @@ def collect() -> dict:
         managed_unreadable = _mp.unreadable_files()
     except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
         managed_unreadable = []
-    return dict(hook_health=hook_health, hook_problems=hook_problems, guard_path=guard_path,
+    try:
+        def _names(keys: list) -> list:
+            return [_one_line_name(history.display_name(store, k)) for k in keys]
+        weak_keys = history.weak_baselines(store) if isinstance(store, dict) else []
+        weak_total, weak_names = len(weak_keys), _names(weak_keys)
+        unprotected_names = (_names(history.unprotected_baselines(store))
+                             if isinstance(store, dict) else [])
+        older_writer = history.guard_file_from_an_older_build()
+    except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
+        weak_total, older_writer, weak_names, unprotected_names = 0, None, [], []
+    return dict(weak_total=weak_total, older_writer=older_writer,
+                strong_list_gone=strong_list_missing(),
+                weak_names=weak_names, unprotected_names=unprotected_names,
+                hook_health=hook_health, hook_problems=hook_problems, guard_path=guard_path,
                 managed_hook=managed_hook, managed_hooks=managed_hooks,
                 managed_unreadable=managed_unreadable, agents=agents,
                 connectors=connectors, undeclared=undeclared,
@@ -1241,6 +1343,15 @@ def to_json(collected: dict, panel_data: dict | None = None) -> dict:
         "behavioural_unavailable": collected.get("behavioural_unavailable"),
         "enforce_available": bool(collected.get("enforce_available")),
         "unprotected": collected.get("unprotected"),
+        # Additive (12 Dec 2026): approvals on the older check, by name, the ones among them a
+        # prepared rewrite is not caught on, and the guard file an older mcpgawk wrote (or null).
+        "older_check": {"servers": collected.get("weak_total") or 0,
+                        "names": list(collected.get("weak_names") or []),
+                        "servers_on_older_check": list(collected.get("unprotected_names") or [])},
+        "older_writer": collected.get("older_writer"),
+        # Additive (second review 12 Dec 2026, finding 7): enrolled, and the organisation's strong
+        # list is missing or invalid here, so the approved list alone decides on this machine.
+        "full_length_record_missing": bool(collected.get("strong_list_gone")),
         # Additive (wording review 11 Dec): "lapsed" above with a date here is the founder's
         # "renewal due" (everything keeps working until that date); with none, it has lapsed.
         "licence_renew_by": ((collected.get("gateway") or {}).get("renew_by")

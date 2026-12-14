@@ -472,4 +472,6 @@ def test_approve_says_how_many_skills_and_what_changed_since_the_approval_before
     assert len(cli._approved_lines("probe-cfg", None, after)) == 1
     assert len(cli._approved_lines("probe-cfg", after, after)) == 1
     plain = cli._approved_lines("srv", None, {"tool_count": 3, "measured_at": "t"})
-    assert plain == ["✓ approved srv — 3 tools, as seen t. Future drift is measured from here."]
+    # a sighting with no full-length digests (an older build's) is also said to be one
+    assert plain == ["✓ approved srv — 3 tools, as seen t. Future drift is measured from here.",
+                     cli.WEAK_APPROVAL]

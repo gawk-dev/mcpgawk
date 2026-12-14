@@ -20,6 +20,7 @@ checked on signing AND on accepting, and anything unexpected is refused, never g
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -276,3 +277,191 @@ def approved_surface(cat: dict[str, Any], group: str, server_id: str) -> str | N
         if best is None or depth > best[0]:
             best = (depth, e["surface"])
     return best[1] if best else None
+
+
+# --- the strong list: catalogue v2, a second signed document beside the v1 list ----------------- #
+#
+# Spec 2026-12-12 section 11. The v1 list cannot grow a key (the checks above are exact, and an
+# older laptop or plane would refuse it), so full-length digests travel in their own signed
+# document, bound to the one v1 list it names by that list's digest. It says nothing the v1 list
+# does not: every entry must agree with a v1 entry's surface, tool names and fingerprints.
+
+STRONG_VERSION = 2
+STRONG_FIELDS = ("v", "organisation", "version", "list", "key_id", "issued_at", "entries")
+STRONG_ENTRY_FIELDS = ("group", "server_id", "surface", "bases", "items2", "schemas2", "annotations")
+#: `org_guard._BASES` and `org_guard.FINGERPRINT_VERSION` (this module imports nothing from it; a
+#: test holds the two together).
+_FP_BASES = ("schema_version", "items_basis", "params_basis", "pin_basis")
+_FP_VERSION = 1
+_DIGEST = re.compile(r"^[a-f0-9]{64}$")
+
+
+def list_digest(signed: Any) -> str:
+    """The digest that names one signed v1 document (`Seen.digest`)."""
+    return hashlib.sha256(approval_lock.canonical(signed)).hexdigest()
+
+
+def strong_entry(sighting: Any, group: str, server_id: str) -> dict[str, Any] | None:
+    """The strong-list entry for a server from the APPROVER'S OWN scan, or None when that scan
+    has no full-length digests for exactly its tools (an older scanner)."""
+    if not isinstance(sighting, dict) or sighting.get("strong_rule") != 1:
+        return None
+    maps = [sighting.get(k) for k in ("items", "items2", "schemas2", "annotations")]
+    if not all(isinstance(m, dict) for m in maps):
+        return None
+    items, items2, schemas2, annotations = maps
+    bases = {b: sighting.get(b) for b in _FP_BASES}
+    names = [k for k in items if isinstance(k, str) and k.startswith("tool.")]
+    if (any(v is None for v in bases.values()) or not isinstance(sighting.get("pin"), str)
+            or any(k not in items2 or k not in schemas2 or k not in annotations for k in names)):
+        return None
+    cut = len("tool.")
+    return {"group": group, "server_id": server_id, "surface": sighting["pin"], "bases": bases,
+            "items2": {k[cut:]: items2[k] for k in names},
+            "schemas2": {k[cut:]: schemas2[k] for k in names},
+            "annotations": {k[cut:]: annotations[k] for k in names}}
+
+
+def _fingerprint2(entry: dict[str, Any], name: str) -> str:
+    """The v1 fingerprint of one tool, recomputed from a strong entry (`org_guard.tool_fingerprints`)."""
+    body = {"v": _FP_VERSION, "bases": entry["bases"], "item": entry["items2"][name][:12],
+            "schema": entry["schemas2"][name][:12], "annotations": entry["annotations"][name]}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _check_strong_shape(body: Any) -> None:
+    if not isinstance(body, dict) or set(body) != set(STRONG_FIELDS):
+        raise ValueError("the full-length record has missing or unexpected fields")
+    if body["v"] != STRONG_VERSION:
+        raise ValueError("the full-length record was written for an unknown version of mcpgawk")
+    if not isinstance(body["organisation"], str) or not body["organisation"]:
+        raise ValueError("the full-length record names no organisation")
+    if not isinstance(body["version"], int) or isinstance(body["version"], bool) or body["version"] < 1:
+        raise ValueError("version must be a whole number from 1")
+    if not isinstance(body["list"], str) or not _DIGEST.match(body["list"]):
+        raise ValueError("list must identify a signed approved list")
+    if not isinstance(body["key_id"], str) or not _KEY_ID.match(body["key_id"]):
+        raise ValueError("key_id is malformed")
+    if _when(body["issued_at"]) is None:
+        raise ValueError("issued_at must be a full date and time with a time zone")
+    entries = body["entries"]
+    if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
+        raise ValueError(f"entries must be a list of at most {MAX_ENTRIES}")
+    for e in entries:
+        if not isinstance(e, dict) or set(e) != set(STRONG_ENTRY_FIELDS):
+            raise ValueError("a server entry has missing or unexpected fields")
+        if not (isinstance(e["group"], str) and _GROUP.match(e["group"])
+                and isinstance(e["server_id"], str) and _SERVER.match(e["server_id"])
+                and isinstance(e["surface"], str) and e["surface"]):
+            raise ValueError("a server entry names no server")
+        if not (isinstance(e["bases"], dict) and set(e["bases"]) == set(_FP_BASES)):
+            raise ValueError("a server entry does not say which rules made its record")
+        for field_name in ("items2", "schemas2"):
+            m = e[field_name]
+            if not isinstance(m, dict) or not all(
+                    isinstance(k, str) and k and isinstance(v, str) and _DIGEST.match(v)
+                    for k, v in m.items()):
+                raise ValueError(f"{field_name} must map each tool name to a whole digest")
+        if not (isinstance(e["annotations"], dict)
+                and set(e["items2"]) == set(e["schemas2"]) == set(e["annotations"])):
+            raise ValueError("a server entry must list the same tools in every field")
+
+
+def _strong_agrees(body: dict[str, Any], cat: dict[str, Any],
+                   only: Any = None) -> dict[tuple[str, str], dict[str, Any]]:
+    """Every strong entry against the v1 entry it stands beside; `{(group, server_id): entry}`.
+    `only`: server ids; entries for other servers are skipped, not vouched for and not returned
+    (the hook asks about one server per call and pays for that one)."""
+    v1 = {(e["group"], e["server_id"]): e for e in cat["entries"]}
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for e in body["entries"]:
+        k = (e["group"], e["server_id"])
+        if only is not None and e["server_id"] not in only:
+            continue
+        mine = v1.get(k)
+        if mine is None or k in out:
+            raise ValueError(f"server {e['server_id']} must appear exactly once in the approved list")
+        if e["surface"] != mine["surface"] or set(e["items2"]) != set(mine["tools"]):
+            raise ValueError(f"server {e['server_id']} is not the server version or the tools the "
+                             f"approved list approves")
+        if any(_fingerprint2(e, name) != fp for name, fp in mine["tools"].items()):
+            raise ValueError(f"server {e['server_id']} has a record that does not match the approved tools")
+        out[k] = e
+    return out
+
+
+def strong_agrees(entry: Any, v1_entry: Any) -> bool:
+    """Whether one strong entry may stand beside one entry of the list (same server, surface,
+    tool names and fingerprints)."""
+    try:
+        body = {"entries": [entry]}
+        _check_strong_shape({"v": STRONG_VERSION, "organisation": "x", "version": 1, "list": "0" * 64,
+                             "key_id": "x", "issued_at": "2026-01-01T00:00:00Z", **body})
+        _strong_agrees(body, {"entries": [v1_entry]})
+    except (ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def sign_strong(signed: dict[str, Any], entries: list[Any], signer: "approval_lock.Signer",
+                key_id: str, *, now: datetime, check: bool = True) -> dict[str, Any]:
+    """The signed strong list `{"strong": ..., "sig": ...}` for the signed v1 document `signed`.
+    `entries`: `strong_entry` results (None entries are left out). Run on the approver's machine.
+    `check=False` is for tests of the accepting side only."""
+    if now.tzinfo is None:
+        raise ValueError("the signing time needs a zone")
+    cat = signed["catalogue"]
+    body = {"v": STRONG_VERSION, "organisation": cat["organisation"], "version": cat["version"],
+            "list": list_digest(signed), "key_id": key_id, "issued_at": _stamp(now),
+            "entries": [e for e in entries if e is not None]}
+    _check_strong_shape(body)
+    if check:
+        _strong_agrees(body, cat)
+    return {"strong": body, "sig": signer.sign(body)}
+
+
+@dataclass(frozen=True)
+class StrongVerdict:
+    ok: bool
+    code: str = ""
+    why: str = ""
+    version: int | None = None
+    entries: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+
+
+def accept_strong(strong: Any, signed: Any, anchor: Any, *, now: datetime,
+                  only: Any = None) -> StrongVerdict:
+    """Whether this machine may use the strong list `strong` beside `signed`, a v1 document the
+    caller has ALREADY accepted (`accept_catalogue`). Its expiry is that list's. Codes: no-anchor,
+    malformed, wrong-organisation, wrong-list, unknown-key, bad-signature, disagrees."""
+    def no(code: str, why: str) -> StrongVerdict:
+        return StrongVerdict(False, code, why)
+    if getattr(anchor, "status", None) != "trusted":
+        return no("no-anchor", "this machine has no trusted organisation anchor")
+    if not isinstance(strong, dict) or set(strong) != {"strong", "sig"}:
+        return no("malformed", "it is not a signed full-length record")
+    body = strong["strong"]
+    try:
+        _check_strong_shape(body)
+    except ValueError as exc:
+        return no("malformed", str(exc))
+    cat = signed.get("catalogue") if isinstance(signed, dict) else None
+    if not isinstance(cat, dict):
+        return no("wrong-list", "there is no approved list for this full-length record to belong to")
+    if body["organisation"] != anchor.organisation or body["organisation"] != cat.get("organisation"):
+        return no("wrong-organisation", "it is not for this organisation")
+    if body["version"] != cat.get("version") or body["list"] != list_digest(signed):
+        return no("wrong-list", "it was signed for another version of the approved list")
+    issued = _when(body["issued_at"])
+    pub = anchor.key(body["key_id"], at=issued)
+    if pub is None or anchor.key(body["key_id"], at=now) != pub:
+        return no("unknown-key", f"key {body['key_id']!r} is not one of this organisation's "
+                                 f"approver keys, valid both when it was signed and now")
+    if not approval_lock.verify(pub, body, strong["sig"]):
+        return no("bad-signature", "the signature does not match this full-length record")
+    try:
+        entries = _strong_agrees(body, cat, only)
+    except (ValueError, KeyError, TypeError) as exc:
+        return no("disagrees", str(exc))
+    return StrongVerdict(True, version=body["version"], entries=entries)

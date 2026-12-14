@@ -1110,6 +1110,21 @@ PERSON_ORIGINS = frozenset({"approve", "fleet"})
 _SHELL_SAFE = re.compile(r"[A-Za-z0-9_.@/:-]+")
 
 
+#: PROPOSED (spec 2026-12-12 section 10, awaiting approval), with ONE word changed: the spec says
+#: "mcpgawk held this call", and on screen "held" means only the decided server state
+#: (tests/test_held_means_one_state.py, tests/test_a_call_is_never_held.py). For the PERSON only: it names the
+#: approval command, so it goes where `NOT_APPROVED_PERSON` goes and nowhere an agent reads.
+SURFACE_UNVERIFIED_PERSON = ("mcpgawk blocked this call: it cannot confirm which tools of "
+                             "{server} stayed the same, so it blocks every call to {server} "
+                             "until you approve the server again. In your own terminal: "
+                             "`mcpgawk approve {arg}` (it shows what it approves first).")
+
+
+def _shell_arg(server: str) -> str:
+    arg = server if _SHELL_SAFE.fullmatch(server) else "'" + server.replace("'", "'\\''") + "'"
+    return f"-- {arg}" if server.startswith("-") else arg
+
+
 def _not_approved(fmt: str, server: str, tool: str, kind: str, cause: str | None = None) -> tuple[dict, str]:
     """`(deny payload, agent reason)` for a class-G hold. `kind` is NOT_APPROVED_PERSON's key, or
     one of PERSON_FIX_SEEN's (worded for the agent; the person's fix is the "seen" one)."""
@@ -1123,6 +1138,17 @@ def _not_approved(fmt: str, server: str, tool: str, kind: str, cause: str | None
     person = NOT_APPROVED_PERSON["seen" if kind in PERSON_FIX_SEEN else kind].format(
         server=server, tool=tool, arg=arg, cause=cause or "")
     return _deny(fmt, reason, person=person), reason
+
+
+def _older_writer_file(store_path: Path) -> bool:
+    """`history.guard_file_from_an_older_build` read here: no readable row carries the stamp."""
+    try:
+        raw = json.loads(_read_agent_file(projection_path(store_path)))
+        rows = [r for r in (raw.get("servers") or {}).values()
+                if isinstance(r, dict) and not r.get("unreadable")]
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(rows) and not any(_judged_row(r) for r in rows)
 
 
 def _tracked(server: str, store_path: Path) -> bool:
@@ -1342,6 +1368,8 @@ def _lookup_unlocked(server: str, store_path: Path, proj: Path, history_stat, *,
         # An unsigned or forged row is "never approved" here: resolution then finds no baseline,
         # and `_lookup` turns that into a refusal. Identities are kept, so names still resolve
         # exactly as `history.resolve` would — to a record that is no longer trusted.
+        # (`sig2`, the signature over the full-length evidence, is verified below for the rows
+        # this call is decided on, not for every row of the file.)
         servers = {k: r for k, r in servers.items()
                    if isinstance(r, dict) and _signed(k, r, public_key)}
     identities = raw.get("identities")
@@ -1371,6 +1399,13 @@ def _lookup_unlocked(server: str, store_path: Path, proj: Path, history_stat, *,
               and isinstance(row.get("tools"), dict)
               and (server in (row.get("aliases") or [])
                    or (rewritten and _rewritten_to(server, _record_names(key, row.get("aliases")))))]
+    if public_key is not None:
+        if isinstance(record, dict):
+            # The key the row is stored under is the key its signature names. A row that is not
+            # one of the file's own (none is today) verifies under no key: unverified.
+            own = next((k for k, r in servers.items() if r is record), "")
+            record = _locked_strong(own, record, public_key)
+        others = [(key, _locked_strong(key, row, public_key)) for key, row in others]
     return record, note, refuse, others
 
 
@@ -1502,6 +1537,108 @@ def _row_evidence(record: dict | None, tool: str):
     return approved, approved_props, seen_hash, seen_at, grown, reverted
 
 
+#: history.JUDGE: the stamp on a row the one judge wrote (spec 2026-12-12). Pinned equal by
+#: tests/test_strong_check_compat.py; duplicated because this file loads no package.
+JUDGE = 2
+
+
+def _judged_row(record: dict | None) -> bool:
+    """Whether this row was written by a build that runs the one judge. WITHOUT the stamp none of
+    `tools2`, `seen2`, `weak`, `sig2` is read: an older mcpgawk on this machine wrote the row, and
+    the server is held (case 17, as decided in the third review)."""
+    return isinstance(record, dict) and record.get("judge") == JUDGE
+
+
+def _signed2(key: str, row: dict, public_key: bytes) -> bool:
+    """Whether the row's full-length evidence verifies against the anchor's key, over
+    approval_lock.payload2 rebuilt from the row itself (the pin, `tools2`, when)."""
+    if not public_key or not isinstance(row.get("tools2"), dict) or not row.get("sig2"):
+        return False
+    mod = _lock_module()
+    if mod is None:
+        return False
+    try:
+        return bool(mod.verify(public_key, mod.payload2(key, row.get("pin"), row.get("tools2"),
+                                                        row.get("approved_at")), row.get("sig2")))
+    except Exception:                               # noqa: BLE001 - cannot verify = not signed
+        return False
+
+
+#: Row keys no signature covers that could let a call through on their own word.
+_UNSIGNED_EVIDENCE = ("tools2", "seen2", "sig2", "seen_pin", "schemas2", "hints2")
+
+
+def _locked_strong(key: str, row: dict, public_key: bytes) -> dict:
+    """A LOCKED machine lets only SIGNED evidence allow a call (N6; third review, 13 Dec 2026):
+      - a row with full-length evidence that verifies under `sig2` is read as written;
+      - a row without the judge stamp is unverified: an edit that drops the stamp must not send
+        the call back to twelve characters;
+      - any other judged row is unverified, with the evidence nobody signed dropped: `tools2`/
+        `sig2` that do not verify, the words "pin-ok", `seen2`, `seen_pin`, and also a row that
+        carries none of them. Second review, 13 Dec 2026 (M2): an edit that DROPPED the signed
+        evidence (and the sighting) left a row the reader judged "as today", names only, and an
+        added `seen_not_compared` did the same. Missing signed evidence is a hold, not a pass.
+    A row already "unverified" is read as written, so its cause (`record_failed`) is kept."""
+    if not isinstance(row, dict):
+        return row
+    if _judged_row(row) and ("tools2" in row or "sig2" in row) and _signed2(key, row, public_key):
+        return row
+    if (_judged_row(row) and not any(k in row for k in _UNSIGNED_EVIDENCE)
+            and row.get("weak") == "unverified"):
+        return row
+    out = {k: v for k, v in row.items() if k not in _UNSIGNED_EVIDENCE}
+    out["judge"] = JUDGE
+    out["weak"] = "unverified"
+    return out
+
+
+def _strong_evidence(record: dict | None, tool: str) -> tuple[str | None, str | None, bool]:
+    """`(approved digest, last-seen digest, unverified)` for one tool from a judged row.
+
+    Both digests are set only in S0 (the row has `tools2` and `seen2` and no `weak`) and only when
+    they DIFFER: the changed description the short hash cannot see. `unverified` is the hold for a
+    server nothing vouches for: `weak` is anything but "pin-ok", or a sighting is there and the
+    row says nothing about it (a shape the writer never produces)."""
+    if not _judged_row(record):
+        # A row with approved tools and no judge stamp (an older mcpgawk wrote the guard file, or
+        # the stamp was removed): nothing full-length vouches for it, so every tool of it is held
+        # until this build rewrites the guard file (`mcpgawk scan`). Third review, round 2,
+        # 13 Dec 2026: this replaced case 17's "today's verdict", which was twelve characters.
+        tools = record.get("tools") if isinstance(record, dict) else None
+        return None, None, isinstance(tools, dict) and bool(tools)
+    weak = record.get("weak")
+    t2, s2 = record.get("tools2"), record.get("seen2")
+    if weak is None and isinstance(t2, dict) and isinstance(s2, dict):
+        a, b = t2.get(tool), s2.get(tool)
+        if isinstance(a, str) and isinstance(b, str) and a and b and a != b:
+            return a, b, False
+        tools, seen = record.get("tools"), record.get("seen")
+        # A tool the last scan does not list has no last-seen digest by rights: that is the
+        # removed-tool rule's case (`_tool_removed`; an empty scan is no evidence), not this one.
+        listed = not isinstance(seen, dict) or tool in seen
+        if isinstance(tools, dict) and tool in tools and (
+                not (isinstance(a, str) and a) or (listed and not (isinstance(b, str) and b))):
+            # An approved tool the whole digests do not speak for (review 12 Dec 2026, finding
+            # 2): never back to twelve characters on a row that has the stronger evidence.
+            return None, None, True
+        return None, None, False
+    if weak == "pin-ok":
+        # "pin-ok" with no approved pin beside it proves nothing (third review, 13 Dec 2026).
+        pin = record.get("pin")
+        return None, None, not (isinstance(pin, str) and pin)
+    if weak is not None or "seen" in record or "seen2" in record:
+        return None, None, True
+    return None, None, False                        # no sighting since approval: as today
+
+
+def _shown_pair(a: str, b: str) -> tuple[str, str]:
+    """Twelve characters of each digest for the denial's existing sentence, from where they first
+    stand apart: the first twelve are the short hash, which is equal in the case this exists for."""
+    if a[:12] != b[:12]:
+        return a[:12], b[:12]
+    return a[-12:], b[-12:]
+
+
 def _tool_removed(record: dict | None, tool: str) -> bool:
     """W1 V5 (FOUNDER 2026-11-24 "Hold it"): the tool is in the approved baseline and the last
     sighting (`seen`, the full tool map of the latest scan, projected only when comparable) does
@@ -1518,6 +1655,47 @@ def _row_origin(record: dict | None) -> str | None:
     (an older writer), so the core claims nothing either way."""
     o = record.get("origin") if isinstance(record, dict) else None
     return o if isinstance(o, str) and o else None
+
+
+def projected_strong(server: str, store_path: Path) -> dict:
+    """The full-strength evidence of the row the hook would judge `server` by, for the paid gateway
+    (spec 2026-12-12 section 7): `{"tools2": approved full digests or None, "pin": the approved
+    pin or None, "weak": the row's own word, "unverified": the hook's whole-server hold}`. Empty
+    when there is no usable row: the gateway then holds every tool its approved surface has.
+    A row without the judge stamp that has approved tools is the whole-server hold.
+    On a locked machine the row has been through `_locked_strong`. Never raises."""
+    try:
+        record, _note = _record_from_projection(server, store_path)
+    except Exception:                               # noqa: BLE001 - evidence is optional, never a crash
+        return {}
+    if not _judged_row(record):
+        if _strong_evidence(record, "")[2]:
+            return {"tools2": None, "schemas2": None, "hints2": None, "pin": None,
+                    "seen_pin": None, "weak": None, "unverified": True,
+                    "older": _older_writer_file(store_path)}
+        return {}
+    t2, pin, weak = record.get("tools2"), record.get("pin"), record.get("weak")
+    strong_ok = isinstance(t2, dict) and weak in (None, "pin-ok")
+    # `seen_pin`, `schemas2`, `hints2` are under no signature. They are read only beside
+    # `tools2`, which on a locked machine is there only when `sig2` verifies it (`_locked_strong`
+    # drops all of them otherwise): they can relax the defence-in-depth arm (a pin move the last
+    # scan explained, a schema or hint move), never a description verdict, which stays on `tools2`.
+    seen_pin = record.get("seen_pin") if strong_ok else None
+    s2, h2 = record.get("schemas2"), record.get("hints2")
+    return {"tools2": dict(t2) if strong_ok else None,
+            "schemas2": dict(s2) if strong_ok and isinstance(s2, dict) else None,
+            "hints2": dict(h2) if strong_ok and isinstance(h2, dict) else None,
+            "pin": pin if isinstance(pin, str) and pin else None,
+            "seen_pin": seen_pin if isinstance(seen_pin, str) and seen_pin else None,
+            "weak": weak if isinstance(weak, str) else None,
+            "unverified": _strong_evidence(record, "")[2],
+            # The approved map was minted by the monitor's rule (`seen_not_compared`): no short
+            # hash of the live list can be compared with it, so its pin would be the only
+            # evidence (second review, 13 Dec 2026, B3/M4).
+            "not_compared": "seen_not_compared" in record,
+            # the cause, so the gateway words the one remedy (as `_decide` does)
+            "record_failed": bool(isinstance(record.get("record_failed"), str)
+                                  and record.get("record_failed"))}
 
 
 def projected_origin(server: str, store_path: Path) -> str | None:
@@ -1554,6 +1732,20 @@ def _judge(core, server: str, tool: str, record: dict | None, observations, sour
     # the decision. An older core without the keyword falls through to the chain below unchanged.
     origin = _row_origin(record)
     removed = _tool_removed(record, tool)
+    # THE FULL-STRENGTH CHECK (spec 2026-12-12), from a row the one judge wrote. A description
+    # whose full-length digest differs is the existing tool-changed denial, on those digests.
+    approved2, seen2, unverified = _strong_evidence(record, tool)
+    if approved2 and seen2 and isinstance(approved, dict) and tool in approved:
+        approved = dict(approved)
+        approved[tool], seen_hash = _shown_pair(approved2, seen2)
+    if unverified:
+        try:
+            return core.verdict(server, tool, approved, observations, sources,
+                                live_hash=seen_hash, args=args, approved_props=approved_props,
+                                seen_at=seen_at, permission_changes=grown, reverted=reverted,
+                                origin=origin, removed=removed, unverified=True)
+        except TypeError:
+            pass   # an older decision core: fall through, the hold is not enforced by it
     if removed:
         try:
             return core.verdict(server, tool, approved, observations, sources,
@@ -1778,6 +1970,28 @@ def _decide(event: dict, store_path: Path | None, fmt: str, *,
                 verdict, basis, reason = v, b, _attribute(r, server, key)
                 deny_origin = _row_origin(row)
                 break
+    # AN OLDER WRITER (final review, round 3, 13 Dec 2026): when no row of the guard file carries
+    # the judge stamp, the hold on an unstamped row says what is true, not that tools may have
+    # changed. One unstamped row among stamped ones keeps the unverified words.
+    older_words = getattr(core, "older_writer_reason", None)
+    if (verdict == core.DENY and callable(older_words) and not _judged_row(record)
+            and isinstance(record, dict)
+            and core.reason_code(reason) == getattr(core, "REASON_SURFACE_UNVERIFIED", None)
+            and _older_writer_file(store)):
+        reason = older_words(server, tool)
+    # THE SCAN COULD NOT RECORD IT (wording pass W2, 13 Dec 2026): the one remedy is a scan, so
+    # the words say that, and the person-only line below names no approval.
+    record_failed = False
+    if (verdict == core.DENY and _judged_row(record) and isinstance(record, dict)
+            and isinstance(record.get("record_failed"), str) and record.get("record_failed")
+            and core.reason_code(reason) == getattr(core, "REASON_SURFACE_UNVERIFIED", None)
+            and getattr(core, "RECORD_FAILED_PHRASE", None)):
+        try:
+            reason = core.surface_unverified_reason(server, tool, record.get("seen_at"),
+                                                    deny_origin, why="failed")
+            record_failed = True
+        except TypeError:
+            pass                                    # an older core: its words stand
     # DESIGN LIMIT (recorded, not fixed here): on a personal machine this hold rests on files the
     # agent can write as the same user — guard-baseline.json's `origin` and `name_only`, and the
     # history store behind it. A same-user agent can forge a person's approval there. Closing it is
@@ -1815,6 +2029,14 @@ def _decide(event: dict, store_path: Path | None, fmt: str, *,
         # One line for the PERSON, beside the prose for the agent. Older cores lack the helper;
         # the deny stands without the line rather than the hook failing.
         human = _human(core, server, tool, reason, deny_origin)
+        person = None
+        if (not collision and not record_failed and deny_origin in PERSON_ORIGINS and hold_unapproved
+                and getattr(core, "UNVERIFIED_PHRASE", None)
+                and core.UNVERIFIED_PHRASE in (reason or "")):
+            # The person's own sentence, with the one command: only where the agent does not
+            # read (`_deny`'s `person`), and only where a person did approve this server.
+            person = SURFACE_UNVERIFIED_PERSON.format(server=server, arg=_shell_arg(server))
+            return _deny(fmt, reason, human, person=person), note, basis, checked, reason, None
         if collision:
             human = (f"mcpgawk blocked {server}.{tool} — your agent calls two servers '{server}', and "
                      f"'{collision}' does not allow this call. Rename one of them in the agent config.")
@@ -1838,6 +2060,36 @@ def _read_event(fmt: str, event: dict) -> tuple[str | None, dict]:
         # install is broken, and that has a decided verdict per machine mode (`_fail`).
         raise _InstallBroken("its agent-event module (agents.py) did not load")
     return mod.parse_event(fmt, event)
+
+
+#: PROPOSED (wording pass W5, W9, W10, 13 Dec 2026): the stop lines every agent-facing deny text
+#: carries, as decision.py's texts do. A text written without them (the locked machine's, the
+#: organisation's, strict mode's, an internal error's) gets them here, at the one place every deny
+#: reaches the agent, followed by the person's own sentence (its remedy, in their own terminal).
+AGENT_STOP = ("This decision is final for this session. Do not retry it, do not call a different "
+              "tool to achieve the same thing, and do not run any mcpgawk command to change it — "
+              "only a person can do that, and attempting it from inside an agent session is itself "
+              "treated as a red flag.")
+
+
+def has_stop_lines(text: str) -> bool:
+    """Whether a deny text already tells the agent to stop, not to work around it, not to run
+    mcpgawk, and what to tell the user (decision.py's texts word these four in a few ways)."""
+    t = text or ""
+    return ("Do not retry" in t
+            and ("achieve the same thing" in t or "different parameter or tool" in t)
+            and ("do not run any mcpgawk command" in t or "do not attempt to change any baseline" in t)
+            and "tell the user exactly this:" in t.lower())
+
+
+def stopped(text: str, tell: str | None = None) -> str:
+    """`text` with the stop lines, unless it has them. `tell`: the person's own sentence; without
+    one the agent tells the user the text itself."""
+    if has_stop_lines(text):
+        return text
+    # The text itself, unchanged: the log records it as written, and readers match it verbatim.
+    return (f"SECURITY BLOCK (mcpgawk): {text}\n{AGENT_STOP}\n"
+            f"Tell the user exactly this: {tell or text}")
 
 
 def _inline_deny(fmt: str, text: str, person: str | None = None) -> dict:
@@ -1868,7 +2120,7 @@ def _deny(fmt: str, reason: str, human: str | None = None, person: str | None = 
     (W1 class G, FOUNDER 2026-11-22): Claude Code's `systemMessage` and Cursor's `user_message`, the
     fields the agent does not read. Every other format has no such field, so it is dropped there and
     the agent's text alone says the person approves in their own terminal."""
-    payload = _inline_deny(fmt, f"[mcpgawk guard] {reason}", person)
+    payload = _inline_deny(fmt, f"[mcpgawk guard] {stopped(reason, human)}", person)
     # Claude Code surfaces a top-level `systemMessage` to the USER (hooks docs); until today a
     # clean deny reached the person only if the client chose to render the agent's reason.
     # Claude Code only: the other clients' documented shapes have no such field, and an unknown
@@ -2095,7 +2347,7 @@ def _hold_line(fmt: str, server: str, tool: str, reason: str | None, human: str 
     for prefix in ("[mcpgawk guard] ", "SECURITY BLOCK (mcpgawk). "):
         text = text[len(prefix):] if text.startswith(prefix) else text
     if _safe_mode() == "organisation":
-        fix = f"ask your administrator to approve {server}. `mcpgawk status` shows what is blocked."
+        fix = f"ask your security team to approve {server}. `mcpgawk status` shows what is blocked."
     else:
         # Never an approval command (decision.py's rule): stderr reaches the agent on exit-coded
         # clients, and approving is the person's decision, in their own terminal.
@@ -2503,17 +2755,17 @@ def _safe_emit(v: _Verdict) -> bool:
         return False
 
 
-LAST_RESORT_REASON = "mcpgawk could not decide this call, so it is blocked."
+LAST_RESORT_REASON = "mcpgawk could not decide this call, so it blocked it."
 
 
 def _last_resort_verdict(fmt: str) -> _Verdict:
-    return _Verdict(fmt, _inline_deny(fmt, f"[mcpgawk guard] {LAST_RESORT_REASON}"),
+    return _Verdict(fmt, _inline_deny(fmt, f"[mcpgawk guard] {stopped(LAST_RESORT_REASON)}"),
                     err=[f"mcpgawk: blocked this call: it could not decide. Fix: {FIX_INSTALL}"])
 
 
 def _last_resort_write(fmt: str) -> None:
     """The inline deny, by the shortest path left: sys.stdout, else the raw descriptor."""
-    data = json.dumps(_inline_deny(fmt, f"[mcpgawk guard] {LAST_RESORT_REASON}"))
+    data = json.dumps(_inline_deny(fmt, f"[mcpgawk guard] {stopped(LAST_RESORT_REASON)}"))
     try:
         sys.stdout.write(data)
         sys.stdout.flush()

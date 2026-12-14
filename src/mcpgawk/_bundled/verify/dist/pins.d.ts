@@ -27,7 +27,21 @@ export interface ToolPin {
 export interface ServerPins {
     readonly server: string;
     readonly tools: readonly ToolPin[];
+    /**
+     * The full-strength change check (docs/spec-full-strength-change-check-2026-12-12.md), exactly
+     * what `drift.build_record` stores under the same names: `items2` = the whole sha256 of each
+     * tool's description, `schemas2` = of its canonical input schema, both keyed `tool.<name>` (a
+     * repeated name is `tool.<name>#2`), `strong_rule` = which rule minted them, `pin` = the
+     * engine's surface pin. Absent in a baseline file written before them: it compares as it
+     * always did.
+     */
+    readonly items2?: Record<string, string>;
+    readonly schemas2?: Record<string, string>;
+    readonly strong_rule?: number;
+    readonly pin?: string;
 }
+/** `surface_judge.STRONG_RULE`: the rule that mints `items2` and `schemas2`. */
+export declare const STRONG_RULE = 1;
 /** A baseline file — the pinned inventory of a set of servers at a known-good moment. */
 export interface Baseline {
     readonly schemaVersion: string;
@@ -38,6 +52,10 @@ export interface Drift {
     readonly added: readonly string[];
     readonly removed: readonly string[];
     readonly changed: readonly string[];
+    /** Set from a shared-baseline comparison that is `unverified` ({@link sharedDrift}): `changed`
+     * then lists tools verify cannot confirm, not tools it saw change, and is printed as such
+     * (wording pass W95, 13 Dec 2026). The field name `changed` stays for JSON compatibility. */
+    readonly unverified?: true;
 }
 /**
  * Order-independent JSON, reproducing Python's
@@ -74,7 +92,16 @@ export declare function toolBasis(t: ToolInfo): string;
 /** `drift._hash(description)`: sha256 of the UTF-8 description, None → "". Basis 1. */
 export declare function contentHash(description: unknown): string;
 export declare function pinTool(t: ToolInfo): ToolPin;
+/** `surface_judge.digest`: the whole sha256 of the UTF-8 text, None → "". Nothing cut. */
+export declare function digest(text: unknown): string;
+/** `fingerprint.surface_pin`: 16 hex over every tool's basis, sorted, one per line. */
+export declare function surfacePin(tools: readonly ToolInfo[]): string;
 export declare function pinInventory(server: string, tools: readonly ToolInfo[]): ServerPins;
+/**
+ * {@link diffPins} for two whole inventories: the twelve-character hashes as always, plus any tool
+ * whose WHOLE digest differs when both the baseline file and this run carry them.
+ */
+export declare function diffServerPins(baseline: ServerPins, current: ServerPins): Drift;
 /** Diff a baseline inventory against the current one: added / removed / mutated tools. */
 export declare function diffPins(baseline: readonly ToolPin[], current: readonly ToolPin[]): Drift;
 export declare function hasDrift(d: Drift): boolean;
@@ -86,6 +113,13 @@ export interface SharedBaselineEntry {
     readonly pin?: string | null;
     readonly tools?: Record<string, string>;
     readonly tools_basis?: number | null;
+    /** The approval's full-length evidence (`strong`, valid and trusted on that machine), by the
+     * names a sighting uses; absent for an approval made before it (a weak approval). */
+    readonly items2?: Record<string, string> | null;
+    readonly schemas2?: Record<string, string> | null;
+    readonly strong_rule?: number | null;
+    /** Whether `pin` was minted under today's pin rule, so it may be compared with a pin minted now. */
+    readonly pin_comparable?: boolean | null;
     readonly approved_at?: string | null;
     readonly aliases?: readonly string[];
     /** `history.baseline_origin`: how this baseline was set — "approve", "fleet", "first-sighting",
@@ -115,8 +149,18 @@ export interface SharedComparison {
     /** Who set the baseline compared against ({@link baselineOriginWords}); set by
      * {@link compareSharedBaseline}, which holds the entry. */
     readonly provenance?: string;
+    /** Nothing says which tools stayed the same (the engine's `surface-unverified`): every tool is
+     * listed in `drift.changed` as unconfirmed, and `reason` says why. */
+    readonly unverified?: boolean;
     readonly drift: Drift;
 }
+/** The engine's own phrase (`decision.UNVERIFIED_PHRASE`), so both say one thing.
+ * PROPOSED (wording pass W81, 13 Dec 2026): no claim that the pin differs (a monitor approval
+ * whose pin matches is held too), and "unconfirmed", never "changed". */
+export declare const UNVERIFIED_REASON: string;
+/** A shared-baseline comparison's drift as the report carries it: an unverified comparison's
+ * drift is marked, so every printed form says "cannot confirm", never "changed" (W95). */
+export declare function sharedDrift(c: SharedComparison): Drift;
 /**
  * The approved entry for the server verify knows by its CONFIG name — through the engine's own
  * `names` index, which it resolves with `history.resolve` (exact key, bare asserted name, alias;
@@ -132,7 +176,7 @@ export declare function sharedEntryFor(shared: SharedBaselineShape, configName: 
  * is NOT COMPARABLE: tool names are still compared (membership needs no hash), `changed` is not —
  * reporting every tool as changed would be a false alarm the operator learns to ignore.
  */
-export declare function compareShared(entry: SharedBaselineEntry, current: readonly ToolPin[]): SharedComparison;
+export declare function compareShared(entry: SharedBaselineEntry, now: readonly ToolPin[] | ServerPins): SharedComparison;
 /** Every verified server that has an approval in the engine → its comparison. Others are absent. */
 export declare function compareSharedBaseline(shared: SharedBaselineShape, servers: readonly ServerPins[]): Record<string, SharedComparison>;
 //# sourceMappingURL=pins.d.ts.map

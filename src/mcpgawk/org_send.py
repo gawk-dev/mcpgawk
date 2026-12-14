@@ -358,6 +358,13 @@ def _send(*, force: bool, now: float | None, again: bool = True) -> dict[str, An
                 taken = take_catalogue(reply.get("catalogue"))
                 st["catalogue"] = taken
                 out["catalogue"] = taken
+            if "catalogue2" in reply:
+                # Catalogue v2, after the list it stands beside. A refusal is kept in words like
+                # the list's; it never stops the list being used.
+                from .org_catalogue import take_strong
+                taken2 = take_strong(reply.get("catalogue2"))
+                st["strong_list"] = taken2
+                out["strong_list"] = taken2
             _save_state(st)
             return out
         if status == 409 and code == "token-superseded" and shown and _stored_token() == shown:

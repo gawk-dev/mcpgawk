@@ -246,6 +246,177 @@ def projected_props(rec: dict[str, Any]) -> dict[str, list] | None:
             if isinstance(ident, str) and ident.startswith("tool.") and isinstance(v, list)}
 
 
+#: The entry key holding the SECOND approval signature (approval_lock.payload2): over the
+#: full-length evidence of the approval. Beside `approved_sig`, which is unchanged.
+SIG2_KEY = "approved_sig2"
+#: The keys of a sighting that carry full-length evidence, and the block an approval keeps.
+STRONG_FIELDS = ("items2", "schemas2", "strong_rule", "strong")
+
+
+def approval_payload2(key: str, rec: Any, approved_at: Any) -> dict[str, Any] | None:
+    """What `sig2` signs for this approved record, or None when it carries no valid `strong`."""
+    from . import approval_lock, surface_judge
+    strong = surface_judge.valid_strong(rec)
+    if strong is None:
+        return None
+    return approval_lock.payload2(key, strong["pin"], surface_judge.tool_digests(strong["items2"]),
+                                  approved_at)
+
+
+def _machine_lock() -> tuple[str, bytes | None]:
+    """`("open", None)`: no approval lock here, the store is all there is to trust. `("locked",
+    key)`: approvals are signed. `("closed", None)`: an anchor is there and cannot be trusted, so
+    nothing unsigned is taken as strong and nothing is gained."""
+    from . import approval_lock
+    try:
+        anchor = approval_lock.read_anchor()
+    except Exception:                                   # noqa: BLE001 - cannot tell: trust nothing
+        return "closed", None
+    if anchor.status == "trusted":
+        return "locked", anchor.public_key
+    return ("open", None) if anchor.status in ("absent", "unsupported") else ("closed", None)
+
+
+def strong_trust(entry: Any, key: str, lock: "tuple[str, bytes | None] | None" = None) -> str:
+    """Whether the `strong` block of this entry's approval may be read (spec N6): "trusted" on an
+    unlocked machine; on a locked one only under a `sig2` that verifies, else "unsigned" (none was
+    made: the approval is a weak one) or "invalid" (one was made and no longer matches: nothing
+    about this server is taken on trust). ONE rule for the projection, the queue and the latch."""
+    from . import approval_lock
+    state, public_key = lock if lock is not None else _machine_lock()
+    if state == "open":
+        return "trusted"
+    sig2 = entry.get(SIG2_KEY) if isinstance(entry, dict) else None
+    if not sig2:
+        return "unsigned"
+    if state != "locked" or not public_key:
+        return "invalid"
+    payload = approval_payload2(key, entry.get("approved"), entry.get("approved_at"))
+    if payload is not None and approval_lock.verify(public_key, payload, sig2):
+        return "trusted"
+    return "invalid"
+
+
+def judgement(entry: Any, key: str, rec: Any, lock: "tuple[str, bytes | None] | None" = None):
+    """`surface_judge`'s verdict on `rec` against this entry's approval, under `strong_trust`.
+    None when either is not a record. THE call every store reader makes: the projection writer,
+    `pending`, the latch and the mutes."""
+    from . import drift
+    base = entry.get("approved") if isinstance(entry, dict) else None
+    if not (isinstance(base, dict) and isinstance(rec, dict)):
+        return None
+    trust = strong_trust(entry, key, lock)
+    try:
+        j = drift.surface_judgement(base, rec, trusted=trust == "trusted")
+    except Exception:                                   # noqa: BLE001 - a malformed record
+        return None
+    return j.distrusted() if j is not None and trust == "invalid" else j
+
+
+def with_strong(rec: dict[str, Any]) -> dict[str, Any]:
+    """The record an approval keeps for this sighting: a COPY carrying `strong` when the sighting
+    has full-length digests for exactly its items, else the sighting itself (a weak approval).
+    A copy, so the sighting in `history[]` is never rewritten."""
+    from . import surface_judge
+    strong = surface_judge.strong_of(rec)
+    if strong is None:
+        if isinstance(rec, dict) and "strong" in rec:
+            return {k: v for k, v in rec.items() if k != "strong"}
+        return rec
+    return {**rec, "strong": strong}
+
+
+def sign_strong(entry: dict[str, Any], key: str, signer: Any) -> None:
+    """Write or clear `sig2` for the approval as it now stands. Every path that sets `approved`
+    or its signature calls this, so a signature never outlives the record it vouched for."""
+    payload = approval_payload2(key, entry.get("approved"), entry.get("approved_at"))
+    if signer is not None and payload is not None:
+        entry[SIG2_KEY] = signer.sign(payload)
+    else:
+        entry.pop(SIG2_KEY, None)
+
+
+def strengthenable(store: dict[str, Any]) -> list[str]:
+    """Weak approvals `approve --stronger` may move: the last scan carries full-length digests
+    and is, by everything the older evidence can say, the approved server. Two kinds:
+      - S1: the pin, the names and every short hash agree, with nothing waiting on the person;
+      - HELD (second review, 12 Dec 2026): the approval's own pin is from an older rule or
+        missing (S4, held as S3), and the short hashes itemise nothing (the same names, no tool
+        changed, added or removed). `approve --stronger` shows each of these in full, as
+        `approve SERVER` does, before it asks (`held_strengthenable`)."""
+    from . import surface_judge
+    waiting = set(pending(store))
+    older = set(unprotected_baselines(store))
+    out = []
+    for key in weak_baselines(store):
+        entry = store["servers"][key]
+        seen = last(store, key)
+        if not isinstance(seen, dict) or surface_judge.strong_of(seen) is None:
+            continue
+        j = judgement(entry, key, seen, ("locked", None))      # nothing taken on trust
+        if j is None:
+            continue
+        if j.state == surface_judge.S1 and key not in waiting:
+            out.append(key)
+        elif (key in older and j.state == surface_judge.S4 and j.keys
+              and set(j.keys.values()) == {surface_judge.UNVERIFIED}):
+            out.append(key)
+    return sorted(out)
+
+
+def held_strengthenable(store: dict[str, Any]) -> list[str]:
+    """The HELD kind of `strengthenable`: shown one by one, in full, before anything is signed."""
+    older = set(unprotected_baselines(store))
+    return [k for k in strengthenable(store) if k in older]
+
+
+def unprotected_baselines(store: dict[str, Any]) -> list[str]:
+    """Weak approvals whose OWN pin predates today's pin rule, or that have none: for these
+    nothing but the twelve-character hashes can say a tool changed, so a rewrite prepared to
+    keep them is not caught until the person approves the server again. `status` names them."""
+    from . import drift
+    out = []
+    for key in weak_baselines(store):
+        base = store["servers"][key]["approved"]
+        if not (drift._pin_basis_of(base) == drift.PIN_BASIS and isinstance(base.get("pin"), str)
+                and base.get("pin")):
+            out.append(key)
+    return out
+
+
+def weak_baselines(store: dict[str, Any]) -> list[str]:
+    """Approved servers whose approval carries no full-length evidence this machine trusts: they
+    are still checked (pin, short hashes and names at every sighting), and `status` counts them."""
+    lock = _machine_lock()
+    out = []
+    for key, entry in (store.get("servers") or {}).items():
+        if not (isinstance(entry, dict) and isinstance(entry.get("approved"), dict)):
+            continue
+        from . import drift, surface_judge
+        if (surface_judge.valid_strong(entry["approved"]) is None
+                or strong_trust(entry, key, lock) != "trusted"
+                or drift.skills_on_the_older_check(entry["approved"])):
+            out.append(key)
+    return sorted(out)
+
+
+def guard_file_from_an_older_build(path: str | None = None) -> str | None:
+    """The guard file's path when an OLDER mcpgawk on this machine wrote it (no readable server row
+    carries this build's `judge` stamp), else None. Spec case 17: the hook holds every server with
+    the older-writer words, and `status` says so. Never raises."""
+    proj = projection_path(path)
+    try:
+        with open(proj, encoding="utf-8") as f:
+            rows = (json.load(f).get("servers") or {}).values()
+    except (OSError, ValueError, AttributeError):
+        return None
+    # EVERY readable row without the stamp (final review, round 3): one unstamped row among
+    # stamped ones is that server's own hold, not an older writer of the file.
+    readable = [r for r in rows if isinstance(r, dict) and not r.get("unreadable")]
+    stale = bool(readable) and all(r.get("judge") != JUDGE for r in readable)
+    return proj if stale else None
+
+
 def signature_state(store: dict[str, Any], key: str) -> str | None:
     """None on an unlocked machine. Locked: "valid" when this server's approval carries a signature
     the anchor's key verifies over `approval_payload`, "missing" when it carries none, "invalid"
@@ -312,6 +483,9 @@ def sign_approvals(keys: "list[str]", signer: Any, path: str | None = None, *,
                 continue
             entry["approved_sig"] = signer.sign(
                 approval_payload(key, entry["approved"], entry["approved_at"]))
+            # The person listed this approval and said yes with the passphrase: its full-length
+            # evidence, when it has any, is signed with it (not silent: the gate above).
+            sign_strong(entry, key, signer)
             signed.append(key)
         save(store, path)
     return signed
@@ -663,6 +837,9 @@ def redact_record(rec: dict[str, Any]) -> dict[str, Any]:
     for field, value in list(rec.items()):
         if not isinstance(value, dict):
             continue
+        if field == "strong":
+            rec[field] = _redact_strong(value)
+            continue
         masked: dict[str, Any] = {}
         for k, v in value.items():
             if isinstance(v, str) and field == "texts":
@@ -677,6 +854,26 @@ def redact_record(rec: dict[str, Any]) -> dict[str, Any]:
         rec[field] = masked
     rec[_REDACTED_AT] = _redaction_stamp(rec)   # binds the claim to what was actually masked
     return rec
+
+
+def _redact_strong(strong: dict[str, Any]) -> dict[str, Any]:
+    """The approval's full-length evidence (`strong`, spec 2026-12-12 section 3): its two maps are
+    keyed by the SAME item identities as `items` and `schemas`, one level further down, so they are
+    masked by the same rule (`_mask_ident`) or a credential in a tool name survives there. The
+    names digest binds the evidence to the baseline's key set (N7): when it was the digest of the
+    raw keys it is minted again over the masked ones, so masking never turns a valid block weak."""
+    from .surface_judge import names_digest
+    out = dict(strong)
+    raw_keys = None
+    for sub in ("items2", "schemas2"):
+        m = strong.get(sub)
+        if isinstance(m, dict):
+            if sub == "items2":
+                raw_keys = list(m)
+            out[sub] = {(_mask_ident(k) if isinstance(k, str) else k): v for k, v in m.items()}
+    if raw_keys is not None and strong.get("names_digest") == names_digest(raw_keys):
+        out["names_digest"] = names_digest(out["items2"])
+    return out
 
 
 def entry_records(entry: dict[str, Any]) -> list[Any]:
@@ -791,6 +988,10 @@ PROJECTION_NAME = "guard-baseline.json"
 #: so the hook can resolve a name over EVERY record in `resolve_all`'s order. A /1 reader ignores
 #: both and behaves exactly as before; a /2 reader that finds them absent fails closed in strict mode.
 PROJECTION_SCHEMA = "gawk.guard-projection/2"
+#: The stamp on every server ROW this build writes (spec 2026-12-12): the row was made by the one
+#: judge, and `tools2`/`seen2`/`weak`/`sig2` beside it mean what `surface_judge` says. A row
+#: without it was written by an older mcpgawk, and the hook gives it today's verdict (case 17).
+JUDGE = 2
 
 
 def _permission_growth(approved: dict[str, Any], last: dict[str, Any]) -> dict[str, list[str]]:
@@ -850,6 +1051,114 @@ def _org_seen(store: dict[str, Any]) -> dict[str, dict[str, str]]:
     return out
 
 
+#: On an entry: this laptop's own digests at a surface the organisation's signed list names,
+#: `{pin: {"tools": fingerprints, "items2": digests}}`. Kept apart from `history[]`, which holds
+#: fifty sightings: fifty junk surfaces must not make the laptop forget the approved one.
+#: A signed surface seen with the lone-surrogate mark is kept as `{pin: {"lone": True}}` instead,
+#: so the hold outlives the fifty sightings too (third review, 13 Dec 2026, MJ1).
+ORG_KEPT_KEY = "org_kept"
+
+
+def _signed_surfaces(path: str) -> "set[str] | None":
+    """Every `surface` the organisation's list beside this store names, or None when there is no
+    list. Read WITHOUT checking its signature: this only chooses which of the laptop's own
+    sightings to keep; `org_guard.strong_for` and the hook still decide against the accepted list."""
+    try:
+        from pathlib import Path
+
+        from . import org_mode
+        doc = json.loads(org_mode.catalogue_path(Path(path)).read_text(encoding="utf-8"))
+        entries = doc["catalogue"]["entries"]
+    except Exception:                               # noqa: BLE001 - no list, or not one we can read
+        return None
+    return {e["surface"] for e in entries
+            if isinstance(e, dict) and isinstance(e.get("surface"), str) and e["surface"]}
+
+
+def _has_organisation(path: str) -> bool:
+    return _signed_surfaces(path) is not None or org_managed()
+
+
+def _keep_org_surfaces(entry: dict[str, Any], surfaces: "set[str]") -> None:
+    """Remember this laptop's digests at each signed surface it has a sighting of."""
+    from . import org_guard
+    kept = {p: v for p, v in (entry.get(ORG_KEPT_KEY) or {}).items() if p in surfaces}
+    for s in reversed(entry.get("history") or []):
+        pin = s.get("pin") if isinstance(s, dict) else None
+        if not (isinstance(pin, str) and pin in surfaces):
+            continue
+        if org_guard.lone_marked(s):
+            kept[pin] = {"lone": True}              # never replaced by a clean sighting at the pin
+            continue
+        if pin in kept:
+            continue
+        digests, fps = org_guard.tool_digests(s), org_guard.tool_fingerprints(s)
+        if digests is not None and fps is not None and set(fps) == set(digests):
+            kept[pin] = {"tools": fps, "items2": digests}
+    if kept:
+        entry[ORG_KEPT_KEY] = kept
+    else:
+        entry.pop(ORG_KEPT_KEY, None)
+
+
+def _org_strong(store: dict[str, Any],
+                surfaces: "set[str] | None" = None) -> tuple[dict[str, str], dict[str, Any]]:
+    """`(org_pin, org_strong)` for organisation mode (spec 2026-12-12 section 6): each record's
+    last pin, and the full-length digests this laptop took at its recent surfaces
+    (`org_guard.strong_candidates`: the hook matches one to the signed entry, and reads the last
+    sighting's own digests from the same table). Local, unsigned, never sent to the plane.
+
+    KEPT SMALL, because the hook parses this file on every call: the fingerprints of the LAST
+    surface are already in `org_seen`, so they are not written twice (`org_guard.candidates_from`
+    puts them back)."""
+    from . import org_guard
+    pins: dict[str, str] = {}
+    strong: dict[str, Any] = {}
+    for key, entry in (store.get("servers") or {}).items():
+        sightings = entry.get("history") if isinstance(entry, dict) else None
+        last = sightings[-1] if isinstance(sightings, list) and sightings else None
+        if not isinstance(last, dict):
+            continue
+        pin = last.get("pin")
+        if isinstance(pin, str) and pin:
+            pins[str(key)] = pin
+        found = org_guard.strong_candidates(sightings, surfaces or ())
+        for kept_pin, kept in (entry.get(ORG_KEPT_KEY) or {}).items():
+            if isinstance(kept, dict) and not kept.get("lone") and kept_pin not in found:
+                found[kept_pin] = kept              # past the fifty-sighting cap: kept apart
+        if found:
+            if pin in found and found[pin]["tools"] == org_guard.tool_fingerprints(last):
+                found[pin] = {"items2": found[pin]["items2"]}
+            last_s2 = org_guard.tool_schemas2(last)
+            if pin in found and last_s2 is not None and found[pin]["items2"] == org_guard.tool_digests(last):
+                # the LAST scan's own digests, marked: what a signed strong list is compared with
+                found[pin] = {**found[pin], "schemas2": last_s2, "of_last": True}
+            strong[str(key)] = found
+    return pins, strong
+
+
+def _org_lone(store: dict[str, Any], surfaces: "set[str] | None") -> dict[str, str]:
+    """`{key: "last" | "signed"}` for organisation mode: records whose LAST sighting, or a recent
+    sighting at a surface the signed list names, carries the lone-surrogate mark
+    (`org_guard.lone_marked`). The hook holds those servers whole instead of reading the mark as
+    "no full-length digests" (second review, 13 Dec 2026, B1)."""
+    from . import org_guard
+    out: dict[str, str] = {}
+    for key, entry in (store.get("servers") or {}).items():
+        sightings = entry.get("history") if isinstance(entry, dict) else None
+        if not isinstance(sightings, list) or not sightings:
+            continue
+        if org_guard.lone_marked(sightings[-1]):
+            out[str(key)] = org_guard.LONE_LAST
+        elif any(isinstance(s, dict) and s.get("pin") in (surfaces or ()) and org_guard.lone_marked(s)
+                 for s in sightings) or any(
+                isinstance(v, dict) and v.get("lone") and p in (surfaces or ())
+                for p, v in (entry.get(ORG_KEPT_KEY) or {}).items()):
+            # the kept mark: a marked signed surface past the fifty-sighting cap (MJ1)
+            out[str(key)] = org_guard.LONE_SIGNED
+    return out
+
+
 def _write_projection(store: dict[str, Any], path: str,
                       written: os.stat_result | None = None) -> None:
     """Project the APPROVED surface (tools + aliases per server, nothing else) into a small flat
@@ -861,10 +1170,12 @@ def _write_projection(store: dict[str, Any], path: str,
     successful save, which is the safe direction — it must not fail the scan/approve that called us.
     """
     from . import drift     # local: keeps the module graph acyclic, as drift does for signals
+    from . import surface_judge
 
     try:
         st = written if written is not None else os.stat(path)
         servers: dict[str, Any] = {}
+        lock = _machine_lock()
         for key, entry in (store.get("servers") or {}).items():
             if not isinstance(entry, dict):
                 continue
@@ -932,6 +1243,70 @@ def _write_projection(store: dict[str, Any], path: str,
                         row["reverted"] = reverted
                 else:
                     row["seen_not_compared"] = drift.TOOLS_NOT_COMPARED.format(server=key)
+            # THE FULL-STRENGTH CHECK (spec 2026-12-12). Every key above is unchanged and is all an
+            # older hook reads. `judge` says this build wrote the row; `tools2` is each approved
+            # tool's full-length digest, only from a valid `strong` this machine trusts (N6, N7);
+            # `seen2` the last sighting's, only when the judge compared the two (S0); `weak` says
+            # what the short evidence proved when it did not ("pin-ok": the pin, the names and
+            # every short hash agree; "unverified": they do not, and the hook holds the server).
+            row["judge"] = JUDGE
+            trust = strong_trust(entry, key, lock)
+            strong = surface_judge.valid_strong(rec) if trust == "trusted" else None
+            # The approved pin, for a reader that mints its own from a live list (the gateway) and
+            # for `sig2`. Only a pin minted under TODAY'S rule: one from an older rule would never
+            # equal a pin minted now, and an unchanged server would be held for it.
+            if isinstance(rec.get("pin"), str) and rec.get("pin") and (
+                    entry.get(SIG2_KEY) or drift._pin_basis_of(rec) == drift.PIN_BASIS):
+                row["pin"] = rec["pin"]
+            if strong is not None:
+                row["tools2"] = surface_judge.tool_digests(strong["items2"])
+                # What else the pin covers, per tool, so a reader that mints a pin from a live
+                # list (the gateway) explains a schema-only or hint-only move as the judge does
+                # (`surface_judge.explained`) instead of holding the whole server for it
+                # (second review, 12 Dec 2026, finding 5). Digests only: no text leaves.
+                s2 = surface_judge.tool_digests(strong.get("schemas2"))
+                if s2:
+                    row["schemas2"] = s2
+                h2 = surface_judge.tool_digests(surface_judge.hint_digests(rec.get("annotations")))
+                if h2:
+                    row["hints2"] = h2
+                if entry.get(SIG2_KEY):
+                    row["sig2"] = entry[SIG2_KEY]
+            verdict = judgement(entry, key, last, lock) if isinstance(last, dict) else None
+            if entry.get(RECORD_FAILED_KEY):
+                # The newest sighting of this server could not be recorded, so `last` is not what
+                # it serves now and nothing here may vouch for it (review 12 Dec 2026, finding 3).
+                row["weak"] = "unverified"
+                # The cause, so a reader words the one remedy (a scan), not an approval (W2).
+                row[RECORD_FAILED_KEY] = entry[RECORD_FAILED_KEY]
+            elif verdict is not None:
+                if verdict.state == surface_judge.S0 and verdict.verified:
+                    row["seen2"] = surface_judge.tool_digests(
+                        surface_judge.sighting_digests(last))
+                    # The last sighting's pin, when it is not the approved one and the judge
+                    # found the move itemised (a schema, a hint, another tool): a reader that
+                    # mints a pin from a live list (the gateway) is then not left holding a
+                    # server for a change a scan has already measured and explained.
+                    if isinstance(last.get("pin"), str) and last["pin"] and last["pin"] != rec.get("pin"):
+                        row["seen_pin"] = last["pin"]
+                elif verdict.state == surface_judge.S0:
+                    row["weak"] = "unverified"      # the pin moved and no digest explains it
+                else:
+                    # "pin-ok": the pin, the names and every short hash agree; anything else
+                    # ("unverified") holds the server. There is no short-check pass (second
+                    # review, 12 Dec 2026): an approval with an older-rule pin or none is held.
+                    # Never "pin-ok" without the approved pin beside it (third review, 13 Dec
+                    # 2026): a reader that mints a live pin (the gateway) has nothing to
+                    # compare, and an approval with an older-rule pin or none proves nothing.
+                    row["weak"] = "pin-ok" if verdict.verified and row.get("pin") else "unverified"
+                    # The Claude Code plugin judges the RENDERED text, which can change after
+                    # this scan: on a "pin-ok" row it compares that text with this scan's whole
+                    # digests, taken under the approved pin. The hook and the gateway never read
+                    # `seen2` on a "pin-ok" row. Unsigned, like the "pin-ok" word itself.
+                    seen_digests = (surface_judge.sighting_digests(last)
+                                    if row["weak"] == "pin-ok" else None)
+                    if seen_digests is not None:
+                        row["seen2"] = surface_judge.tool_digests(seen_digests)
             # DELIVERED SKILLS (the MCP skills extension, slice D 2026-12-04). The hook cannot ask
             # a server what it serves, so, as with `seen`, the last sighting stands in: the
             # skills in it that differ from the approved ones, judged by `drift._compare_skills`
@@ -1012,6 +1387,12 @@ def _write_projection(store: dict[str, Any], path: str,
                       # The organisation id(s) of every record (FOUNDER 9 Dec 2026): a nameless
                       # server is matched by its URL or package, not by its config name.
                       "org_ids": _org_ids(store)}
+        # Only on a machine that has an organisation (a list beside the store, or the anchor):
+        # everywhere else these tables were dead weight in a file the hook parses on every call.
+        if _has_organisation(path):
+            surfaces = _signed_surfaces(path)
+            projection["org_pin"], projection["org_strong"] = _org_strong(store, surfaces)
+            projection["org_lone"] = _org_lone(store, surfaces)
         proj = projection_path(path)
         tmp = f"{proj}.{os.getpid()}.tmp"
         try:
@@ -1255,11 +1636,47 @@ def record(key: str, rec: dict[str, Any], path: str | None = None,
     migrate_from = tuple(migrate_from) + _legacy_adhoc_keys(key, alias)
     if alias and _is_adhoc_target(alias):
         alias = adhoc_target(alias)      # at the write, so no caller can store a key in a URL
+    try:
+        return _record_locked(key, rec, path, keep, migrate_from, alias, adopt_first, org)
+    except Exception:
+        # A record that fails must not leave yesterday's row saying ok: the store as it was on
+        # disk (nothing half-written is saved) gains a mark, the row goes unverified, and the
+        # failure still reaches the caller. Cleared by the next record that succeeds.
+        try:
+            with locked(path):
+                store = load(path)
+                server_entry(store, key)[RECORD_FAILED_KEY] = rec.get("measured_at") or _now_iso()
+                save(store, path)
+        except Exception:                               # noqa: BLE001 - the first failure is the one to raise
+            pass
+        raise
+
+
+#: Set on an entry whose newest sighting could not be recorded; the guard row is then unverified.
+RECORD_FAILED_KEY = "record_failed"
+
+
+def mark_record_failed(key: str, path: str | None = None, when: str | None = None) -> None:
+    """Mark an entry whose newest sighting could not even be built (`cli._record_sighting`): the
+    same mark `record` leaves when it fails, so the guard row goes unverified until a record
+    succeeds. Only an entry that exists is marked: a server never seen has no row to vouch."""
+    path = path or default_path()
+    with locked(path):
+        store = load(path)
+        if key in (store.get("servers") or {}):
+            server_entry(store, key)[RECORD_FAILED_KEY] = when or _now_iso()
+            save(store, path)
+
+
+def _record_locked(key: str, rec: dict[str, Any], path: str, keep: int,
+                   migrate_from: tuple[str, ...], alias: str | None, adopt_first: bool,
+                   org: dict[str, Any] | None) -> dict[str, Any] | None:
     with locked(path):
         store = load(path)
         adopted = _migrate(store, key, migrate_from, alias)
         base = approved(store, key)
         entry = server_entry(store, key)
+        entry.pop(RECORD_FAILED_KEY, None)
         if base is None and (not adopt_first or entry.get(AWAITING_APPROVAL)):
             entry[AWAITING_APPROVAL] = "appeared"
             if not isinstance(entry.get("appeared_at"), str):
@@ -1287,6 +1704,9 @@ def record(key: str, rec: dict[str, Any], path: str | None = None,
         if isinstance(org, dict) and org.get("by") in ("url", "package", "config"):
             entry[ORG_REF_KEY] = {k: str(v) for k, v in org.items() if k in ("by", "id")}
         append(store, key, rec, keep=keep)
+        surfaces = _signed_surfaces(path)
+        if surfaces:
+            _keep_org_surfaces(entry, surfaces)
         save(store, path)
     return base
 
@@ -1504,7 +1924,7 @@ def approve(key: str, path: str | None = None, *,
         # says nothing was accepted while a person just cleared a held change (the latch).
         _held = held_sighting(store, key)
         if isinstance(_held, dict) and _held is not latest \
-                and not _surface_differs(entry.get("approved"), latest):
+                and not _surface_differs(entry.get("approved"), latest, ref=(entry, key)):
             entry["approved_change"]["changed_and_reverted"] = approval_change(
                 entry.get("approved"), _held)
             entry["approved_change"]["changed_at"] = _held.get("measured_at")
@@ -1517,7 +1937,10 @@ def approve(key: str, path: str | None = None, *,
         if _total is not None:
             entry["approved_change"]["since_original"] = _total
         keep_original(entry, latest, "approve")
-        entry["approved"] = latest
+        # WITH ITS FULL-LENGTH EVIDENCE when the sighting has it (spec 2026-12-12, section 4 (a)):
+        # `strong`, bound to this pin and these names. A sighting from an older build has none; the
+        # approval is then a weak one and the command says so. Never made up from the short hashes.
+        entry["approved"] = with_strong(latest)
         clear_review(entry)                  # the held change is answered by this approval
         entry.pop(AWAITING_APPROVAL, None)
         # PROVENANCE. `cli status` has printed `approved —` since the field it reads was never
@@ -1534,6 +1957,7 @@ def approve(key: str, path: str | None = None, *,
             entry["approved_sig"] = signer.sign(approval_payload(key, latest, entry["approved_at"]))
         else:
             entry.pop("approved_sig", None)
+        sign_strong(entry, key, signer)      # `sig2` over the full-length evidence, or cleared
         admit_to_fleet(store, key)
         save(store, path)
     return latest
@@ -1818,6 +2242,10 @@ def mute_finding(name: str, finding_id: str, path: str | None = None,
             content = _muted_content(entry, finding_id)
             if content:
                 record["content"] = content
+            # The same, at full length (spec case 23): `content` stays for an older reader.
+            content2 = _muted_content2(entry, finding_id)
+            if content2:
+                record["content2"] = content2
             muted_ids[finding_id] = record
         save(store, path)
     return key
@@ -1850,6 +2278,27 @@ def _muted_content(entry: Any, finding_id: str) -> str | None:
     return f"{found}:{schema}" if isinstance(schema, str) and schema else found
 
 
+def _muted_item(finding_id: str) -> str:
+    item = finding_id.rpartition("/")[0]
+    return "prompt." + item[len("prompt:"):] if item.startswith("prompt:") else "tool." + item
+
+
+def _muted_content2(entry: Any, finding_id: str) -> str | None:
+    """`_muted_content` at full length: the item's full-length description digest at the latest
+    sighting, and its schema's. None when that sighting carries none."""
+    from . import surface_judge
+    if not isinstance(entry, dict):
+        return None
+    sightings = [r for r in (entry.get("history") or []) if isinstance(r, dict)]
+    latest = sightings[-1] if sightings else entry.get("approved")
+    items2 = surface_judge.sighting_digests(latest)
+    typed = _muted_item(finding_id)
+    if not items2 or typed not in items2:
+        return None
+    schema = (latest.get("schemas2") or {}).get(typed) if isinstance(latest.get("schemas2"), dict) else None
+    return f"{items2[typed]}:{schema}" if isinstance(schema, str) and schema else items2[typed]
+
+
 def muted(store: dict[str, Any], key: str | None) -> dict[str, Any]:
     """`{finding_id: {"at": ...}}` the human has marked wrong for this server AND that still
     applies. Empty when none.
@@ -1865,13 +2314,27 @@ def muted(store: dict[str, Any], key: str | None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     out = {}
+    sightings = [r for r in (entry.get("history") or []) if isinstance(r, dict)]
+    verdict = judgement(entry, key, sightings[-1]) if sightings else None
     for finding_id, record in raw.items():
         judged = record.get("content") if isinstance(record, dict) else None
+        # FULL VALUES DECIDE when the mute kept one and the latest sighting has one (case 23).
+        judged2 = record.get("content2") if isinstance(record, dict) else None
+        current2 = _muted_content2(entry, str(finding_id)) if judged2 else None
+        if judged2 and current2:
+            if current2 == judged2:
+                out[finding_id] = record
+            continue
         current = _muted_content(entry, str(finding_id)) if judged else None
         if judged and current and ":" not in judged:
             current = current.partition(":")[0]     # judged on the description alone
         if judged and current not in (None, judged):
             continue                                # the text changed since the person muted it
+        # A mute that holds only the short value applies only while the one judge calls the
+        # item ok: the short value cannot see a swap, and cannot vouch for an unproven surface.
+        if judged and verdict is not None \
+                and verdict.keys.get(_muted_item(str(finding_id))) in ("changed", "unverified"):
+            continue
         out[finding_id] = record
     return out
 
@@ -2136,7 +2599,7 @@ def pending(store: dict[str, Any]) -> list[str]:
         # it differed from every modern sighting, so an UNCHANGED server was queued on upgrade —
         # the flood this docstring promises never happens. So the decision IS compare's verdict,
         # on exactly the surface fields a person is asked to review.
-        if _reviewable(r):
+        if _reviewable(r) or _judged_differs(base, latest, (entry, key)):
             out.append(key)
     return sorted(out)
 
@@ -2357,7 +2820,23 @@ REVIEW_KEY = "changed_since_approval"
 REVIEW_TOOLS_KEY = "tools_changed_since_approval"
 
 
-def _surface_differs(base: Any, rec: Any, *, by_pin_across_rules: bool = False) -> bool:
+def _judged_differs(base: Any, rec: Any, ref: "tuple[Any, str] | None") -> bool:
+    """The one judge's answer to "is anything here not proven equal to the approval": a changed
+    description the short hash cannot see, or a surface nothing vouches for (`unverified`). `ref`
+    is `(entry, key)`, so a locked machine reads `strong` only under its signature."""
+    try:
+        if ref is not None and isinstance(ref[0], dict) and ref[0].get("approved") is base:
+            j = judgement(ref[0], ref[1], rec)
+        else:
+            from . import drift as _drift
+            j = _drift.surface_judgement(base, rec, trusted=_machine_lock()[0] == "open")
+    except Exception:                                   # noqa: BLE001 - never block a write on this
+        return False
+    return bool(j is not None and j.differs)
+
+
+def _surface_differs(base: Any, rec: Any, *, by_pin_across_rules: bool = False,
+                     ref: "tuple[Any, str] | None" = None) -> bool:
     """True when `rec` differs from `base` on the surface a person is asked to review: the exact
     rule `pending` has always used (drift.compare, all axes). False when they cannot be compared.
 
@@ -2382,7 +2861,9 @@ def _surface_differs(base: Any, rec: Any, *, by_pin_across_rules: bool = False) 
         r = _drift.compare(base, rec)
     except Exception:                                   # noqa: BLE001 — never block a write on this
         return False
-    return _reviewable(r)
+    # ONE JUDGE (spec 2026-12-12, N5): what `compare` reports, or what `surface_judge` cannot
+    # prove equal. The second half is what queues and latches the swap the short hash misses.
+    return _reviewable(r) or _judged_differs(base, rec, ref)
 
 
 def _reviewable(r: Any) -> bool:
@@ -2435,7 +2916,8 @@ def held_sighting(store: dict[str, Any], key: str) -> dict[str, Any] | None:
             at = datetime.fromisoformat(raw.replace("Z", "+00:00")) if isinstance(raw, str) else None
         except ValueError:
             at = None
-        if at is not None and at > anchor and _surface_differs(base, s, by_pin_across_rules=True):
+        if at is not None and at > anchor and _surface_differs(base, s, by_pin_across_rules=True,
+                                                               ref=(entry, key)):
             return s
     return None
 
@@ -2449,7 +2931,7 @@ def sighting_to_review(store: dict[str, Any], key: str) -> dict[str, Any] | None
     if not isinstance(base, dict):
         return None
     latest = last(store, key)
-    if _surface_differs(base, latest):
+    if _surface_differs(base, latest, ref=((store.get("servers") or {}).get(key), key)):
         return latest
     return held_sighting(store, key)
 
@@ -2475,30 +2957,58 @@ def reverted_tools(store: dict[str, Any], key: str) -> dict[str, dict[str, Any]]
     # under that rule only (`_latch_tools`), so it still speaks when the held record cannot: a first
     # sighting from another rule must not hide a later poisoned window (review I6).
     held_ok = drift.tools_comparable(held)
+    from . import surface_judge
+    # THE ONE JUDGE (case 20). "Changed then": the short hash says so, or the judge does (a swap
+    # the short hash misses; a surface nothing vouched for). "Back now": the short hash agrees
+    # and the judge does not call the tool changed.
+    j_held = judgement(entry, key, held) if held_ok else None
+    j_now = judgement(entry, key, latest)
+    strong = surface_judge.valid_strong(rec) if strong_trust(entry, key) == "trusted" else None
+    approved2 = surface_judge.tool_digests(strong["items2"]) if strong else {}
+    beyond = (surface_judge.CHANGED, surface_judge.UNVERIFIED)
     held_growth = _permission_growth(rec, held) if held_ok else {}
     grown_now = _permission_growth(rec, latest)
     at = held.get("measured_at") if isinstance(held.get("measured_at"), str) else None
     # Every tool's FIRST change since approval: the held record's, then the per-tool latch's for a
     # tool the held record did not change (review I6). Each keeps the date it changed.
     first: dict[str, dict[str, Any]] = {}
+    judged_then: set[str] = set()
     latched = entry.get(REVIEW_TOOLS_KEY)
     for tool, seen in (latched.items() if isinstance(latched, dict) else ()):
         if isinstance(seen, dict):
             first[tool] = {"at": seen.get("at") if isinstance(seen.get("at"), str) else None,
                            "hash": seen.get("hash"),
                            "permission_changes": list(seen.get("permission_changes") or [])}
+            # Beyond the short hash: with full-length values on both sides they decide; a tool
+            # latched as unverified with nothing to compare counts as changed.
+            h2 = seen.get("hash2")
+            if isinstance(h2, str) and approved2.get(tool):
+                if h2 != approved2[tool]:
+                    judged_then.add(tool)
+            elif seen.get("unverified") or isinstance(h2, str):
+                judged_then.add(tool)
     out: dict[str, dict[str, Any]] = {}
     for tool, approved_hash in rec["tools"].items():
         then_held = held["tools"].get(tool) if held_ok else None
-        if (isinstance(then_held, str) and then_held != approved_hash) or held_growth.get(tool):
+        held_judged = (j_held is not None and isinstance(then_held, str)
+                       and j_held.of_tool(tool) in beyond)
+        if (isinstance(then_held, str) and then_held != approved_hash) or held_growth.get(tool) \
+                or held_judged:
             then = {"at": at, "hash": then_held, "permission_changes": held_growth.get(tool) or []}
         else:
             then = first.get(tool)
+            held_judged = tool in judged_then
         if then is None:
             continue
         now = latest["tools"].get(tool)
-        content_back = (isinstance(then["hash"], str) and then["hash"] != approved_hash
-                        and now == approved_hash)
+        judged_now = j_now.of_tool(tool) if j_now is not None else None
+        short_then = isinstance(then["hash"], str) and then["hash"] != approved_hash
+        # What the short hash saw change is back when the short hash agrees again (as before,
+        # unless the judge now calls it changed). What only the judge saw is back only when the
+        # judge calls it ok: until then it is still changed or unproven, not reverted.
+        content_back = now == approved_hash and (
+            (short_then and judged_now != surface_judge.CHANGED)
+            or (held_judged and judged_now == surface_judge.OK))
         growth_back = bool(then["permission_changes"]) and not grown_now.get(tool)
         if content_back or growth_back:
             out[tool] = then
@@ -2632,13 +3142,47 @@ def append(store: dict[str, Any], key: str, record: dict[str, Any], keep: int = 
     base = entry.get("approved")
     if (isinstance(base, dict) and not isinstance(entry.get(REVIEW_KEY), dict)
             and not entry.get(AWAITING_APPROVAL)
-            and _surface_differs(base, record, by_pin_across_rules=True)):
+            and _surface_differs(base, record, by_pin_across_rules=True, ref=(entry, key))):
         entry[REVIEW_KEY] = record
     if isinstance(base, dict) and not entry.get(AWAITING_APPROVAL):
-        _latch_tools(entry, base, record)
+        _latch_tools(entry, base, record, key)
+        _gain_strong(entry, key, record)
 
 
-def _latch_tools(entry: dict[str, Any], base: dict[str, Any], record: dict[str, Any]) -> None:
+def _gain_strong(entry: dict[str, Any], key: str, record: dict[str, Any]) -> None:
+    """Spec section 4 (b): on an UNLOCKED machine, at a sighting the judge places in S1 (the pin,
+    the names and every short hash agree with the approval), the approval gains `strong` from
+    that sighting, silently. Never on a locked or organisation-managed machine (they gain it at an
+    `approve` only), never in any other state, never over an existing valid block.
+
+    THE SAFE READING OF N2 (a stated deviation): the pin covers tools only, so for a prompt or a
+    resource S1 is the short hash alone. A baseline that lists either gains nothing here unless
+    the sighting IS the baseline (a first sighting adopted as it stands); it stays S1, re-proved
+    at every sighting, until an `approve`."""
+    from . import surface_judge
+    base = entry.get("approved")
+    if not isinstance(base, dict) or surface_judge.valid_strong(base) is not None:
+        return
+    strong = surface_judge.strong_of(record)
+    if strong is None or _machine_lock()[0] != "open" or org_managed():
+        return
+    same_sighting = base is record
+    if not same_sighting and any(not k.startswith("tool.") for k in strong["items2"]):
+        return
+    j = judgement(entry, key, record, ("open", None))
+    # S1; or the sighting IS the baseline (a first sighting adopted as it stands), which a list
+    # with the pin's separator in its text reaches as SAME_SIGHTING, never S1.
+    at_s1 = j is not None and (j.state == surface_judge.S1 or (
+        same_sighting and j.state == surface_judge.SAME_SIGHTING))
+    if not at_s1:
+        return
+    gained = {**base, "strong": strong}
+    if surface_judge.valid_strong(gained) is not None:      # bound to THIS baseline's pin and names
+        entry["approved"] = gained
+
+
+def _latch_tools(entry: dict[str, Any], base: dict[str, Any], record: dict[str, Any],
+                 key: str | None = None) -> None:
     """THE PER-TOOL LATCH (REVIEW_TOOLS_KEY): note each approved tool's first sighting that differs
     from the approval, in content or in permissions. Only within one content rule, as
     `reverted_tools` compares: across rules a per-tool hash comparison is meaningless."""
@@ -2650,11 +3194,25 @@ def _latch_tools(entry: dict[str, Any], base: dict[str, Any], record: dict[str, 
     latched = dict(latched) if isinstance(latched, dict) else {}
     grown = _permission_growth(base, record)
     at = record.get("measured_at") if isinstance(record.get("measured_at"), str) else None
+    # THE ONE JUDGE (case 20): a description the short hash calls equal may be changed (S0) or
+    # unproven (S3). Both are latched; `hash2` and `unverified` are kept only for those, so a
+    # latch the short hash explains is stored exactly as before.
+    from . import surface_judge
+    j = judgement(entry, key, record) if key is not None else None
+    now2 = surface_judge.tool_digests(surface_judge.sighting_digests(record) or {})
     for tool, approved_hash in base["tools"].items():
         now = record["tools"].get(tool)
         changed = isinstance(now, str) and now != approved_hash
-        if tool not in latched and (changed or grown.get(tool)):
+        judged = j.of_tool(tool) if j is not None else None
+        beyond = not changed and isinstance(now, str) and judged in (surface_judge.CHANGED,
+                                                                     surface_judge.UNVERIFIED)
+        if tool not in latched and (changed or grown.get(tool) or beyond):
             latched[tool] = {"at": at, "hash": now, "permission_changes": grown.get(tool) or []}
+            if beyond:
+                if now2.get(tool):
+                    latched[tool]["hash2"] = now2[tool]
+                if judged == surface_judge.UNVERIFIED:
+                    latched[tool]["unverified"] = True
     if latched:
         entry[REVIEW_TOOLS_KEY] = latched
 
@@ -2996,7 +3554,7 @@ def approve_fleet(discovered: dict[str, Any],
             latest = last(store, key)
             entry = server_entry(store, key)
             keep_original(entry, latest, "approve")
-            entry["approved"] = latest
+            entry["approved"] = with_strong(latest)      # as `approve` does
             clear_review(entry)              # the held change is answered by this approval
             entry.pop(AWAITING_APPROVAL, None)
             entry["approved_at"] = now
@@ -3007,6 +3565,7 @@ def approve_fleet(discovered: dict[str, Any],
                 entry["approved_sig"] = signer.sign(approval_payload(key, latest, now))
             else:
                 entry.pop("approved_sig", None)
+            sign_strong(entry, key, signer)
             adopted.append(key)
         # A BASELINE NO PERSON STOOD BEHIND becomes the person's (coordinator 2026-11-23, by the
         # FOUNDER rule of 2026-10-09: an unknown origin is not an approval). First sighting, unknown
@@ -3022,6 +3581,7 @@ def approve_fleet(discovered: dict[str, Any],
             entry["approved_via"] = "approve"
             entry["approved_evidence"] = evidence
             entry.pop("approved_sig", None)
+            entry.pop(SIG2_KEY, None)        # `approved_at` moved: what it signed is gone
             adopted.append(key)
         save(store, path)
     return len(entries), adopted

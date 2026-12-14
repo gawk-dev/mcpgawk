@@ -131,8 +131,9 @@ def export(path: str | None = None) -> dict[str, Any]:
     Only APPROVED state crosses this boundary — never the sighting history. What a server looked
     like last Tuesday is scan's business; what the operator has agreed to trust is everyone's.
     """
-    from . import drift   # local, like publish's: keeps the module graph acyclic
+    from . import drift, surface_judge   # local, like publish's: keeps the module graph acyclic
     store = history.load(path or history.default_path())
+    lock = history._machine_lock()      # read once: every server is judged under the same lock
     out: dict[str, Any] = {}
     for key, entry in (store.get("servers") or {}).items():
         if not isinstance(entry, dict):
@@ -140,8 +141,18 @@ def export(path: str | None = None) -> dict[str, Any]:
         rec = entry.get("approved")
         if not isinstance(rec, dict):
             continue  # seen but never approved — deliberately absent, not exported as empty
+        # The approval's full-length evidence (spec 2026-12-12), only when it is valid AND this
+        # machine may read it (`history.strong_trust`): a reader never compares against digests
+        # the engine itself would not take on trust. Absent = a weak approval, and the reader
+        # falls back to the pin, when `pin_comparable` says it was minted under today's rule.
+        strong = (surface_judge.valid_strong(rec)
+                  if history.strong_trust(entry, key, lock) == "trusted" else None)
         out[key] = {
             "pin": rec.get("pin"),
+            "pin_comparable": drift._pin_basis_of(rec) == drift.PIN_BASIS,
+            "items2": dict(strong["items2"]) if strong else None,
+            "schemas2": dict(strong.get("schemas2") or {}) if strong else None,
+            "strong_rule": surface_judge.STRONG_RULE if strong else None,
             "tools": dict(rec.get("tools") or {}),
             # WHICH RULE minted `tools` (drift.TOOLS_BASIS_*): 1 = hash(description) as scan writes
             # it, 2 = fingerprint.surface_hashes as the monitor spine publishes it. Without it a
@@ -240,13 +251,27 @@ def publish(key: str, *, pin: str, tools: dict[str, str], approved_at: str,
         # pass, so an un-updated caller is described correctly rather than flattered.
         from . import drift   # local, like history's: keeps the module graph acyclic
         basis = drift.TOOLS_BASIS_SURFACE if tools_basis is None else int(tools_basis)
+        previous = entry.get("approved") or {}
         record = {
-            **(entry.get("approved") or {}),
+            # NOT the full-length evidence (spec 2026-12-12, N7, case 15): `strong` and the
+            # sighting's own digests were taken from the surface being replaced. This writer
+            # holds hashes, not text, so it cannot make new ones; the approval is a weak one,
+            # and since nothing passes on the pin alone (second review, 13 Dec 2026, B3) every
+            # tool of it is held until a scan and one `mcpgawk approve`.
+            **{k: v for k, v in previous.items() if k not in history.STRONG_FIELDS},
             "measured_at": approved_at,
             "pin": pin,
             "tools": dict(tools),
             "tools_basis": basis,
         }
+        # EXCEPT when the surface published IS the one the evidence was taken from: the same pin
+        # over the same item names (`surface_judge.valid_strong` on the new record, N7). Then it
+        # is valid for this baseline and is kept, and `sig2` is made again below over the new
+        # approval time; dropping it would turn a strong approval weak for re-approving it.
+        from . import surface_judge
+        kept = {k: previous[k] for k in history.STRONG_FIELDS if k in previous}
+        if kept and surface_judge.valid_strong({**record, **kept}) is not None:
+            record.update(kept)
         # NOTE: `signals` is deliberately CARRIED FORWARD by the spread above, not dropped.
         # Dropping it was tried and reverted the same day: `compare` gates the whole verdict path on
         # `prev_signals is not None`, so removing the map does not degrade to "unknown", it disables
@@ -288,6 +313,9 @@ def publish(key: str, *, pin: str, tools: dict[str, str], approved_at: str,
                 history.approval_payload(key, record, entry.get("approved_at")))
         else:
             entry.pop("approved_sig", None)
+        # `sig2` over the evidence as it now stands: made again when it was kept above (the
+        # approval time is new), dropped when it was dropped or nothing can sign.
+        history.sign_strong(entry, key, signer)
         if alias:
             entry["aliases"] = sorted(set(entry.get("aliases", [])) | {alias})
         # The same approval, so the same fleet admission: a monitor approve of an appeared server
@@ -299,8 +327,13 @@ def publish(key: str, *, pin: str, tools: dict[str, str], approved_at: str,
 def record_observed(key: str, *, pin: str, tools: dict[str, str], measured_at: str,
                     alias: str | None = None, path: str | None = None,
                     annotations: dict[str, dict[str, Any]] | None = None,
-                    tools_basis: int | None = None) -> None:
+                    tools_basis: int | None = None,
+                    items2: dict[str, str] | None = None,
+                    schemas2: dict[str, str] | None = None) -> None:
     """Record a server we MEASURED, without claiming anybody approved it.
+
+    `items2`/`schemas2`: the full-length digests (`drift.build_record`'s, keyed `tool.<name>`), from
+    a caller that holds the live text. Never derived here: this writer is handed hashes.
 
     UNGATED, deliberately, and the distinction from `publish` is the whole point of having two
     functions. `publish` MOVES a trusted baseline — a human decision, and gated as one. This records
@@ -331,6 +364,12 @@ def record_observed(key: str, *, pin: str, tools: dict[str, str], measured_at: s
                                            else int(tools_basis))}
     if annotations is not None:
         rec["annotations"] = {f"tool.{name}": dict(ann) for name, ann in annotations.items()}
+    if items2 is not None:
+        from . import surface_judge
+        rec["items2"] = dict(items2)
+        if schemas2 is not None:
+            rec["schemas2"] = dict(schemas2)
+        rec["strong_rule"] = surface_judge.STRONG_RULE
     history.record(key, rec, path=path, alias=alias)
 
 

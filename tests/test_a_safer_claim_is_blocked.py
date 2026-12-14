@@ -47,7 +47,9 @@ def _isolated(tmp_path, monkeypatch):
 
 
 def _store(tmp_path, before: list[dict], after: list[dict]):
-    approved = _record(before, AT0)
+    # As `approve` keeps it: with the full-length evidence of the sighting it adopted (a default
+    # written down moves the pin; without that evidence the server is held as unverified).
+    approved = history.with_strong(_record(before, AT0))
     store = {"servers": {"mcp:notes": {"aliases": ["notes"], "approved": approved,
                                        "approved_at": AT0, "approved_via": "approve",
                                        "history": [approved, _record(after, AT1)]}}}

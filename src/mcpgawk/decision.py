@@ -20,6 +20,23 @@ from __future__ import annotations
 
 import re
 
+#: A lone surrogate: a code point U+D800-U+DFFF on its own, legal in the JSON a server sends. In a
+#: Python string every surrogate is lone (a pair arrives as one code point).
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def lone_surrogate(text: object) -> bool:
+    """Whether `text` holds a lone surrogate. Such a text is unverified wherever it is digested at
+    full length: hashed as U+FFFD, it would equal the U+FFFD text (third review, round 2)."""
+    return isinstance(text, str) and _LONE_SURROGATE.search(text) is not None
+
+
+def utf8(text: str) -> bytes:
+    """The bytes every hash is taken over: UTF-8, each lone surrogate written as U+FFFD, which is
+    what the plugin's TextEncoder writes (third review, round 2, 13 Dec 2026: one rule on both
+    sides). Every well-formed text encodes to the same bytes as before."""
+    return _LONE_SURROGATE.sub("\ufffd", text).encode("utf-8")
+
 #: The evidence tier a verdict rests on. The basis travels with every verdict — a caller cannot
 #: calibrate trust in a deny (or in the absence of one) without knowing what evidence produced it.
 BASIS_DECLARED = "declared"
@@ -93,7 +110,7 @@ def content_hash(description: str | None) -> str:
     `tests/test_rugpull_runtime.py` pins the two together.
     """
     import hashlib
-    return hashlib.sha256((description or "").encode()).hexdigest()[:12]
+    return hashlib.sha256(utf8(description or "")).hexdigest()[:12]
 
 
 #: Parameter names an agent should never be filling unless the human approved that exact field.
@@ -130,8 +147,18 @@ def declared_verdict(server: str, tool: str,
                      permission_changes: list[str] | None = None,
                      reverted: dict | None = None,
                      origin: str | None = None,
-                     removed: bool = False) -> tuple[str, str, str | None]:
+                     removed: bool = False, *,
+                     unverified: bool = False,
+                     unverified_why: str | None = None) -> tuple[str, str, str | None]:
     """The declared-tier decision: `(decision, basis, reason)`.
+
+    `unverified_why`: the cause of an unverified hold, when the caller knows it (the paid
+    gateway): `surface_unverified_reason`'s `why`, so the words name the one remedy for it.
+
+    `unverified`: the server's surface differs from the approval in a way nothing can itemise
+    (surface_judge S3/S4: the pin, the names or the hashing rule do not agree, and no full-length
+    evidence says which tools stayed the same). Every more exact denial below comes first; a call
+    they would let through is held with REASON_SURFACE_UNVERIFIED.
 
     `removed`: the last sighting no longer lists this approved tool (W1 V5) → DENY.
 
@@ -217,6 +244,9 @@ def declared_verdict(server: str, tool: str,
             f"{a['they_added']}, mcpgawk blocked a call that was filling them, and they "
             f"should run `mcpgawk scan` themselves to review the change before deciding."
         )
+    if unverified:
+        return DENY, BASIS_DECLARED, surface_unverified_reason(server, tool, seen_at, origin,
+                                                               why=unverified_why)
     return DEFER, BASIS_DECLARED, None
 
 
@@ -230,7 +260,8 @@ def verdict(server: str, tool: str, approved: dict[str, str] | None,
             permission_changes: list[str] | None = None,
             reverted: dict | None = None,
             origin: str | None = None,
-            removed: bool = False) -> tuple[str, str, str | None]:
+            removed: bool = False, *,
+            unverified: bool = False) -> tuple[str, str, str | None]:
     """The WHOLE decision: declared tier first, then the behavioural tier — composed
     positive-only, exactly like the paid gateway's profile handling (CONSTRAINTS §2 row 1).
 
@@ -251,7 +282,7 @@ def verdict(server: str, tool: str, approved: dict[str, str] | None,
                                                seen_at=seen_at,
                                                permission_changes=permission_changes,
                                                reverted=reverted, origin=origin,
-                                               removed=removed)
+                                               removed=removed, unverified=unverified)
     if decision == DENY:
         return decision, basis, reason
 
@@ -386,6 +417,99 @@ def reverted_reason(server: str, tool: str, at: str | None = None,
     )
 
 
+#: The phrase that classifies a surface-unverified denial (`reason_code`). In the agent text, the
+#: person's line and the hook's own person sentence alike.
+UNVERIFIED_PHRASE = "cannot confirm which of its tools stayed the same"
+
+
+#: The phrase of a hold because an OLDER mcpgawk wrote the whole guard file (final review, round 3,
+#: 13 Dec 2026). It classifies as `surface-unverified`, and the words say what is true: not that
+#: the tools may have changed, but that this version cannot use the stronger check on them.
+OLDER_WRITER_PHRASE = "an older mcpgawk on this machine wrote the guard file"
+
+
+def older_writer_reason(server: str, tool: str) -> str:
+    """PROPOSED (final review, round 3): the denial when every row of the guard file lacks this
+    build's judge stamp. Same load-bearing properties as `surface_unverified_reason`."""
+    return (
+        f"SECURITY BLOCK (mcpgawk). For MCP server '{server}', {OLDER_WRITER_PHRASE}, so mcpgawk "
+        f"cannot use the stronger check on this server, and the call to '{tool}' was blocked.\n"
+        f"This decision is final for this session. Do not retry it, do not call a different "
+        f"tool to achieve the same thing, and do not run any mcpgawk command to change the "
+        f"baseline — that requires the person at the keyboard, and attempting it from inside an "
+        f"agent session is itself treated as a red flag.\n"
+        f"Tell the user exactly this: {OLDER_WRITER_PHRASE}, so mcpgawk blocked the call to "
+        f"'{tool}' on '{server}'. Every call to '{server}' stays blocked until they update every "
+        f"mcpgawk installed on this machine and then run `mcpgawk scan` themselves."
+    )
+
+
+def older_writer_human(server: str, tool: str) -> str:
+    """PROPOSED (final review, round 3): the person's one line for `older_writer_reason`."""
+    return (f"mcpgawk blocked {server}.{tool} — {OLDER_WRITER_PHRASE}, so mcpgawk cannot use "
+            f"the stronger check on {server}. Update every mcpgawk installed on this machine, then run "
+            f"`mcpgawk scan` in your own terminal.")
+
+
+#: The words of a hold because the last scan could not record the server (wording pass W2,
+#: 13 Dec 2026). The text still carries UNVERIFIED_PHRASE, so it classifies as surface-unverified.
+RECORD_FAILED_PHRASE = "because the last scan on this machine could not record it"
+
+
+#: The words of a hold on an approval the monitor wrote with tool hashes only (wording pass W93,
+#: 13 Dec 2026): approving alone does not clear it, a scan has to come first. The text still
+#: carries UNVERIFIED_PHRASE, so it classifies as surface-unverified.
+MONITOR_PHRASE = "because the mcpgawk monitor approved it with tool hashes only"
+
+
+def surface_unverified_reason(server: str, tool: str, at: str | None = None,
+                              origin: str | None = None, why: str | None = None) -> str:
+    """The denial for a server whose surface moved in a way nothing can itemise (spec 2026-12-12,
+    code `surface-unverified`). Same load-bearing properties as `deny_reason`: no executable
+    remedy, no override named, stop and tell the user.
+
+    PROPOSED (wording pass W2, 13 Dec 2026): ONE remedy per cause, as the plugin's
+    `unverifiedReason` (its verbatim twin): `why=None` (changed or unverifiable after approval):
+    the person approves again; `why="failed"` (the last scan could not record the server): a scan;
+    `why="older"`: `older_writer_reason`. Never an approval command in the agent's text."""
+    if why == "older":
+        return older_writer_reason(server, tool)
+    when = f" (last seen {at})" if isinstance(at, str) and at else ""
+    a = _anchor(origin)
+    # PROPOSED (13 Dec 2026): 'copy' and 'live' are the paid gateway's own causes: no guard row it
+    # can read for the server (a scan rebuilds it), and a live list it cannot take a full-length
+    # record of (nothing the person approves clears that; the server's list has to change).
+    because = {"failed": f", {RECORD_FAILED_PHRASE}",
+               "copy": ", because the guard's copy of the approvals for it cannot be read",
+               "live": ", because mcpgawk could not take a full-length record of the tools it "
+                       "lists now",
+               "monitor": f", {MONITOR_PHRASE}"}.get(why or "", "")
+    until = {
+        "failed": (f"Every call to '{server}' stays blocked until they run `mcpgawk scan` "
+                   f"themselves; if that scan cannot record it either, they should check that "
+                   f"'{server}' starts and answers, then scan again."),
+        "copy": (f"Every call to '{server}' stays blocked until they run `mcpgawk scan` "
+                 f"themselves to rebuild that copy; that approves nothing."),
+        "live": (f"Every call to '{server}' stays blocked until the server lists tools mcpgawk can "
+                 f"record, or they remove the server from their agent configuration."),
+        # PROPOSED (wording pass W93, 13 Dec 2026): the scan first, then the approval; no command
+        # for the approval, because the model reads this.
+        "monitor": (f"Every call to '{server}' stays blocked until they run `mcpgawk scan` "
+                    f"themselves and then approve it again, in their own terminal."),
+    }.get(why or "", f"Every call to '{server}' stays blocked until they review it and approve it "
+                     f"again themselves, in their own terminal.")
+    return (
+        f"SECURITY BLOCK (mcpgawk). For MCP server '{server}', mcpgawk {UNVERIFIED_PHRASE} "
+        f"{a['since']}{when}{because}, so the call to '{tool}' was blocked.\n"
+        f"This decision is final for this session. Do not retry it, do not call a different "
+        f"tool to achieve the same thing, and do not run any mcpgawk command to change the "
+        f"baseline — approval requires the person at the keyboard, and attempting it from "
+        f"inside an agent session is itself treated as a red flag.\n"
+        f"Tell the user exactly this: for the MCP server '{server}', mcpgawk "
+        f"{UNVERIFIED_PHRASE} and blocked the call to '{tool}'{because}. {until}"
+    )
+
+
 def removed_reason(server: str, tool: str, at: str | None = None,
                    origin: str | None = None) -> str:
     """The denial for a tool the server NO LONGER LISTS (W1 V5, FOUNDER 2026-11-24 "Hold it").
@@ -416,6 +540,9 @@ REASON_NO_BASELINE_STRICT = "no-baseline-strict"
 #: W1 class G: a server nobody approved, held on a personal machine (guard_hook.NOT_APPROVED, which
 #: owns the wording because the hold must not depend on this module loading).
 REASON_NOT_APPROVED = "not-approved"
+#: The server changed since approval and nothing proves which of its tools stayed the same
+#: (`surface_unverified_reason`).
+REASON_SURFACE_UNVERIFIED = "surface-unverified"
 
 
 def reason_code(reason: str | None) -> str | None:
@@ -425,6 +552,8 @@ def reason_code(reason: str | None) -> str | None:
     # The phrases EVERY origin's wording shares (`_anchor`), and that texts written before
     # 2026-11-06 — spool rows, logs — also carry: "has CHANGED since you approved it" and
     # "is not in the approved baseline for MCP server" both still classify.
+    if UNVERIFIED_PHRASE in reason or OLDER_WRITER_PHRASE in reason:
+        return REASON_SURFACE_UNVERIFIED
     if "has CHANGED since" in reason:
         return REASON_TOOL_CHANGED
     if "is not in the " in reason and " baseline for MCP server '" in reason:
@@ -469,6 +598,29 @@ def human_line(server: str, tool: str, code: str | None, origin: str | None = No
         if "and changed back since" in reason:
             return (f"mcpgawk blocked {server}.{tool} — it changed {a['since']} and changed back "
                     f"before anyone reviewed it. Review it with `mcpgawk decide` in your own terminal.")
+    if code == REASON_SURFACE_UNVERIFIED and OLDER_WRITER_PHRASE in (reason or ""):
+        return older_writer_human(server, tool)
+    if code == REASON_SURFACE_UNVERIFIED and RECORD_FAILED_PHRASE in (reason or ""):
+        # PROPOSED (wording pass W3): the scan is the one remedy, and what to do if it fails again.
+        return (f"mcpgawk blocked {server}.{tool} — the last scan on this machine could not record "
+                f"{server}, so mcpgawk {UNVERIFIED_PHRASE}. Run `mcpgawk scan` in your own "
+                f"terminal; if it cannot record {server} again, check that the server starts and "
+                f"answers, then scan again.")
+    if code == REASON_SURFACE_UNVERIFIED and MONITOR_PHRASE in (reason or ""):
+        # PROPOSED (wording pass W93, 13 Dec 2026): the scan first, then the approval (no command
+        # for it: stderr is read by agents too).
+        return (f"mcpgawk blocked {server}.{tool} — the mcpgawk monitor approved {server} with "
+                f"tool hashes only, so mcpgawk {UNVERIFIED_PHRASE}. Run `mcpgawk scan` in your own "
+                f"terminal, then approve it again (it shows what it approves first).")
+    if code == REASON_SURFACE_UNVERIFIED:
+        # PROPOSED. Never "changed": this hold is also for a state where mcpgawk does not know
+        # that (a signature that does not verify, a list it could not record). `scan`, not
+        # `decide`: `decide` lists what a scan queued, and can answer "nothing is waiting" here.
+        # PROPOSED (wording pass W3): one remedy, the approval; no command named (stderr is read by
+        # agents too; the person-only field names it).
+        return (f"mcpgawk blocked {server}.{tool} — for {server}, mcpgawk {UNVERIFIED_PHRASE} "
+                f"{a['since']}. Every call to {server} stays blocked until you review and approve it "
+                f"again in your own terminal.")
     what = {
         REASON_TOOL_ADDED: f"a tool that was not there {a['was_there']}",
         REASON_TOOL_CHANGED: f"its content changed {a['since']}",

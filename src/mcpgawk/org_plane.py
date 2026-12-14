@@ -57,17 +57,27 @@ def plane_accepts(plane: str, what: str) -> bool:
 
 def accepted_by(plane: str) -> frozenset[str]:
     """What this plane's /health reply says it accepts. Asked once per process and plane, with no
-    approver header on the question. A plane that cannot answer (an older one, a refused redirect,
-    an unreadable reply) accepts nothing new; that answer is not remembered."""
+    approver header on the question. A readable reply that names no `accepts` is a plane from
+    before the nonce: it accepts nothing new, and that is remembered.
+
+    A question that FAILS (no answer, an error status, a refused redirect, an unreadable reply)
+    raises OSError and is not remembered: every plane has had /health since it was built, so a
+    failed question is a failed plane call, and the caller says "could not reach the plane". It
+    is never read as "no nonce": since 0.1.105 the plane refuses that with "update mcpgawk",
+    which is wrong for a current mcpgawk whose question failed once (0.1.105 proof table)."""
     base = plane.rstrip("/")
     if base not in _ACCEPTS:
         req = urllib.request.Request(base + "/health", headers={"User-Agent": "mcpgawk-org-approver"})
+        with open_within_origin(req, timeout=30, what="the plane") as resp:   # OSError propagates
+            raw = resp.read(65536)
         try:
-            with open_within_origin(req, timeout=30, what="the plane") as resp:
-                doc = json.loads(resp.read(65536) or b"{}")
-        except (OSError, ValueError):
-            return frozenset()
-        got = doc.get("accepts") if isinstance(doc, dict) else None
+            doc = json.loads(raw or b"{}")
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            # APPROVED (FOUNDER 14 Dec 2026, release 0.1.105 words d4).
+            raise OSError("the plane's health reply could not be read")
+        got = doc.get("accepts")
         _ACCEPTS[base] = frozenset(x for x in got if isinstance(x, str)) if isinstance(got, list) else frozenset()
     return _ACCEPTS[base]
 
@@ -138,9 +148,11 @@ def _forget_session(plane: str) -> None:
 
 
 class PlaneError(Exception):
-    def __init__(self, status: int, code: str, detail: str = ""):
+    def __init__(self, status: int, code: str, detail: str = "", doc: dict[str, Any] | None = None):
         super().__init__(f"{status} {code} {detail}".strip())
         self.status, self.code, self.detail = status, code, detail
+        #: The refusal's whole reply, for a field beside `error` and `detail` (W55: `missing`).
+        self.doc = doc if isinstance(doc, dict) else {}
 
 
 def call(plane: str, method: str, path: str, *, signer: Any, key_id: str,
@@ -182,5 +194,6 @@ def call(plane: str, method: str, path: str, *, signer: Any, key_id: str,
             # The plane says this session is gone (revoked, expired, signed out elsewhere): the
             # handle is of no further use, so this machine stops keeping it.
             _forget_session(plane)
-        raise PlaneError(status, str(doc.get("error") or "refused"), str(doc.get("detail") or ""))
+        raise PlaneError(status, str(doc.get("error") or "refused"), str(doc.get("detail") or ""),
+                         doc=doc)
     return doc

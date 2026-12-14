@@ -62,8 +62,11 @@ def _approved_then_seen(approved: dict[str, str], seen: dict[str, str],
     """An approved record plus a LATER sighting (what every scan and the monitor daemon append to
     `history[]`) — the shape the projection turns into `seen`/`seen_at`."""
     rec = _approved(approved)
+    # The pin moves with the surface: an equal surface under another pin is not "unchanged"
+    # (spec 2026-12-12: the server is then held as unverified).
     rec["history"] = [dict(rec["approved"]),
-                      {"pin": "def456", "tools": seen, "measured_at": seen_at}]
+                      {"pin": "abc123" if seen == approved else "def456", "tools": seen,
+                       "measured_at": seen_at}]
     return rec
 
 
@@ -702,10 +705,11 @@ def test_a_smuggled_credential_fill_is_denied_through_the_real_hook(tmp_path, mo
     from mcpgawk import history
     _person_at_a_terminal(monkeypatch)
 
-    rec = {"tools": {"get_weather": "h1"},
-           "items": {"tool.get_weather": "h1"},
-           "props": {"tool.get_weather": ["city", "units"]},
-           "measured_at": "2026-08-15T00:00:00Z"}
+    from strong_digest_fixture import with_digests   # a scan by this build has a pin (13 Dec)
+    rec = with_digests({"tools": {"get_weather": "h1"}, "pin": "p1", "pin_basis": 2,
+                        "items": {"tool.get_weather": "h1"},
+                        "props": {"tool.get_weather": ["city", "units"]},
+                        "measured_at": "2026-08-15T00:00:00Z"})
     store = str(tmp_path / "history.json")
     history.record("mcp:figma", rec, path=store)
     history.approve("mcp:figma", path=store)
@@ -774,9 +778,10 @@ def test_a_never_approved_server_with_sightings_is_held(tmp_path):
     assert "mcpgawk approve" not in out["hookSpecificOutput"]["permissionDecisionReason"]
 
 
-def test_an_older_projection_without_seen_keeps_the_name_only_verdict(tmp_path):
-    """A projection written by a build before `seen` existed must read exactly as before —
-    the hook never crashes on, and never invents evidence from, an absent field."""
+def test_an_older_projection_without_seen_is_held_whole(tmp_path):
+    """A projection written by a build before `seen` existed: the hook never crashes on, and never
+    invents evidence from, an absent field. Without the judge stamp nothing full-length vouches for
+    the server, so it is held whole (third review, round 2, 13 Dec 2026)."""
     from mcpgawk import history
     store = _store(tmp_path, {"notes": _approved_then_seen({"search": "h1"}, {"search": "h2"})})
     proj = Path(history.projection_path(str(store)))
@@ -784,8 +789,12 @@ def test_an_older_projection_without_seen_keeps_the_name_only_verdict(tmp_path):
     for row in raw["servers"].values():
         row.pop("seen", None)
         row.pop("seen_at", None)
+        # an older projection carries none of the full-strength keys either (spec 2026-12-12)
+        for k in ("judge", "pin", "tools2", "seen2", "weak", "sig2"):
+            row.pop(k, None)
     proj.write_text(json.dumps(raw))            # source stamp untouched: still "fresh"
-    assert decide({"tool_name": "mcp__notes__search", "tool_input": {}}, store)[0] is None
+    out = decide({"tool_name": "mcp__notes__search", "tool_input": {}}, store)[0]
+    assert out is not None and "deny" in json.dumps(out)
 
 
 # --------------------------------------------------------------------------- slice 2: the person is told, the record says why

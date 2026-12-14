@@ -316,6 +316,16 @@ def payload(key: str, tools: Any, props: Any, approved_at: Any) -> dict[str, Any
             "approved_at": approved_at}
 
 
+def payload2(key: str, pin: Any, tools2: Any, approved_at: Any) -> dict[str, Any]:
+    """THE SECOND signed payload (spec 2026-12-12, `sig2`): the full-length evidence of an
+    approval. The server key, the approved surface's pin, each tool's full-length description
+    digest (the row's `tools2`), and when. ADDITIONAL to `payload`, which is unchanged: an older
+    hook verifies the v1 signature exactly as before and never reads this one. `v` separates the
+    two, so neither signature can stand in for the other."""
+    return {"v": 2, "key": key, "pin": pin, "tools2": dict(tools2 or {}),
+            "approved_at": approved_at}
+
+
 #: Domain separation for a NAME-ONLY approval (a server mcpgawk has never seen, e.g. one built into
 #: the agent): its signed key is never a server key, so the signature cannot stand in for a tracked
 #: server's approval — pasted into a `servers` row it signs an empty tool list, which allows nothing.

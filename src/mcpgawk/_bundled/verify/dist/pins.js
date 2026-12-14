@@ -14,6 +14,8 @@ import { createHash } from "node:crypto";
  */
 export const PINS_SCHEMA_VERSION = "2.0";
 export const LEGACY_PINS_SCHEMA_VERSIONS = ["1.0"];
+/** `surface_judge.STRONG_RULE`: the rule that mints `items2` and `schemas2`. */
+export const STRONG_RULE = 1;
 /**
  * Order-independent JSON, reproducing Python's
  * `json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)` BYTE FOR BYTE.
@@ -158,8 +160,124 @@ export function pinTool(t) {
         content: contentHash(t.description),
     };
 }
+/** `surface_judge.digest`: the whole sha256 of the UTF-8 text, None → "". Nothing cut. */
+export function digest(text) {
+    return createHash("sha256")
+        .update(typeof text === "string" ? text : "", "utf8")
+        .digest("hex");
+}
+/** `fingerprint.surface_pin`: 16 hex over every tool's basis, sorted, one per line. */
+export function surfacePin(tools) {
+    // Python sorts by code point; these strings are compared the same way here.
+    const bases = tools.map(toolBasis).sort(compareCodePoints);
+    return createHash("sha256").update(bases.join("\n"), "utf8").digest("hex").slice(0, 16);
+}
+function compareCodePoints(a, b) {
+    const x = Array.from(a);
+    const y = Array.from(b);
+    for (let i = 0; i < Math.min(x.length, y.length); i++) {
+        const d = (x[i].codePointAt(0) ?? 0) - (y[i].codePointAt(0) ?? 0);
+        if (d !== 0)
+            return d;
+    }
+    return x.length - y.length;
+}
+/**
+ * `drift.typed_keys` for tools: `tool.<name>`, then `tool.<name>#2`, in listing order, and a key
+ * no other tool has. When a tool's own name is already that key (a tool literally named `x#2`
+ * beside two tools named `x`) the number is bumped until the key is unused.
+ */
+function itemKeys(tools) {
+    const seen = new Map();
+    const used = new Set();
+    return tools.map((t) => {
+        const raw = t;
+        const base = `tool.${pyTruthy(raw.name) ? pyStr(raw.name) : pyTruthy(raw.uri) ? pyStr(raw.uri) : "?"}`;
+        let n = (seen.get(base) ?? 0) + 1;
+        let key = n === 1 ? base : `${base}#${n}`;
+        while (used.has(key)) {
+            n += 1;
+            key = `${base}#${n}`;
+        }
+        seen.set(base, n);
+        used.add(key);
+        return key;
+    });
+}
+/** `surface_judge.repeat_of`: `x#3` -> `x` for a suffix the key builder writes (`#`, then an
+ * ASCII number of 2 or more with no leading zero); undefined for anything else. */
+function repeatOf(plain) {
+    const m = /^(.+)#([1-9][0-9]*)$/su.exec(plain);
+    return m && Number(m[2]) >= 2 ? m[1] : undefined;
+}
+/** `surface_judge.names_of`: every tool name the key may stand for, given the keys beside it. */
+function namesOf(plain, present) {
+    const names = [plain];
+    let cur = plain;
+    for (;;) {
+        const base = repeatOf(cur);
+        if (base === undefined || !present.has(base))
+            return names;
+        names.push(base);
+        cur = base;
+    }
+}
+const pyTruthy = (v) => v !== undefined && v !== null && v !== "" && v !== 0 && v !== false;
 export function pinInventory(server, tools) {
-    return { server, tools: tools.map(pinTool) };
+    const keys = itemKeys(tools);
+    const items2 = {};
+    const schemas2 = {};
+    tools.forEach((t, i) => {
+        const raw = t;
+        items2[keys[i]] = digest(raw.description);
+        schemas2[keys[i]] = digest(canonical(pyOr(raw.inputSchema)));
+    });
+    return {
+        server,
+        tools: tools.map(pinTool),
+        items2,
+        schemas2,
+        strong_rule: STRONG_RULE,
+        pin: surfacePin(tools),
+    };
+}
+const hasDigests = (d) => !!d && d.strong_rule === STRONG_RULE && typeof d.items2 === "object" && d.items2 !== null;
+/** Tool names whose whole description or schema digest differs between two sides that BOTH
+ * carry them. A key only one side has is left to the name comparison. `#2` keys fold to the name. */
+function digestChanged(before, after) {
+    if (!hasDigests(before) || !hasDigests(after))
+        return [];
+    const out = new Set();
+    const present = new Set(Object.keys(before.items2)
+        .filter((k) => k.startsWith("tool."))
+        .map((k) => k.slice("tool.".length)));
+    // Every name the key may stand for: `x#2` beside `x` is the second `x`, or a tool of that
+    // very name, and the keys cannot say which.
+    const mark = (key) => {
+        for (const n of namesOf(key.slice("tool.".length), present))
+            out.add(n);
+    };
+    for (const [key, was] of Object.entries(before.items2)) {
+        if (!key.startsWith("tool."))
+            continue;
+        const now = after.items2[key];
+        if (typeof now === "string" && now !== was)
+            mark(key);
+        const sWas = before.schemas2?.[key];
+        const sNow = after.schemas2?.[key];
+        if (typeof sWas === "string" && typeof sNow === "string" && sWas !== sNow)
+            mark(key);
+    }
+    return [...out];
+}
+/**
+ * {@link diffPins} for two whole inventories: the twelve-character hashes as always, plus any tool
+ * whose WHOLE digest differs when both the baseline file and this run carry them.
+ */
+export function diffServerPins(baseline, current) {
+    const d = diffPins(baseline.tools, current.tools);
+    const more = digestChanged(baseline, current).filter((n) => !d.changed.includes(n) && !d.added.includes(n) && !d.removed.includes(n));
+    return more.length ? { ...d, changed: [...d.changed, ...more].sort() } : d;
 }
 /** Diff a baseline inventory against the current one: added / removed / mutated tools. */
 export function diffPins(baseline, current) {
@@ -212,6 +330,17 @@ export function baselineOriginWords(entry) {
             return "who approved it is not on record";
     }
 }
+/** The engine's own phrase (`decision.UNVERIFIED_PHRASE`), so both say one thing.
+ * PROPOSED (wording pass W81, 13 Dec 2026): no claim that the pin differs (a monitor approval
+ * whose pin matches is held too), and "unconfirmed", never "changed". */
+export const UNVERIFIED_REASON = "verify cannot confirm which of its tools stayed the same, because the baseline keeps no " +
+    "full-length record of them, so it lists every tool as unconfirmed until the server is " +
+    "approved again";
+/** A shared-baseline comparison's drift as the report carries it: an unverified comparison's
+ * drift is marked, so every printed form says "cannot confirm", never "changed" (W95). */
+export function sharedDrift(c) {
+    return c.unverified ? { ...c.drift, unverified: true } : c.drift;
+}
 /**
  * The approved entry for the server verify knows by its CONFIG name — through the engine's own
  * `names` index, which it resolves with `history.resolve` (exact key, bare asserted name, alias;
@@ -233,7 +362,65 @@ export function sharedEntryFor(shared, configName) {
  * is NOT COMPARABLE: tool names are still compared (membership needs no hash), `changed` is not —
  * reporting every tool as changed would be a false alarm the operator learns to ignore.
  */
-export function compareShared(entry, current) {
+export function compareShared(entry, now) {
+    const whole = Array.isArray(now) ? undefined : now;
+    const current = whole ? whole.tools : now;
+    return strengthened(entry, whole, compareShort(entry, current));
+}
+/**
+ * The full-strength check over the twelve-character comparison (surface_judge.py's rule):
+ *   - STRONG approval (the entry and this run both carry whole digests): a tool whose whole
+ *     description or schema digest differs is changed, whatever its short hash says;
+ *   - WEAK approval (the entry has none): unverified unless the entry's pin is comparable and equals
+ *     the pin of what verify just listed. A pin that moved, or one from an older rule or missing,
+ *     means nothing can say which tool stayed the same. Never "no change".
+ * Anything else is the older answer, unchanged.
+ */
+function strengthened(entry, whole, out) {
+    if (!whole || !out.comparable)
+        return out;
+    const side = {
+        items2: entry.items2 ?? undefined,
+        schemas2: entry.schemas2 ?? undefined,
+        strong_rule: entry.strong_rule,
+    };
+    if (hasDigests(side) && hasDigests(whole)) {
+        const d = out.drift;
+        const more = digestChanged(side, whole).filter((n) => !d.changed.includes(n) && !d.added.includes(n) && !d.removed.includes(n));
+        return more.length ? { ...out, drift: { ...d, changed: [...d.changed, ...more].sort() } } : out;
+    }
+    // A WEAK approval is unverified unless its pin is one this rule mints and equals the pin of
+    // what verify just listed. An approval whose pin is from an older rule, or missing, has nothing
+    // that tells an unchanged server from a prepared rewrite: the engine holds it (S4, as S3;
+    // second review of 12 Dec 2026, which removed the short-check pass), and so does verify.
+    // STATED LIMIT: an export from an engine that predates `pin_comparable` (the key absent) says
+    // nothing about its pin; it keeps the older answer, as the hook does for an older writer
+    // (spec case 17).
+    const pinProves = entry.pin_comparable === true &&
+        typeof entry.pin === "string" &&
+        entry.pin !== "" &&
+        typeof whole.pin === "string" &&
+        whole.pin === entry.pin;
+    const says = entry.pin_comparable === true || entry.pin_comparable === false;
+    // An approval the monitor wrote with no full-length record (hash-only, `baseline.publish`: the
+    // surface rule) is held by the engine whatever the pin: its approved map has no short hash of
+    // the scan's rule to stand beside the pin, and nothing verifies on the pin alone (second review,
+    // B3). Verify says the same, never "no change" (third review, 13 Dec 2026, m3).
+    const monitorRule = entry.tools_basis === TOOLS_BASIS_SURFACE;
+    if (!hasDigests(side) && says && (!pinProves || monitorRule)) {
+        const every = [...new Set(whole.tools.map((t) => t.name))]
+            .filter((n) => !out.drift.added.includes(n))
+            .sort();
+        return {
+            ...out,
+            unverified: true,
+            reason: UNVERIFIED_REASON,
+            drift: { ...out.drift, changed: every },
+        };
+    }
+    return out;
+}
+function compareShort(entry, current) {
     const prior = Object.entries(entry.tools ?? {}).map(([name, hash]) => ({ name, hash }));
     const basis = typeof entry.tools_basis === "number" ? entry.tools_basis : null;
     if (basis === TOOLS_BASIS_SURFACE) {
@@ -269,7 +456,7 @@ export function compareSharedBaseline(shared, servers) {
         const entry = sharedEntryFor(shared, s.server);
         if (!entry?.tools || Object.keys(entry.tools).length === 0)
             continue;
-        out[s.server] = { ...compareShared(entry, s.tools), provenance: baselineOriginWords(entry) };
+        out[s.server] = { ...compareShared(entry, s), provenance: baselineOriginWords(entry) };
     }
     return out;
 }

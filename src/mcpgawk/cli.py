@@ -825,6 +825,10 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--all", action="store_true", help="approve every server with pending drift")
     a.add_argument("--list", action="store_true",
                    help="show which servers have changes you have not approved, and change nothing")
+    a.add_argument("--stronger", action="store_true",
+                   help="approve again every server that has not changed since you approved it "
+                        "with an older mcpgawk, so it moves to the stronger check; one it cannot "
+                        "show unchanged is shown and asked about, one at a time")
     a.add_argument("--fleet", action="store_true",
                    help="accept every server now in your agent configs as your fleet; a server "
                         "that appears later is named instead of trusted")
@@ -1554,14 +1558,14 @@ def _approve_on_a_managed_laptop(args) -> int:
     from . import org, org_send
     joined = org.joined()
     if not joined or not joined.get("machine_token"):
-        print("  This laptop is not reporting to its organisation, so no one has been told. "
-              "Ask your IT team.")
+        print("  This laptop is not reporting to its organisation, so your security team has not "
+              "been told. Ask them to approve what it blocks.")
         return 1
     out = org_send.send(force=True)
     if out["result"] == "sent":
-        print("  What this laptop holds is listed for your administrator; a report was sent now.")
+        print("  What this laptop blocks is listed for your security team; mcpgawk sent a report now.")
     else:
-        print("  What this laptop holds is listed for your administrator in its next report.")
+        print("  What this laptop blocks is listed for your security team in its next report.")
     return 1
 
 
@@ -1571,7 +1575,7 @@ def _approve(args) -> int:
     # agent would be asked to approve its way past one. See baseline.approval_blocked_reason.
     from .baseline import approval_blocked_reason
     blocked = approval_blocked_reason()
-    if blocked and (getattr(args, "fleet", False)
+    if blocked and (getattr(args, "fleet", False) or getattr(args, "stronger", False)
                     or not (args.list or (not args.server and not args.all))):
         print(f"mcpgawk: refusing to approve — {blocked}", file=sys.stderr)
         return 4
@@ -1579,6 +1583,8 @@ def _approve(args) -> int:
         return _approve_on_a_managed_laptop(args)
     if getattr(args, "fleet", False):
         return _approve_fleet()
+    if getattr(args, "stronger", False):
+        return _approve_stronger(args)
     if getattr(args, "name_only", False):
         return _approve_name_only(args.server)
     path = history.default_path()
@@ -1748,6 +1754,252 @@ def _approve(args) -> int:
     return 0
 
 
+def _approve_stronger(args) -> int:
+    """`mcpgawk approve --stronger` (FOUNDER, 12 Dec 2026): approve again, exactly as last seen,
+    every server that has NOT changed since an approval made on the older check. The same
+    gate, the same preview and the same passphrase as `approve`; a changed server is left for
+    `approve SERVER`. Every sentence here is PROPOSED, awaiting approval."""
+    path = history.default_path()
+    store, _store_err = _store_or_say_why(path)
+    _warn_if_store_unreadable(_store_err)
+    targets = history.strengthenable(store)
+    left = [k for k in history.weak_baselines(store) if k not in targets]
+
+    def name(key: str) -> str:
+        return _cut(drift._one_line(history.display_name(store, key)), 80)
+    if not targets and not left:
+        print("Nothing to move: every approved server is already on the stronger check.")
+        return 0
+    if left:
+        from . import surface_judge
+        unseen = [k for k in left if surface_judge.strong_of(history.last(store, k) or {}) is None]
+        changed = [k for k in left if k not in unseen]
+        if changed:
+            print(f"Not moved ({len(changed)}), because mcpgawk cannot confirm they are unchanged: "
+                  f"{', '.join(name(k) for k in changed)}. Approve each one on its own: "
+                  f"`mcpgawk approve SERVER` (it shows what changed first).")
+        if unseen:
+            print(f"Not moved ({len(unseen)}), because this version of mcpgawk has not scanned them "
+                  f"yet: {', '.join(name(k) for k in unseen)}. Run `mcpgawk scan`, then "
+                  f"`mcpgawk approve --stronger` again.")
+    if not targets:
+        return 0
+    shown = {key: history.last(store, key) for key in targets}
+    # Third review, 13 Dec 2026 (DECIDED): a server that is not PROVABLY unchanged (its approval's
+    # pin is from an older rule, or none: held as S4) is never moved on a summary, and never said
+    # to be unchanged. Each is shown tool by tool, with what its approval kept beside what it
+    # serves now, and moved only on the person's own "y" at a terminal. The provably unchanged
+    # (S1) ones stay one group. Every sentence here is PROPOSED, awaiting approval.
+    held = [k for k in history.held_strengthenable(store) if k in targets]
+    group = [k for k in targets if k not in held]
+    said: list[str] = []
+    if group:
+        said += [f"Moving {len(group)} unchanged server(s) to the stronger check. Each is approved "
+                 f"again exactly as mcpgawk last saw it:"] + _approval_summary(store, group)
+    interactive = history._stdin_is_tty()
+    if held:
+        said += ["", f"Cannot be shown unchanged ({len(held)}): mcpgawk cannot tell "
+                     f"{'this server' if len(held) == 1 else 'these servers'} from one rewritten "
+                     f"to look unchanged, so each is approved only if you read it below and "
+                     f"answer y."]
+        unshown = []
+        for key in held:
+            lines, ok = _held_tool_lines(store, key, name(key))
+            said += lines
+            if not ok:
+                unshown.append(key)
+        held = [k for k in held if k not in unshown]
+        if not interactive and held:
+            said.append(f"Not moved ({len(held)}): {', '.join(name(k) for k in held)}. Each needs "
+                        f"your y at a terminal: run `mcpgawk approve --stronger` in your own "
+                        f"terminal.")
+    for line in said:
+        print(line)
+    sys.stdout.flush()
+    _on_the_prompt_terminal(said)
+    if not group and (not interactive or not held):
+        return 2
+    signer, refused = _approval_signer(path)
+    if refused is not None:
+        return refused
+    moved, wanted = 0, list(group)
+    for key in held if interactive else []:
+        print(f"Approve {name(key)} as shown above? [y/N] ", end="", file=sys.stderr, flush=True)
+        try:
+            answer = input().strip().lower()
+        except EOFError:
+            answer = ""
+        if answer in ("y", "yes"):
+            wanted.append(key)
+        else:
+            print(f"Not moved: {name(key)}.", file=sys.stderr)
+    for key in wanted:
+        pin = history.review_pin(shown[key])
+        rec = history.approve(key, path=path, reason=getattr(args, "reason", None), signer=signer,
+                              expect_pin=pin or None)
+        if rec is None:
+            print(f"Not moved: {name(key)}. A newer scan of it arrived while this was on screen, so "
+                  f"what you saw may be out of date. Run `mcpgawk approve --stronger` again.",
+                  file=sys.stderr)
+            continue
+        moved += 1
+    print(f"✓ {moved} server(s) moved to the stronger check.")
+    return 0 if moved == len(targets) else 2
+
+
+#: Characters of the shared text shown before a difference, so the reader sees where it sits.
+DIFF_CONTEXT = 40
+
+
+def _kept_whole(text: object) -> bool:
+    """Whether a text the store kept is the whole description: not cut at drift.MAX_TEXT (or at
+    600, the cut before 12 Sep 2026) and with nothing masked. Only then do two equal kept texts
+    mean two equal descriptions."""
+    from .redact import PLACEHOLDER
+    return (isinstance(text, str) and len(text) < drift.MAX_TEXT and len(text) != 600
+            and PLACEHOLDER not in text)
+
+
+def _difference(was: str, now: str) -> tuple[int, str, str]:
+    """`(index of the first differing character, approved part, new part)`: each part runs from
+    DIFF_CONTEXT characters before the first difference to the end of the difference (the shared
+    tail is left out), and is NEVER cut: the difference is what the person is about to sign.
+    Printable characters only (`drift._one_line`, one character for one, so the index holds)."""
+    a, b = drift._one_line(was), drift._one_line(now)
+    n = min(len(a), len(b))
+    p = 0
+    while p < n and a[p] == b[p]:
+        p += 1
+    tail = 0
+    while tail < n - p and a[len(a) - 1 - tail] == b[len(b) - 1 - tail]:
+        tail += 1
+    start = max(0, p - DIFF_CONTEXT)
+    lead, end = ("…" if start else ""), ("…" if tail else "")
+    # LOOKALIKES (final review, round 3): inside the differing span every non-ASCII character is
+    # written as its code point, so a Cyrillic "а" never reads as the Latin "a" it imitates.
+    da, db = _code_points(a[p:len(a) - tail]), _code_points(b[p:len(b) - tail])
+    return (p, lead + a[start:p] + da + end, lead + b[start:p] + db + end)
+
+
+#: PROPOSED (final review, round 3, 13 Dec 2026): said once, above the first difference that has one.
+CODE_POINT_NOTE = ("    (characters outside plain ASCII are written as U+XXXX codes, so a lookalike "
+                   "letter cannot pass for the real one)")
+
+
+def _code_points(text: str) -> str:
+    """`text` with every non-ASCII character written as U+XXXX (ASCII kept as it is)."""
+    return "".join(c if ord(c) < 128 else f"U+{ord(c):04X}" for c in text)
+
+
+def _tool_difference_lines(tool: str, was: object, now: object, differs: "bool | None",
+                           noted: "list[bool] | None" = None) -> tuple[list[str], bool]:
+    """One tool's lines for a preview, and whether its difference could be shown. `differs`: what
+    the hashes prove (True, False) or None when they cannot tell (an approval with no full-length
+    record and equal short hashes). PROPOSED wording (third review, round 2, 13 Dec 2026)."""
+    name = _cut(drift._one_line(tool), 80)
+    if differs is False:
+        return [], True
+    if isinstance(was, str) and isinstance(now, str) and was != now:
+        p, a, b = _difference(was, now)
+        drift_a, drift_b = drift._one_line(was), drift._one_line(now)
+        coded = any(ord(c) >= 128 for c in drift_a[p:] + drift_b[p:])
+        note = []
+        if coded and noted is not None and not noted[0]:
+            noted[0] = True
+            note = [CODE_POINT_NOTE]
+        return note + [f"    tool {name}: differs from character {p + 1}",
+                f"      approved: {a}",
+                f"      now:      {b}"], True
+    if differs is None and was == now and _kept_whole(was):
+        return [], True                             # the whole text, unchanged
+    return [f"    tool {name}: it differs, or may differ, after the first {drift.MAX_TEXT} "
+            f"characters (the part of a description mcpgawk keeps, with secrets masked), so "
+            f"mcpgawk cannot show the difference here."], False
+
+
+def _held_tool_lines(store: dict, key: str, shown_name: str) -> tuple[list[str], bool]:
+    """Each tool of a held server as `--stronger` would approve it, and whether every difference
+    could be shown. Where the approval kept a text that differs, the difference is printed from
+    its first character to its end, never cut (third review, round 2): a rewrite placed after the
+    line width read as two identical lines. A difference the store cannot show (cut at
+    drift.MAX_TEXT, or masked) is said, and the server is not offered here. PROPOSED wording."""
+    from . import surface_judge
+    latest = history.last(store, key) or {}
+    before = (store.get("servers", {}).get(key) or {}).get("approved") or {}
+    now_t = latest.get("texts") if isinstance(latest.get("texts"), dict) else {}
+    was_t = before.get("texts") if isinstance(before.get("texts"), dict) else {}
+    items = latest.get("items") if isinstance(latest.get("items"), dict) else {}
+    was_items = before.get("items") if isinstance(before.get("items"), dict) else {}
+    strong = surface_judge.valid_strong(before)
+    was2 = strong["items2"] if strong is not None else {}
+    now2 = latest.get("items2") if isinstance(latest.get("items2"), dict) else {}
+    keys = sorted(k for k in items if str(k).startswith("tool."))
+    out = [f"  {shown_name}: {len(keys)} tool(s), as mcpgawk last saw them:"]
+    unchanged: list[str] = []
+    showable = True
+    noted = [False]
+    # INPUT SCHEMAS AND BEHAVIOUR HINTS (second review, 13 Dec 2026, M1): the descriptions alone
+    # were compared, so a flipped `destructiveHint` or a widened schema was approved as "the same
+    # description text" and became the signed baseline. They are compared with what the approval
+    # kept; an approval that kept neither cannot say, and the server is not offered here.
+    was_s, now_s = before.get("schemas"), latest.get("schemas")
+    was_a, now_a = before.get("annotations"), latest.get("annotations")
+    was_p = before.get("props") if isinstance(before.get("props"), dict) else {}
+    now_p = latest.get("props") if isinstance(latest.get("props"), dict) else {}
+    if not (isinstance(was_s, dict) and isinstance(now_s, dict)
+            and isinstance(was_a, dict) and isinstance(now_a, dict)):
+        # Wording pass W84 (13 Dec 2026): say WHICH record kept none. PROPOSED: the last-scan and
+        # the both-kept-none sentences.
+        approval_kept = isinstance(was_s, dict) and isinstance(was_a, dict)
+        scan_kept = isinstance(now_s, dict) and isinstance(now_a, dict)
+        out.append("    mcpgawk cannot compare this server's input schemas or behaviour hints "
+                   "with the "
+                   + ("approval, because the last scan kept no record of them." if approval_kept
+                      else "approval, because neither the approval nor the last scan kept a record "
+                           "of them." if not scan_kept
+                      else "approval, because the approval kept no record of them."))
+        showable = False
+        was_s = now_s = was_a = now_a = {}
+    for k in keys:
+        name = _cut(drift._one_line(k[len("tool."):]), 80)
+        other: list[str] = []
+        if k in was_items and was_s.get(k) != now_s.get(k):
+            gone = sorted(set(was_p.get(k) or []) - set(now_p.get(k) or []))
+            new = sorted(set(now_p.get(k) or []) - set(was_p.get(k) or []))
+            said = "; ".join(x for x in (f"new parameters: {', '.join(new)}" if new else "",
+                                         f"parameters removed: {', '.join(gone)}" if gone else "") if x)
+            other.append(f"    tool {name}: its input schema differs from the approval"
+                         + (f" ({drift._one_line(said)})" if said else ""))
+        if k in was_items and (was_a.get(k) or {}) != (now_a.get(k) or {}):
+            other.append(f"    tool {name}: its behaviour hints differ from the approval "
+                         f"(approved: {drift._one_line(json.dumps(was_a.get(k) or {}, sort_keys=True))}; "
+                         f"now: {drift._one_line(json.dumps(now_a.get(k) or {}, sort_keys=True))})")
+        out += other
+        if k not in was_items:
+            differs: "bool | None" = True
+        elif was2.get(k) and now2.get(k):
+            differs = was2[k] != now2[k]
+        elif was_items.get(k) != items.get(k):
+            differs = True
+        else:
+            differs = None
+        lines, ok = _tool_difference_lines(k[len("tool."):], was_t.get(k), now_t.get(k), differs,
+                                           noted)
+        showable = showable and ok
+        if lines:
+            out += lines
+        elif not other:
+            unchanged.append(k[len("tool."):])
+    if unchanged:
+        out.append("    the same description text as the approval kept:")
+        out += _safe_lines(unchanged, indent="      ", cap=APPROVAL_PREVIEW_LINES)
+    if not showable:
+        out.append(f"  {shown_name} is not offered here, because mcpgawk cannot show everything "
+                   f"that differs. Read its full current text with "
+                   f"`mcpgawk scan --detail`, then approve it with `mcpgawk approve {shown_name}`.")
+    return out, showable
+
+
 #: PROPOSED (5 Dec 2026, not yet a founder decision): a sighting older than this many seconds is
 #: said to be possibly out of date before it is approved. A warning, never a refusal.
 APPROVAL_SIGHTING_STALE_AFTER = 600
@@ -1887,6 +2139,15 @@ def _approval_preview(store: dict, key: str, now: "datetime | None" = None) -> l
     elif report is not None and report.any:
         lines += _safe_lines(drift.render(name, report, cover=_cover_here()).splitlines(), indent="",
                              cap=APPROVAL_PREVIEW_LINES)
+        lines += _differences_in_full(report)
+    elif _unconfirmed(store, key, latest):
+        # Second review, 12 Dec 2026: the short record calls it unchanged and cannot prove it
+        # (an approval with an older-rule pin, or a pin that moved). "The same as what you
+        # approved" would be the false reassurance. PROPOSED wording, awaiting approval.
+        lines.append("  mcpgawk cannot confirm this is the same as what you approved: that "
+                     "approval's record cannot tell an unchanged server from one rewritten to look "
+                     "unchanged. This approves these tools as mcpgawk last saw them:")
+        lines += _safe_lines(contents or ["no tools"])
     elif origin in history.VOUCHED_ORIGINS:
         entry = store["servers"][key]
         when = drift._one_line(entry.get("approved_at") or "an unrecorded date")[:40]
@@ -1899,6 +2160,30 @@ def _approval_preview(store: dict, key: str, now: "datetime | None" = None) -> l
                      "approved by you.")
         lines += _safe_lines(contents or ["no tools"])
     return lines + _sighting_age_lines([latest.get("measured_at")], "As mcpgawk last saw it", now)
+
+
+def _differences_in_full(report) -> list[str]:
+    """Each changed description of `report` from its first differing character to the end of the
+    difference, never cut: the scan's own lines above quote a change in excerpts and are cut at
+    the line width, so a rewrite placed late read as no change (third review, round 2, 13 Dec
+    2026). Where the stored texts cannot show it, that is said. PROPOSED wording."""
+    out: list[str] = []
+    noted = [False]
+    for k in sorted(getattr(report, "changed", None) or []):
+        kind, _, tool = str(k).partition(".")
+        was, now = (getattr(report, "texts", None) or {}).get(k, (None, None))
+        shown, _ok = _tool_difference_lines(f"{tool}" if kind == "tool" else str(k), was, now, True,
+                                            noted)
+        out += shown
+    return (["  The differences in full:"] + out) if out else []
+
+
+def _unconfirmed(store: dict, key: str, latest: dict) -> bool:
+    """The one judge cannot prove the last sighting equal to the approval (a tool is
+    `unverified`): the preview must not call it the same."""
+    from . import surface_judge
+    j = history.judgement(store["servers"].get(key), key, latest)
+    return j is not None and not j.verified and surface_judge.UNVERIFIED in j.keys.values()
 
 
 def _changed_and_back_lines(store: dict, key: str, name: str, before: dict) -> list[str]:
@@ -1964,6 +2249,13 @@ def _approval_summary(store: dict, keys: list[str], now: "datetime | None" = Non
     return lines
 
 
+#: This build's own wording (spec 2026-12-12 section 4, awaiting approval): the approval adopted a
+#: sighting made by an older mcpgawk, which has no full-length evidence to keep.
+WEAK_APPROVAL = ("  This approval keeps no full-length record of the server's tools, so it "
+                 "stays on the older check. To move it to the stronger check: run "
+                 "`mcpgawk scan`, then `mcpgawk approve SERVER` again.")
+
+
 def _approved_lines(names: str, before: "dict | None", rec: dict) -> list[str]:
     """What `approve` says it approved. "Approved." alone leaves a user unsure WHAT they just
     trusted, and so did "0 tools" for a server that delivers skills: on 2026-12-04 the founder
@@ -1991,6 +2283,10 @@ def _approved_lines(names: str, before: "dict | None", rec: dict) -> list[str]:
     if tools:
         lines.append("  Tools in this approval that differ from the one before:")
         lines += _safe_lines(tools, indent="")
+    from . import surface_judge
+    # `rec` is the adopted sighting (history.approve returns it) or the approval kept from it.
+    if surface_judge.valid_strong(rec) is None and surface_judge.strong_of(rec) is None:
+        lines.append(WEAK_APPROVAL)
     return lines
 
 
@@ -3364,8 +3660,68 @@ def _collisions(snaps) -> set[str]:
     return {k for k, n in seen.items() if n > 1}
 
 
+#: PROPOSED (third review, 13 Dec 2026): one server whose sighting cannot be recorded.
+RECORD_FAILED_WORDS = ("mcpgawk: could not record {name} ({why}); the other servers were "
+                       "recorded. mcpgawk blocks every call to {name} until a scan records it: "
+                       "run `mcpgawk scan` again, and if it fails again, check that {name} starts "
+                       "and answers.")
+
+
+#: PROPOSED (third review, round 2, 13 Dec 2026): `--no-track` records nothing, so nothing is held.
+MEASURE_FAILED_WORDS = ("mcpgawk: could not check {name} ({why}); the other servers were "
+                        "scanned.")
+
+
+def _measure_each(snaps: list, *, track: bool, now: str, alias_of=None) -> tuple[list, list]:
+    """`(snaps, measurements)` with every server that could not be measured left out, said, and
+    (when the scan records) marked as a failed record, so its guard row goes unverified until a
+    scan records it (third review, round 2, 13 Dec 2026). The measuring step sat outside the
+    per-server catch: one raise there ended the scan for every server."""
+    kept, measured = [], []
+    for sn in snaps:
+        try:
+            m = measure(sn)
+        except Exception as e:                      # noqa: BLE001 - one server, never the scan
+            if track:
+                try:
+                    alias = alias_of(sn) if alias_of is not None else None
+                    history.mark_record_failed(history.key_for(sn, target=alias),
+                                               history.default_path(), now)
+                except Exception:                   # noqa: BLE001 - the words still say it
+                    pass
+            words = RECORD_FAILED_WORDS if track else MEASURE_FAILED_WORDS
+            print(words.format(name=_cut(drift._one_line(str(sn.name)), 80),
+                               why=_cut(drift._one_line(type(e).__name__), 60)),
+                  file=sys.stderr)
+            continue
+        kept.append(sn)
+        measured.append(m)
+    return kept, measured
+
+
 def _record_sighting(sn, m, *, now: str, collided=frozenset(),
                      alias: str | None = None, hold: bool = False) -> "_Sighting | None":
+    """One server's recording, never the scan's end (third review, 13 Dec 2026): a sighting that
+    cannot be recorded leaves that server's guard row unverified and the scan goes on with the
+    others. Until then one raise stopped the recording of every later server, and the failed
+    server's row kept saying ok. See `_record_sighting_unguarded` for the writer itself."""
+    try:
+        return _record_sighting_unguarded(sn, m, now=now, collided=collided, alias=alias, hold=hold)
+    except Exception as e:                          # noqa: BLE001 - one server, never the scan
+        try:
+            asserted = history.key_for(sn, target=alias)
+            key = history.legacy_key_for(sn) if asserted in collided else asserted
+            history.mark_record_failed(key, history.default_path(), now)
+        except Exception:                           # noqa: BLE001 - the words still say it
+            pass
+        print(RECORD_FAILED_WORDS.format(name=_cut(drift._one_line(str(sn.name)), 80),
+                                         why=_cut(drift._one_line(type(e).__name__), 60)),
+              file=sys.stderr)
+        return None
+
+
+def _record_sighting_unguarded(sn, m, *, now: str, collided=frozenset(),
+                               alias: str | None = None, hold: bool = False) -> "_Sighting | None":
     """THE single writer for a measured server. Every path that MEASURES must come through here.
 
     WHY IT IS A FUNCTION AND NOT A LOOP BODY (found 2026-08-27, on the founder's own machine). The
@@ -4354,7 +4710,10 @@ def _dispatch(argv: list[str] | None = None) -> int:
     # FOUNDER 2026-11-16: a server that could not be scanned stops the scan and asks the person
     # what next — retry, skip or details — before anything is measured, recorded or printed.
     snaps = _ask_what_next(snaps, entries, args)
-    measurements = [measure(sn) for sn in snaps]
+    snaps, measurements = _measure_each(
+        snaps, track=bool(getattr(args, "track", False)),
+        now=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        alias_of=lambda sn: _adhoc_name(sn.name, entries.get(sn.name)))
     # Cross-server signals need all snapshots together; merge into each involved server's signals.
     # Two DISTINCT techniques, both requiring the whole inventory:
     #   name-collision      — two servers expose the same tool name (one shadows the other)

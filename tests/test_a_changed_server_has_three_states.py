@@ -278,17 +278,19 @@ def test_a_signed_baseline_under_a_lock_is_judged_tool_by_tool_too(name, tmp_pat
 
 
 @pytest.mark.parametrize("which", ["last sighting", "approved record"])
-def test_a_description_change_seen_under_the_other_hash_rule_blocks_nothing(which, tmp_path,
-                                                                           monkeypatch):
-    """`tools_comparable` is false, so the writer withholds `seen`: the hook has no content to
-    compare and every approved tool passes (h1, h1b). `_blocks_calls` says blocked."""
+def test_a_description_change_seen_under_the_other_hash_rule_blocks_that_tool(which, tmp_path,
+                                                                             monkeypatch):
+    """`tools_comparable` is false, so the writer withholds `seen`. Until the full-strength check
+    (spec 2026-12-12) the hook then had no content to compare and every approved tool passed
+    (h1, h1b). Both records now carry full-length digests, which no hashing-rule stamp affects:
+    the changed tool is blocked, the rest pass, and the page's answer agrees with the hook."""
     base = rec(B, T0)
     changed = rec(edit(B, "send_note", _desc), later())
     (changed if which == "last sighting" else base)["tools_basis"] = 2
     m = setup(tmp_path, monkeypatch, "personal", base)
     apply(m, [changed])
     result, hook = agree(m)
-    assert hook == {} and hold.hold_state(result) == hold.PASSING
+    assert set(hook) == {"send_note"} and hold.hold_state(result) == hold.PARTLY
 
 
 @pytest.mark.parametrize("mode", ["personal", "locked"])

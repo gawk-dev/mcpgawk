@@ -45,7 +45,9 @@ def _sight(tools, at: str, pin: str) -> dict:
 def _record(aliases, then, now) -> dict:
     return {"aliases": list(aliases), "approved": _sight(then, "2026-10-01T00:00:00+00:00", "p1"),
             "history": [_sight(then, "2026-10-01T00:00:00+00:00", "p1"),
-                        {**_sight(now, "2026-11-20T00:00:00+00:00", "p2"),
+                        # the pin moves with the surface (an equal surface under another pin
+                        # is itself a change to review: spec 2026-12-12)
+                        {**_sight(now, "2026-11-20T00:00:00+00:00", "p1" if now == then else "p2"),
                          "seen": "2026-11-20T00:00:00+00:00"}],
             "approved_via": "approve", "approved_at": "2026-10-02T00:00:00+00:00",
             "approved_by": "person@host"}

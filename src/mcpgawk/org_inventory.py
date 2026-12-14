@@ -91,7 +91,10 @@ def _approved_by(cat: dict[str, Any] | None, approvals: list[Any], ids: set[tupl
 
 def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: float,
           list_version: int | None = None, list_note: str = "",
-          approvals: list[Any] | None = None) -> dict[str, Any]:
+          approvals: list[Any] | None = None, strong_entries: int | None = None) -> dict[str, Any]:
+    # `strong_entries` (catalogue v2): how many servers the plane's strong list carries, counted
+    # only after it verified beside the list (`org_approver.inventory`). None: the plane holds no
+    # strong list that verifies here; nothing about it is added, and every output is as before.
     # `approvals` (oidc spec slice e): the plane's "approved_by" block, sent only while company
     # sign-in is on. None: nothing about who approved is added, and every output is as before.
     # ONE ROW PER SERVER, by its organisation id, not by the name each machine's config gives it
@@ -184,6 +187,16 @@ def build(machines: list[dict[str, Any]], cat: dict[str, Any] | None, *, now: fl
     silent.sort(key=lambda r: -r["days_silent"])
     out = {"machines": len(machines), "list_version": list_version, "list_note": list_note,
            "servers": servers, "unprotected_machines": unprotected, "silent_machines": silent}
+    if strong_entries is not None:
+        # Catalogue v2 (spec 2026-12-12 section 11): the plane holds a strong list for this list,
+        # and these managed laptops hold the approved list without it. They are checked the
+        # older way (the O-table). Without a strong list on the plane every laptop is, and
+        # naming some of them would say something untrue about the rest.
+        out["strong_entries"] = strong_entries
+        out["older_check_machines"] = sorted(
+            (machine_name(m) for m in machines
+             if _managed(m) and m.get("strong_list") != m.get("catalogue_version")),
+            key=str.lower)
     if approvals is not None:
         out["shows_who_approved"] = True                  # for the CSV's extra columns only
     return out
@@ -217,6 +230,17 @@ def text_lines(inv: dict[str, Any]) -> list[str]:
     listed = f"approved list v{inv['list_version']}" if inv["list_version"] else "no approved list"
     # APPROVED wording (FOUNDER 8 Dec 2026)
     out.append(f"  MCP servers on {inv['machines']} machine(s), against {listed}:")
+    if inv.get("strong_entries") is not None:
+        # PROPOSED (catalogue v2, awaiting approval)
+        n = inv["strong_entries"]
+        out.append(f"  The plane stores the full-length record for this approved list, covering "
+                   f"{n} server{'' if n == 1 else 's'}.")
+    if inv.get("older_check_machines"):
+        # PROPOSED (catalogue v2, awaiting approval)
+        names = inv["older_check_machines"]
+        out.append(f"  On the older check ({len(names)}): {_names(names)}. These laptops have the "
+                   f"approved list but not its full-length record, so they compare each tool on "
+                   f"the shorter record.")
     if not inv["servers"]:
         out.append("    no machine has reported a server yet.")                  # APPROVED wording (FOUNDER 8 Dec 2026)
     for sv in inv["servers"]:

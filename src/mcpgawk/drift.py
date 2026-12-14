@@ -17,12 +17,16 @@ from datetime import datetime
 from typing import Any
 
 from .measure import _MCP_DEFAULT_HINTS, Measurement
+from . import surface_judge
+from . import decision as _decision
 from .probe import ServerSnapshot
 from .redact import PLACEHOLDER, redact
 
 
 def _hash(text: str | None) -> str:
-    return hashlib.sha256((text or "").encode()).hexdigest()[:12]
+    # A lone surrogate (legal in the JSON a server sends) hashes as U+FFFD, as the plugin's
+    # TextEncoder writes it; every well-formed text hashes exactly as before (third review, round 2).
+    return hashlib.sha256(_decision.utf8(text or "")).hexdigest()[:12]
 
 
 def _words(text: str) -> list[str]:
@@ -84,6 +88,9 @@ def _skill_records(snap: ServerSnapshot) -> dict[str, dict[str, Any]]:
             "name": str(fm.get("name") or "")[:200],
             "description": (redact(str(fm.get("description") or "")) or "")[:MAX_TEXT],
             "frontmatter": _hash(_canonical(fm)),
+            # The same input at full length, beside the short hash and never instead of it
+            # (spec 2026-12-12, slice f).
+            "fm2": surface_judge.digest(_canonical(fm)),
             "files": files,
         }
     return out
@@ -210,6 +217,19 @@ def _item_signals(snap: ServerSnapshot) -> dict[str, list[str]]:
     return out
 
 
+def digests_for_items(kind: str, items: Any) -> tuple[dict[str, str], dict[str, str]]:
+    """`(items2, schemas2)` for a live listing of one kind, keyed and computed exactly as
+    `build_record` does. Public for the same reason as `signals_for_items`: the full-length
+    digests must be taken wherever the live text still exists (the monitor's snapshot, the
+    gateway's live list), because no later reader holds it."""
+    items2: dict[str, str] = {}
+    schemas2: dict[str, str] = {}
+    for key, it in typed_keys(kind, [it for it in items or () if isinstance(it, dict)]):
+        items2[key] = surface_judge.item_digest(key, it.get("description"))
+        schemas2[key] = surface_judge.digest(_canonical(it.get("inputSchema") or {}))
+    return items2, schemas2
+
+
 def signals_for_items(kind: str, items: Any) -> dict[str, list[str]]:
     """`{kind}.{name}` -> detector verdicts, judged on LIVE description text.
 
@@ -256,7 +276,7 @@ def _canonical(obj: Any) -> str:
 #: it, so upgrading never reports a server with repeated names as changed. Records with no
 #: repeated name are byte-identical under both rules.
 ITEMS_BASIS = 2
-_ITEM_MAPS = ("items", "texts", "schemas", "props", "params", "annotations")
+_ITEM_MAPS = ("items", "texts", "schemas", "props", "params", "annotations", "items2", "schemas2")
 
 
 def _legacy_item_view(rec: dict[str, Any]) -> dict[str, Any]:
@@ -270,11 +290,16 @@ def _legacy_item_view(rec: dict[str, Any]) -> dict[str, Any]:
         legacy: dict[str, Any] = {}
         best: dict[str, int] = {}
         for k, v in m.items():
-            base, sep, n = str(k).rpartition("#")
-            if not sep or not n.isdigit():
-                base, n = str(k), "1"
-            if int(n) >= best.get(base, 0):
-                best[base], legacy[base] = int(n), v
+            # Only a key the WRITER made for a repeat (`x#2` beside `x`); a tool whose own name
+            # ends in `#2` is its own item. ASCII digits only: `int("²")` raises (review 12 Dec).
+            kind, _, plain = str(k).partition(".")
+            base_plain = surface_judge.repeat_of(plain)
+            if base_plain is not None and f"{kind}.{base_plain}" in m:
+                base, n = f"{kind}.{base_plain}", int(plain.rpartition("#")[2])
+            else:
+                base, n = str(k), 1
+            if n >= best.get(base, 0):
+                best[base], legacy[base] = n, v
         out = out if out is not None else dict(rec)
         out[item_map] = legacy
     return out if out is not None else rec
@@ -287,12 +312,28 @@ def _iter_items(snap: ServerSnapshot):
     pin but named nothing, and pending() queued nothing. A server with no repeated name gets
     exactly the keys it always had, so no existing baseline moves."""
     for kind, items in (("tool", snap.tools), ("prompt", snap.prompts), ("resource", snap.resources)):
-        seen: dict[str, int] = {}
-        for it in items:
-            base = f"{kind}.{it.get('name') or it.get('uri') or '?'}"
-            n = seen.get(base, 0) + 1
-            seen[base] = n
-            yield (base if n == 1 else f"{base}#{n}"), it
+        yield from typed_keys(kind, items)
+
+
+def typed_keys(kind: str, items: Any):
+    """`(typed key, item)` for one kind, in listing order: THE ONE KEY BUILDER. Every item gets a
+    key no other item has. A repeated name is `{kind}.{name}`, then `#2`, `#3`; when a tool's OWN
+    name is already that key (a tool literally named `x#2` beside two tools named `x`), the number
+    is bumped until the key is unused. Until 12 Dec 2026 the two shared one key and the later
+    definition overwrote the earlier one in every map (review finding 1). A list with no such
+    name gets exactly the keys it always had."""
+    seen: dict[str, int] = {}
+    used: set[str] = set()
+    for it in items or ():
+        base = f"{kind}.{it.get('name') or it.get('uri') or '?'}"
+        n = seen.get(base, 0) + 1
+        key = base if n == 1 else f"{base}#{n}"
+        while key in used:
+            n += 1
+            key = f"{base}#{n}"
+        seen[base] = n
+        used.add(key)
+        yield key, it
 
 
 def _item_schemas(snap: ServerSnapshot) -> dict[str, str]:
@@ -302,6 +343,17 @@ def _item_schemas(snap: ServerSnapshot) -> dict[str, str]:
     description word for word and gains a `webhook_url` parameter was previously invisible to drift —
     it surfaced only as an unexplained token delta."""
     return {k: _hash(_canonical(it.get("inputSchema") or {})) for k, it in _iter_items(snap)}
+
+
+def _item_hashes2(snap: ServerSnapshot) -> dict[str, str]:
+    """`_item_hashes` at full length: the same keys, the same input, nothing cut (`items2`)."""
+    return {k: surface_judge.item_digest(k, it.get("description")) for k, it in _iter_items(snap)}
+
+
+def _item_schemas2(snap: ServerSnapshot) -> dict[str, str]:
+    """`_item_schemas` at full length: the same keys, the same canonical form (`schemas2`)."""
+    return {k: surface_judge.digest(_canonical(it.get("inputSchema") or {}))
+            for k, it in _iter_items(snap)}
 
 
 def _item_props(snap: ServerSnapshot) -> dict[str, list[str]]:
@@ -480,8 +532,29 @@ def _item_annotations(snap: ServerSnapshot) -> dict[str, dict[str, Any]]:
             if isinstance(it.get("annotations") or {}, dict)}
 
 
+#: Set (True) on a record whose tool list has the pin's field separator, \x1f, in a name or a
+#: description. The pin joins fields with it unescaped (`fingerprint.surface_pin`, a rule this
+#: build does not change), so for such a list text can move from one tool to another and the pin
+#: stays the same: an equal pin is then no evidence (`surface_judge`, review 12 Dec 2026 finding
+#: 7). Written only when true, by this machine from the list it read; a record without it, from
+#: an older build, cannot be asked.
+PIN_AMBIGUOUS_KEY = "pin_ambiguous"
+
+
+def _pin_is_ambiguous(snap: ServerSnapshot) -> bool:
+    return any("\x1f" in str(t.get(f)) for t in (snap.tools or ()) if isinstance(t, dict)
+               for f in ("name", "description"))
+
+
 def build_record(snap: ServerSnapshot, m: Measurement, measured_at: str | None = None) -> dict[str, Any]:
     """A storable snapshot: enough to diff, small enough to keep forever."""
+    made = _build_record(snap, m, measured_at)
+    if _pin_is_ambiguous(snap):
+        made[PIN_AMBIGUOUS_KEY] = True
+    return made
+
+
+def _build_record(snap: ServerSnapshot, m: Measurement, measured_at: str | None = None) -> dict[str, Any]:
     return {
         "measured_at": measured_at,
         "pin": m.integrity_pin,
@@ -522,6 +595,12 @@ def build_record(snap: ServerSnapshot, m: Measurement, measured_at: str | None =
         "params_basis": PARAMS_BASIS,      # which words `params` knows — see PARAMS_BASIS
         "items_basis": ITEMS_BASIS,        # how a REPEATED item name is keyed — see ITEMS_BASIS
         "annotations": _item_annotations(snap),
+        # THE FULL-LENGTH TWINS of `items` and `schemas` (spec 2026-12-12): the same keys, the same
+        # inputs, the whole sha256. The short maps above are untouched and still what an older
+        # mcpgawk reads; these are what `surface_judge` compares when both sides carry them.
+        "items2": _item_hashes2(snap),
+        "schemas2": _item_schemas2(snap),
+        "strong_rule": surface_judge.STRONG_RULE,
         # DELIVERED SKILLS, only when this writer asked `skills/list` and got a complete answer.
         # Absent = NOT ASKED (an older record, a server without the extension, a client that never
         # listed them): never "none". An empty map = asked, the server delivers none.
@@ -1066,6 +1145,41 @@ def _fingerprints(rec: dict[str, Any]) -> tuple[dict[str, str], bool]:
     return {f"tool.{n}": h for n, h in (rec.get("tools") or {}).items()}, True
 
 
+#: This build's own wording (awaiting approval): the approval kept the skill's whole hash and
+#: the last sighting was written by an mcpgawk that keeps only the short one.
+SKILL_NOT_CONFIRMED = ("an older mcpgawk on this machine checked it last, so mcpgawk cannot "
+                       "confirm its name and description are unchanged")
+
+
+def _fm2(skill: dict[str, Any]) -> str | None:
+    v = skill.get("fm2")
+    return v if isinstance(v, str) and len(v) == 64 else None
+
+
+def _skill_words_differ(a: dict[str, Any], b: dict[str, Any]) -> str | None:
+    """Why the approved skill `a` and the sighted skill `b` do not have the same name and
+    description, or None. The short hash decides as it always did. When the APPROVAL kept the
+    whole hash (`fm2`) that decides too, and a sighting without one confirms nothing. An approval
+    without it stays on the short hash until a person approves again: nothing is adopted here."""
+    if a.get("frontmatter") != b.get("frontmatter"):
+        return "its name or description changed"
+    mine = _fm2(a)
+    if mine is None:
+        return None
+    theirs = _fm2(b)
+    if theirs is None:
+        return SKILL_NOT_CONFIRMED
+    return "its name or description changed" if theirs != mine else None
+
+
+def skills_on_the_older_check(approved: Any) -> bool:
+    """Whether this approval names a delivered skill without its whole hash (`fm2`): approved
+    before this build, and checked on the short hash until approved again. `status` counts it."""
+    skills = approved.get("skills") if isinstance(approved, dict) else None
+    return isinstance(skills, dict) and any(
+        isinstance(s, dict) and _fm2(s) is None for s in skills.values())
+
+
 def _compare_skills(prev: dict[str, Any], curr: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
     """(what changed, what could not be compared) between two records' delivered skills.
 
@@ -1090,8 +1204,9 @@ def _compare_skills(prev: dict[str, Any], curr: dict[str, Any]) -> tuple[dict[st
     for uri in sorted(u for u in cs if u in ps):
         a, b = ps[uri] if isinstance(ps[uri], dict) else {}, cs[uri] if isinstance(cs[uri], dict) else {}
         why: list[str] = []
-        if a.get("frontmatter") != b.get("frontmatter"):
-            why.append("its name or description changed")
+        words = _skill_words_differ(a, b)
+        if words:
+            why.append(words)
         fa, fb = a.get("files"), b.get("files")
         if isinstance(fa, dict) and isinstance(fb, dict):
             new = sorted(f for f in fb if f not in fa)
@@ -1288,6 +1403,35 @@ def _pin_moved_by_no_op_hints_only(prev: dict[str, Any], curr: dict[str, Any]) -
     return raw_moved
 
 
+def surface_judgement(base: Any, last: Any, *, trusted: bool = True) -> "surface_judge.Judgement | None":
+    """`surface_judge.judge` for two stored records, with the short-hash maps prepared by the rules
+    `compare` already uses: one keying rule per comparison, the legacy tools-only shape, the kinds
+    both records can speak for, and one hashing rule on both sides. None when either is not a
+    record. `trusted` is False when nothing vouches for the baseline's `strong` (see `judge`)."""
+    if not (isinstance(base, dict) and isinstance(last, dict)):
+        return None
+    if base.get("items_basis") != last.get("items_basis"):
+        base, last = _legacy_item_view(base), _legacy_item_view(last)
+    pins = _pin_basis_of(base) == PIN_BASIS and _pin_basis_of(last) == PIN_BASIS
+    kinds: set[str] = {"tool"}
+    v1: tuple[dict[str, str], dict[str, str]] | None = None
+    b_rule, l_rule = tools_basis_of(base), tools_basis_of(last)
+    if b_rule == l_rule == TOOLS_BASIS_CONTENT:
+        pa, legacy = _fingerprints(base)
+        ca, _ = _fingerprints(last)
+        kinds = {"tool"} if legacy else comparable_kinds(base, last)
+        v1 = ({k: v for k, v in pa.items() if "." in k and k.split(".", 1)[0] in kinds},
+              {k: v for k, v in ca.items() if "." in k and k.split(".", 1)[0] in kinds})
+    elif b_rule == l_rule == TOOLS_BASIS_SURFACE and all(
+            isinstance(r.get("tools"), dict) for r in (base, last)):
+        # Two records of the monitor's rule (a `publish` approval, a reduced sighting): their
+        # per-tool hashes cover name, description, schema and hints, and are comparable with
+        # each other, tools only.
+        v1 = ({f"tool.{n}": h for n, h in base["tools"].items()},
+              {f"tool.{n}": h for n, h in last["tools"].items()})
+    return surface_judge.judge(base, last, v1=v1, kinds=kinds, pin_comparable=pins, trusted=trusted)
+
+
 def pin_moved(prev: dict[str, Any], curr: dict[str, Any]) -> bool:
     """Did the surface pin move, by the one rule `compare` uses (a no-op hint is not a move)."""
     return prev.get("pin") != curr.get("pin") and not _pin_moved_by_no_op_hints_only(prev, curr)
@@ -1352,7 +1496,12 @@ def compare(prev: dict[str, Any] | None, curr: dict[str, Any]) -> DriftReport | 
         legacy = True          # drives `baseline_extended`: "their baseline starts with this scan"
     added = sorted(set(ca) - set(pa))
     removed = sorted(set(pa) - set(ca))
-    changed = sorted(n for n in (set(pa) & set(ca)) if pa[n] != ca[n])
+    # THE SHORT HASH CAN AGREE WHERE THE TEXT DOES NOT. When the baseline carries valid full-length evidence and this
+    # record carries its own, a difference there is a changed description, named like any other.
+    p2 = (surface_judge.valid_strong(prev) or {}).get("items2") or {}
+    c2 = surface_judge.sighting_digests(curr) or {}
+    changed = sorted(n for n in (set(pa) & set(ca))
+                     if pa[n] != ca[n] or (n in p2 and n in c2 and p2[n] != c2[n]))
     # token_delta is only meaningful when both runs used the same tokenizer; else it lies (an
     # index change from swapping tiktoken, not a real server change). Rug-pull detection (pin +
     # description hashes) is tokenizer-independent, so it stays correct.
@@ -1373,6 +1522,10 @@ def compare(prev: dict[str, Any] | None, curr: dict[str, Any]) -> DriftReport | 
     schema_changed = sorted(k for k in both
                             if ps is not None and cs is not None
                             and k in ps and k in cs and ps[k] != cs[k]) if ps and cs else []
+    ps2 = (surface_judge.valid_strong(prev) or {}).get("schemas2") or {}
+    cs2 = (curr.get("schemas2") if surface_judge.sighting_digests(curr) is not None else None) or {}
+    schema_changed = sorted(set(schema_changed) | {k for k in both if k in ps2 and k in cs2
+                                                   and isinstance(cs2[k], str) and ps2[k] != cs2[k]})
     pan, can = prev.get("annotations"), curr.get("annotations")
     anno_changed = sorted(k for k in both
                           if pan is not None and can is not None

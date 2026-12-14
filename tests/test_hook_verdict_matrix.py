@@ -105,6 +105,15 @@ def _sighting(read="aaaaaaaaaaaa", extra: dict | None = None, at="2026-11-06T00:
             "props": {f"tool.{k}": ["path"] for k in tools}, "measured_at": at}
 
 
+def _scan(sighting: dict) -> dict:
+    """`sighting` as a scan by this build writes it, with its full-length fields: since the third
+    review (13 Dec 2026) a locked machine allows a call only on the signed evidence an approval of
+    such a sighting carries. Personal and locked machines record these; the organisation shape and
+    the modules importing `_sighting` keep the plain one."""
+    from strong_digest_fixture import with_digests
+    return with_digests(sighting)
+
+
 _KEY: dict = {}
 
 
@@ -152,8 +161,8 @@ class Machine:
 
     # personal and locked: the canonical writer, and on locked a signed approval
     def _personal_or_locked(self, locked: bool, latest: dict | None = None):
-        servers = {"mcp:srv": {"aliases": ["srv"], "history": [_sighting()]},
-                   "mcp:fresh": {"aliases": ["fresh"], "history": [_sighting(read="ffffffffffff")]}}
+        servers = {"mcp:srv": {"aliases": ["srv"], "history": [_scan(_sighting())]},
+                   "mcp:fresh": {"aliases": ["fresh"], "history": [_scan(_sighting(read="ffffffffffff"))]}}
         history.save({"servers": servers}, str(self.store))
         signer = None
         if locked:
@@ -167,7 +176,7 @@ class Machine:
             self._write_org_local(sighting)
             return
         doc = json.loads(self.store.read_text())
-        doc["servers"]["mcp:srv"]["history"].append(sighting)
+        doc["servers"]["mcp:srv"]["history"].append(_scan(sighting))
         history.save(doc, str(self.store))
 
     # organisation: the anchor, a signed catalogue approving srv, and a fresh local projection
