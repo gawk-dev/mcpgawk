@@ -366,8 +366,13 @@ def test_an_unknown_name_on_a_locked_machine_points_at_name_only(store, anchor_d
 # is rebuilding the guard's copy (`mcpgawk scan`), which approves nothing.
 
 def _both_texts(out):
+    """(the agent's reason, the person's own line). The person's field opens with the lead line every
+    deny carries (A6, demo fix batch 15 Dec 2026; tests/test_a_deny_leads_with_a_short_sentence.py),
+    which is left off here."""
     hso = out["hookSpecificOutput"]
-    return hso["permissionDecisionReason"], out.get("systemMessage", "")
+    person = out.get("systemMessage", "")
+    lead = guard_hook.DENY_LEAD + "\n"
+    return hso["permissionDecisionReason"], person[len(lead):] if person.startswith(lead) else person
 
 
 def test_locked_a_stale_projection_says_stale_not_unsigned(store, anchor_dir, person):

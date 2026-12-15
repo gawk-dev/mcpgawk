@@ -1748,7 +1748,9 @@ def _approve(args) -> int:
         if rec is None:
             print(f"Nothing recorded for {key} yet — scan it first.", file=sys.stderr)
             return 2
-        names = ", ".join(store["servers"][key].get("aliases", [])) or key
+        # The server's NAME, as every other surface shows it (W13, 14 Dec 2026): the raw aliases
+        # carried the launch command line, home folder path and all.
+        names = history.display_name(store, key)
         for line in _approved_lines(names, before, rec):
             print(line)
     return 0
@@ -2425,6 +2427,10 @@ def _hold_words(key: str) -> str:
     (hold.words_here): the founder's words, gated on whether a hook is installed here."""
     from . import hold
     from .status import hold_cover_here
+    if history.org_managed():
+        # A1 (PROPOSED wording): the laptop's own holds ("until you approve it") decide nothing
+        # here; the organisation's list does (guard_hook._decide_org).
+        return ORG_HOLD_WORDS
     try:
         path = history.default_path()
         result = hold.for_keys(history.load(path), [key], path=path).get(key)
@@ -2966,6 +2972,31 @@ _PLATFORM_UNAVAILABLE = (
 )
 
 
+def plane_not_here_words(command: str, *, paid: bool) -> str:
+    """A8 (W12, demo dry run 14 Dec 2026): a `plane` command on a machine with no plane. It was
+    offered a "7-day free trial"; the plane runs on the machine that hosts it, so say that it is not
+    here and where it runs: the plane this laptop reports to, when the organisation anchor names
+    one. PROPOSED wording (docs/words-demo-fix-batch-2026-12-15.md)."""
+    try:
+        from . import org_send
+        url = org_send.plane()
+    except Exception:                               # noqa: BLE001 - where it runs is a nicety
+        url = None
+    where = (f"This laptop reports to the plane at {url}; run plane commands on the machine that "
+             f"hosts it." if url else
+             "It runs on the server your organisation set up for it; run plane commands there.")
+    if paid:
+        # The paid build may BE the plane's host: all that is known is that no folder was named.
+        hosted = (f"this laptop reports to the plane at {url}" if url else
+                  "your organisation's plane runs on the server set up for it")
+        return (f"mcpgawk {command}: not run. No plane data folder was named. If this machine runs "
+                f"the plane, name its data folder with --data DIR; otherwise {hosted}, so run plane "
+                f"commands there.")
+    then = ("To run a plane for your organisation you need mcpgawk Platform: "
+            "https://mcp.gawk.dev/pricing.html")
+    return f"mcpgawk {command}: not run. The plane is not installed on this machine. {where} {then}"
+
+
 def _run_platform_capability(capability: str, rest: list[str]) -> int:
     """Delegate to mcpgawk Platform if it is installed, else say so honestly and exit 3.
 
@@ -2980,8 +3011,9 @@ def _run_platform_capability(capability: str, rest: list[str]) -> int:
             # Not something a licence would unlock: say what it is, not where to buy.
             print(f"mcpgawk {capability}: {WITHDRAWN_CAPABILITIES[capability]}", file=sys.stderr)
             return 3
-        _msg = _PLATFORM_UNAVAILABLE.format(capability=capability, cap=capability,
-                                            desc=PLATFORM_CAPABILITIES[capability])
+        _msg = (plane_not_here_words("plane", paid=False) if capability == "plane" else
+                _PLATFORM_UNAVAILABLE.format(capability=capability, cap=capability,
+                                             desc=PLATFORM_CAPABILITIES[capability]))
         if _absent_help(capability, rest, _msg):
             return 0
         print(_msg, file=sys.stderr)
@@ -3271,6 +3303,44 @@ def _org_login(args) -> int:
         return 1
 
 
+def signed_list_line(out: dict) -> str:
+    """What `org sign` says once the plane took the list. A renewal that approved nothing new says
+    what it did (A9, demo fix batch 15 Dec 2026: it read "0 server(s) approved"), in the renewal
+    words FOUNDER approved 15 Dec 2026: "renewed list version N with no new approvals"."""
+    n = len(out.get("signed") or [])
+    until = out.get("expires_at")
+    if not n:
+        return (f"✓ renewed list version {out.get('version')} with no new approvals. Valid until "
+                f"{until}; machines take it with their next report.")
+    return (f"✓ signed list version {out.get('version')}: {n} server{'' if n == 1 else 's'} "
+            f"approved, valid until {until}. Machines take it with their next report.")
+
+
+def _anchored_planes(anchor_file: str | None) -> set[str]:
+    """The planes a trusted anchor names (B5 binding, review of 15 Dec 2026, M2): this machine's
+    root-owned organisation anchor when it is trusted, and the "plane" of the --anchor document the
+    approver named on the command line. Without a slash at the end; empty when neither names one."""
+    planes: set[str] = set()
+    try:
+        from . import org_trust
+        anchor = org_trust.read_org_anchor()
+        if anchor.status == "trusted" and isinstance(anchor.plane, str) and anchor.plane:
+            planes.add(anchor.plane.rstrip("/"))
+    except Exception:                               # noqa: BLE001 - no anchor names no plane
+        pass
+    if anchor_file:
+        try:
+            import json as _json
+            from pathlib import Path as _P
+            doc = _json.loads(_P(anchor_file).read_text(encoding="utf-8"))
+            plane = doc.get("plane") if isinstance(doc, dict) else None
+            if isinstance(plane, str) and plane:
+                planes.add(plane.rstrip("/"))
+        except (OSError, ValueError):
+            pass
+    return planes
+
+
 def _org_approver(args) -> int:
     """`mcpgawk org key create|sign|machines|inventory` — the approver's own machine (W5a; D2). A person's: the
     caller already refused when it can see an agent."""
@@ -3303,6 +3373,23 @@ def _org_approver(args) -> int:
                   file=sys.stderr)
             print(_json.dumps(entry))
             return 0
+        if not args.org_plane and args.action in ("inventory", "machines"):
+            # B5 (demo fix batch, 15 Dec 2026): the plane named last time, said out loud. Read-only
+            # commands only, and (review of 15 Dec, M2) only when it is the plane a trusted anchor
+            # names: this machine's root-owned organisation anchor, or the --anchor document the
+            # approver named. plane.json sits where an agent could write it, and the requests carry
+            # the approver's signature, which a planted plane could replay or answer with a made-up
+            # fleet. `org sign` never uses it (that still needs --plane every time).
+            remembered = oa.remembered_plane(path)
+            if remembered:
+                if remembered.rstrip("/") in _anchored_planes(args.org_anchor):
+                    args.org_plane = remembered
+                    print(f"Using the plane at {remembered} (named last time).", file=sys.stderr)
+                else:
+                    print(f"mcpgawk org {args.action}: name your organisation's plane with --plane "
+                          f"URL. The plane named last time ({remembered}) is not the plane your "
+                          f"organisation's anchor names, so it is not used.", file=sys.stderr)
+                    return 2
         if not args.org_plane:
             print(f"mcpgawk org {args.action}: name your organisation's plane with --plane URL.",
                   file=sys.stderr)
@@ -3310,6 +3397,7 @@ def _org_approver(args) -> int:
         signer, key_id = oa.unlock(path, al.read_passphrase("Approver passphrase: "))
         if args.action == "machines":
             ms = oa.machines(args.org_plane, signer, key_id)
+            oa.remember_plane(path, args.org_plane)
             if args.org_json:
                 print(_json.dumps({"machines": ms}))
                 return 0
@@ -3328,6 +3416,7 @@ def _org_approver(args) -> int:
         if args.action == "inventory":
             from . import org_inventory
             inv = oa.inventory(args.org_plane, path, signer, key_id, anchor_doc=anchor_doc)
+            oa.remember_plane(path, args.org_plane)
             if args.org_json:
                 print(_json.dumps({k: inv[k] for k in ("servers", "unprotected_machines",
                                                        "silent_machines", "list_version",
@@ -3342,9 +3431,9 @@ def _org_approver(args) -> int:
             return 0
         out = oa.sign(args.org_plane, path, signer, key_id, ask=al.ask, say=print,
                       renew=args.org_renew, anchor_doc=anchor_doc)
+        oa.remember_plane(path, args.org_plane)
         if out["signed"] or (args.org_renew and out.get("expires_at") and out["version"]):
-            print(f"\n✓ signed list version {out['version']}: {len(out['signed'])} server(s) approved, "
-                  f"valid until {out.get('expires_at')}. Machines take it with their next report.")
+            print("\n" + signed_list_line(out))
         else:
             until = f" It is valid until {out['expires_at']}; `--renew` re-signs it." \
                 if out.get("expires_at") else ""
@@ -3372,6 +3461,15 @@ def _org_approver(args) -> int:
     except OSError as exc:
         print(f"mcpgawk org {args.action}: could not reach the plane ({exc}).", file=sys.stderr)
         return 1
+
+
+#: A7 (demo fix batch, 15 Dec 2026; PROPOSED wording): configured servers no scan has measured.
+#: Their calls are blocked like any unapproved server's, and `approve --fleet` alone does not
+#: unblock them (a fleet entry with no baseline stays held), so the remedy is a scan first.
+NOT_SCANNED_YET = ("Not scanned yet, so calls to these stay blocked until a scan measures them and "
+                   "you approve them: {names}.")
+NOT_SCANNED_YET_HOW = ("Run `mcpgawk scan` in your own terminal so it can measure them, then "
+                       "`mcpgawk approve --fleet`.")
 
 
 def _offer_approve_all() -> None:
@@ -3405,7 +3503,12 @@ def _offer_approve_all() -> None:
     outside = set(history.outside_config(store, found))
     keys = [k for k in history.unapproved(store) if k not in outside]
     others = ", ".join(sorted(history.display_name(store, k) for k in outside))
-    if not keys and not outside:
+    # A7: configured, and no scan has recorded them (not launched on a remote-only run, or waiting
+    # on a sign-in). Nothing below named them, though their calls are blocked too.
+    tracked = {str(a) for e in (store.get("servers") or {}).values() if isinstance(e, dict)
+               for a in (e.get("aliases") or [])}
+    unscanned = sorted(n for n in (found or {}) if n not in tracked)
+    if not keys and not outside and not unscanned:
         return
     n = len(keys)
     names = ", ".join(history.display_name(store, k) for k in keys)
@@ -3421,6 +3524,16 @@ def _offer_approve_all() -> None:
     from . import hold
     cover = _cover_here()
     them = {hold.COVER_NONE: hold.NO_HOOK_THEM, hold.COVER_OTHER: hold.CANNOT_SAY_THEM}.get(cover)
+    if unscanned:
+        listed = ", ".join(unscanned)
+        said = hold.blocked_here(NOT_SCANNED_YET.format(names=listed), cover,
+                                 at="calls to these stay blocked",
+                                 none=f"Not scanned yet: {listed}; {them}.",
+                                 other=f"Not scanned yet: {listed}; {them}.")
+        # Read by an agent when one runs this: no approval command then (decision.py's rule).
+        print(f"\n  {said}" + ("" if blocked else f" {NOT_SCANNED_YET_HOW}"))
+    if not keys and not outside:
+        return
     if blocked or not (terminal.stdin_is_terminal() and sys.stdout.isatty()):
         if keys and blocked:
             said = hold.blocked_here(
@@ -3436,7 +3549,8 @@ def _offer_approve_all() -> None:
                 cover, at="their calls are blocked",
                 none=f"{servers} found ({names}); {them}.",
                 other=f"{servers} found ({names}); {them}.")
-            print(f"\n  {said} Run `mcpgawk` in your own terminal to approve them.")
+            # A7: the one command, for the person at this machine (no agent reaches this branch).
+            print(f"\n  {said} Run `mcpgawk approve --fleet` in your own terminal to approve them.")
         if aside:
             print(aside)
         return
@@ -5037,7 +5151,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
                 injected=attack,
                 escalated=escalated,
                 origins={n: r.baseline_origin for n, r in drift_reports.items()},
-                to_review=to_review))
+                to_review=to_review, org=history.org_managed()))
             for name in sorted(drift_reports):
                 print(drift.render(name, drift_reports[name], cover=scan_cover()))
         for name in sorted(held_changes):
@@ -5294,6 +5408,12 @@ FLEET_HINT = ("Run `mcpgawk approve --fleet` once, and a server that appears lat
               "instead of trusted.")
 
 
+def fleet_hint() -> str | None:
+    """FLEET_HINT, or None on an organisation machine (A1): its list decides, and `approve
+    --fleet` refuses there."""
+    return None if history.org_managed() else FLEET_HINT
+
+
 def _appeared_this_run(args, entries: dict, skipped: list) -> "tuple[dict, str | None]":
     """({display name: [(client/name, target)]}, fleet approval date) for this run.
 
@@ -5326,8 +5446,9 @@ def _appeared_this_run(args, entries: dict, skipped: list) -> "tuple[dict, str |
 def _print_appeared(appeared: dict, held_names: dict, since: "str | None", args) -> None:
     """The APPEARED block, or — with no fleet approved yet — the one hint line."""
     if since is None:
-        if not (getattr(args, "config", None) or args.stdio or args.http or args.sse):
-            print(f"\n  {FLEET_HINT}")
+        if (not (getattr(args, "config", None) or args.stdio or args.http or args.sse)
+                and fleet_hint()):
+            print(f"\n  {fleet_hint()}")
         return
     if not appeared:
         return
@@ -5353,15 +5474,50 @@ def appeared_lines(appeared: dict, since: str, states: dict, default: str) -> li
                 out.append(f"      {name}  (recorded as {key}; in no agent config now)")
         state = states.get(name) or default
         out.append(f"        appeared after your fleet approval on {since}; {state}.")
-    out.append("    Your agents' calls to it are checked against nothing you approved. Review it, "
-               "then accept it: mcpgawk approve <name>")
+    if history.org_managed():
+        # A1 (PROPOSED wording): `approve` refuses on an organisation machine.
+        out.append("    Your security team decides whether your agents may call it; this laptop "
+                   "follows your organisation's approved list.")
+    else:
+        out.append("    Your agents' calls to it are checked against nothing you approved. Review "
+                   "it, then accept it: mcpgawk approve <name>")
     return out
 
 
+#: A1: what a changed server's calls do on an organisation machine, in place of hold.py's words.
+ORG_HOLD_WORDS = "On this laptop, your organisation's approved list decides whether its calls run"
+
+#: A1 (W8, demo fix batch 15 Dec 2026; PROPOSED wording): what replaces the approve hint on an
+#: organisation machine, where `mcpgawk approve` refuses and the organisation's list decides.
+ORG_ACCEPT = ("        Your security team can approve it; this laptop follows your organisation's "
+              "approved list.")
+
+
+def _accept_name(key: str) -> str:
+    """The name `approve` is told to use for `key`: the one in the person's agent config when it
+    resolves to this same record (A5, W17: the hint said `mcp:plane-demo-echo` for a server the
+    config calls `echo`), else the store key, which always resolves."""
+    try:
+        store = history.load()
+        name = history.display_name(store, key)
+        # A config entry's name only: an ad-hoc URL or command line stays the key (it may carry a
+        # masked credential, and the key is what that hint has always named).
+        if (name and name != key and not history._is_adhoc_target(name)
+                and history.resolve(store, name) == key):
+            return name
+    except Exception:                               # noqa: BLE001 - the key is never wrong
+        pass
+    return key
+
+
 def _print_accept(key: str | None) -> None:
-    """The exact command that accepts a drifted server, by its store key (always resolvable)."""
-    if key:
-        print(f"        Reviewed it and it is fine? mcpgawk approve {shlex.quote(key)}")
+    """The exact command that accepts a drifted server, by a name that resolves to its record."""
+    if not key:
+        return
+    if history.org_managed():
+        print(ORG_ACCEPT)
+        return
+    print(f"        Reviewed it and it is fine? mcpgawk approve {shlex.quote(_accept_name(key))}")
 
 
 def _behavioural_capability_note() -> None:

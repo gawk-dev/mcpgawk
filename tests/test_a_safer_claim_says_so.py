@@ -39,10 +39,12 @@ def test_the_hook_says_it_now_claims_to_be_safer(changed_server):
                                       Path(changed_server.path))
     reason = output["hookSpecificOutput"]["permissionDecisionReason"]
     # The agent's reason also names the sighting it rests on, as the growth denial does (6 Dec 2026).
-    assert reason.startswith("[mcpgawk guard] SECURITY BLOCK (mcpgawk). 'send_note' on MCP server 'six' has "
+    assert reason.startswith("[mcpgawk guard] mcpgawk blocked this MCP call.\n"   # A6: the lead line
+                             "SECURITY BLOCK (mcpgawk). 'send_note' on MCP server 'six' has "
                              f"CHANGED since you approved it — it {REASON[:-1]}, as last seen "), reason
     assert "— not this call; a change since then is not yet measured).\n" in reason, reason
-    assert output["systemMessage"] == (f"mcpgawk blocked six.send_note — it {REASON}. Review it "
+    assert output["systemMessage"] == (f"mcpgawk blocked this MCP call.\n"
+                                       f"mcpgawk blocked six.send_note — it {REASON}. Review it "
                                        "with `mcpgawk decide` in your own terminal.")
     text = _hook(changed_server.path, "six", "send_note")
     assert not any(w in text for w in NEVER), text

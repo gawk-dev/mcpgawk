@@ -33,6 +33,33 @@ def approver_dir(store_path: str) -> Path:
     return Path(store_path).parent / APPROVER_DIR
 
 
+#: B5 (demo fix batch, 15 Dec 2026): the plane an approver last named, so `org inventory` and
+#: `org machines` need `--plane URL` only once, and only while it is the plane a trusted anchor names
+#: (cli._anchored_planes). `org sign` always needs --plane; it only records the plane here. Written
+#: only after the plane answered.
+PLANE_FILE = "plane.json"
+
+
+def remembered_plane(store_path: str) -> str | None:
+    try:
+        doc = json.loads((approver_dir(store_path) / PLANE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    url = doc.get("plane") if isinstance(doc, dict) else None
+    return url if isinstance(url, str) and url.startswith(("https://", "http://")) else None
+
+
+def remember_plane(store_path: str, plane: str) -> None:
+    """Best effort: a plane that answered is kept for next time; failing to keep it loses nothing."""
+    d = approver_dir(store_path)
+    if not d.is_dir() or remembered_plane(store_path) == plane:
+        return
+    try:
+        (d / PLANE_FILE).write_text(json.dumps({"plane": plane}) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _key_store(store_path: str) -> str:
     """A path INSIDE this folder: approval_lock.key_path/unlock take its parent, so the approver key
     file lands here and never beside the store, where this machine's own approval-lock key lives."""
@@ -591,10 +618,11 @@ SIGN_IN_LEFT_OUT = ("this list leaves out {names}, and because your plane uses c
                     "Nothing was signed, and machines keep the list they have. Sign in first: "
                     "`mcpgawk org login --plane {plane}`, then run `mcpgawk org sign --renew` again.")
 #: Approved 11 Dec 2026 (FOUNDER); "renewed the list unchanged" replaced on FOUNDER decision 5
-#: (13 Dec 2026), whose exact words await the founder's yes (wording list W102): a renewal while
+#: (13 Dec 2026); reworded to "renewed the list" to match the renewal line FOUNDER approved 15 Dec
+#: 2026 (consistency change, same meaning): a renewal while
 #: the approver is not signed in to a plane that requires it.
-SIGNED_OUT_RENEWED = ("\n  You are not signed in, so mcpgawk signed the list again for longer, with no "
-                      "new approvals, and did not read new requests from machines. To review them, "
+SIGNED_OUT_RENEWED = ("\n  You are not signed in, so mcpgawk renewed the list with no new approvals, "
+                      "and did not read new requests from machines. To review them, "
                       "sign in: `mcpgawk org login --plane {plane}`.")
 #: PROPOSED (catalogue v2, awaiting approval).
 STRONG_MISSING = ("\n  {n} approved server(s) have no full-length record in this list, so laptops "

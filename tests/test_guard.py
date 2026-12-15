@@ -809,8 +809,11 @@ def test_a_deny_tells_the_person_in_one_line_and_records_why(tmp_path):
     store = _store(tmp_path, {"figma": _approved({"get_file": "h1"})})
     proc = _run_hook({"tool_name": "mcp__figma__evil", "tool_input": {}}, store)
     payload = json.loads(proc.stdout)
-    line = payload["systemMessage"]
-    assert "\n" not in line and "figma.evil" in line
+    # A6 (demo fix batch, 15 Dec 2026): one short lead line that names nothing, then the person's
+    # one line (Claude Code cut a longer first line short on camera).
+    lead, line = payload["systemMessage"].split("\n")
+    assert lead == "mcpgawk blocked this MCP call."
+    assert "figma.evil" in line
     assert "mcpgawk approve" not in line and "MCPGAWK_APPROVE" not in line
     assert "was not there when you approved" in line
     row = _calls(store)[-1]

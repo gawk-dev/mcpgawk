@@ -102,6 +102,12 @@ if _anchor_dir or _managed_dir:
             module._mdm_plists = lambda: []
             module._windows_registry = lambda: []
             module._codex_requirements_files = lambda: [_md / "codex" / "requirements.toml"]
+        # B4 (H1, 15 Dec 2026): a hook child in a test never starts the real detached `org send`
+        # (it would read this machine's anchors and could reach a live plane). Tests of the real
+        # command run it directly.
+        if str(getattr(module, "__file__", "") or "").endswith(os.sep + "report_on_block.py") \
+                and hasattr(module, "_spawn"):
+            module._spawn = lambda argv: None
         if not _anchor_dir:
             return
         if str(getattr(module, "__file__", "") or "").endswith(os.sep + "approval_lock.py") \
@@ -118,6 +124,21 @@ if _anchor_dir or _managed_dir:
             module.ANCHOR_DIR = _Path(_anchor_dir)
 
     _SFL.exec_module = _exec_then_move_anchor
+
+
+# ── the real-path tripwire (H1, 15 Dec 2026) ─────────────────────────────────────────────────────
+# MCPGAWK_TEST_REAL_PATH_LOG=<file>: any touch of the machine's real mcpgawk trust folders is refused
+# and written to <file>; tests/conftest.py fails the test. Loaded by file path, so it also works when
+# a test runs this file with runpy under -I. Unset = untouched.
+_tripwire_log = os.environ.get("MCPGAWK_TEST_REAL_PATH_LOG")
+if _tripwire_log:
+    import importlib.util as _ilu
+    _tw_spec = _ilu.spec_from_file_location(
+        "mcpgawk_real_path_tripwire",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcpgawk_real_path_tripwire.py"))
+    _tw = _ilu.module_from_spec(_tw_spec)
+    _tw_spec.loader.exec_module(_tw)
+    _tw.install(_tw.file_recorder(_tripwire_log))
 
 
 # ── agent-writable state that misbehaves (the hook verdict matrix, rows S3 and S5) ────────────────

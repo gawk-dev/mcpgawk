@@ -309,6 +309,21 @@ def channels(fmt: str, proc) -> tuple[str, str]:
     return json.dumps(out) + "\n" + err, "\n".join(person)
 
 
+#: A6 (demo fix batch, 15 Dec 2026): Claude Code cut the shown deny text at "Your s…". Every deny
+#: text, the agent's and the person's, opens with one short complete line that names nothing.
+LEAD_MAX = 110
+
+
+def _leads_with_a_short_sentence(fmt: str, stdout: bytes, why: str) -> None:
+    out = json.loads(stdout.decode("utf-8", "replace"))
+    texts = [out.get(k) for k in ("agent_message", "user_message", "reason", "systemMessage")]
+    texts.append((out.get("hookSpecificOutput") or {}).get("permissionDecisionReason"))
+    for text in (t for t in texts if isinstance(t, str)):
+        first = text.splitlines()[0]
+        assert len(first) <= LEAD_MAX and first.endswith("."), (first, why)
+        assert "srv" not in first and "fresh" not in first and "approve" not in first, (first, why)
+
+
 def _check(m: Machine, fmt: str, verdict: str, proc, elapsed: float, *, server: str | None = None,
            count_rows: bool = True, person_fix: str | None = None) -> None:
     """`person_fix`: the approval command a never-approved hold must hand the PERSON. Asserted in the
@@ -355,6 +370,7 @@ def _check(m: Machine, fmt: str, verdict: str, proc, elapsed: float, *, server: 
         return
     assert verdict in ("HOLD", "BLOCK"), verdict
     assert _denied(fmt, proc.stdout), why
+    _leads_with_a_short_sentence(fmt, proc.stdout, why)
     assert proc.returncode == (2 if fmt in DENY_BY_EXIT else 0), why
     assert "Fix:" in err, why
     if server:

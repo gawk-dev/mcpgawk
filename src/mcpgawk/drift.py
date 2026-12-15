@@ -1750,8 +1750,11 @@ def render_headline(names: list[str], hostile: list[str] | None = None,
                     injected: list[str] | None = None,
                     escalated: list[str] | None = None,
                     origins: "dict[str, str | None] | None" = None,
-                    to_review: int | None = None) -> str:
+                    to_review: int | None = None, org: bool = False) -> str:
     """The first thing a fleet scan says when something changed.
+
+    `org`: an organisation machine, where the person at it approves nothing (A1, demo fix batch
+    15 Dec 2026): the attack line says who approves instead of "Do NOT approve".
 
     `to_review`: how many of `names` `approve --list` lists (`history.pending`). The count here is
     every change the scan reports; a protocol, transport, pin or sign-in change is not one a person
@@ -1794,7 +1797,9 @@ def render_headline(names: list[str], hostile: list[str] | None = None,
         if inj:
             lines.append(f"  ⛔ {n} {what} {changed}, and on {', '.join(inj)} the new text reads "
                          f"like an ATTACK.")
-            lines.append("     Do NOT approve until you have read the inserted text below.")
+            lines.append("     Read the inserted text below. Your security team decides whether to approve it."
+                         if org else
+                         "     Do NOT approve until you have read the inserted text below.")
         if esc:
             # "than you approved" only when a person approved THESE servers' baselines — the
             # escalated ones, not the fleet-wide mix `since` was built from. supademo 2026-10-09:

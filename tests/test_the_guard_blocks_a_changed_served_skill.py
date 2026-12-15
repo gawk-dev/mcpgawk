@@ -145,9 +145,12 @@ def test_a_local_skill_and_a_plugin_skill_are_not_ours_and_touch_no_record(tmp_p
 
     def boom(*a, **k):
         raise AssertionError("a local skill reached the baseline lookup")
+    real_lookup = guard_hook._lookup
     monkeypatch.setattr(guard_hook, "_lookup", boom)
     assert _load(path, "mcpgawk-brand") is None
-    monkeypatch.undo()
+    # Restore only the lookup: monkeypatch.undo() would also undo the conftest's moved approval
+    # anchor, and the next load would read this machine's real trust folder.
+    monkeypatch.setattr(guard_hook, "_lookup", real_lookup)
     monkeypatch.setenv("GAWK_BEHAVIOUR", str(tmp_path / "absent-behaviour.json"))
     assert _load(path, "vercel:deploy") is None, "a plugin prefix that names no server"
 

@@ -683,6 +683,7 @@ def _decide_org(event: dict, server: str, tool: str, store: Path, fmt: str, args
                                                    why=type(exc).__name__))
     notice = oc.notice or None
     if not oc.allow:
+        _report_on_block(oc.code, store)
         return _org_hold(fmt, oc.reason, notice)
     # Everything after the organisation's allow may only ADD a hold, and a failure in it is a hold
     # too: these ran outside the try, so an exception reached main()'s catch-all and the call PASSED
@@ -694,6 +695,18 @@ def _decide_org(event: dict, server: str, tool: str, store: Path, fmt: str, args
     except Exception as exc:                        # noqa: BLE001 - a crash must not be a pass
         return _org_hold(fmt, ORG_UNDECIDED.format(server=server, tool=tool,
                                                    why=type(exc).__name__), notice)
+
+
+def _report_on_block(code: str, store: Path) -> None:
+    """B4 (demo fix batch, 15 Dec 2026): a hold for a change starts a detached `org send`, so the
+    plane hears now (report_on_block: at most once a minute, never waited for). Never costs the
+    verdict: a module that does not load or a start that fails changes nothing here."""
+    try:
+        mod = _load_sibling("report_on_block")
+        if mod is not None:
+            mod.maybe_start(code, Path(store).parent, user_site=_USER_SITE_ADDED, off=_ORG_SEND_OFF)
+    except Exception:                               # noqa: BLE001 - the hold stands regardless
+        pass
 
 
 def _org_after_allow(event: dict, server: str, tool: str, fmt: str, args, oc, notice):
@@ -2092,6 +2105,23 @@ def stopped(text: str, tell: str | None = None) -> str:
             f"Tell the user exactly this: {tell or text}")
 
 
+#: A6 (demo fix batch, 15 Dec 2026; PROPOSED wording): Claude Code showed a deny cut short at
+#: "...approved it. Your s…". Every deny text opens with this one short complete line, which names
+#: no server, tool or command (names are unbounded), and the reason follows on the next line as it
+#: was written. Kept under 110 characters with the agent field's "[mcpgawk guard] " prefix.
+DENY_LEAD = "mcpgawk blocked this MCP call."
+
+
+def _led(text: str) -> str:
+    """`text` under the lead line, once."""
+    return text if text.startswith(DENY_LEAD + "\n") else f"{DENY_LEAD}\n{text}"
+
+
+def _agent_text(body: str) -> str:
+    """What the agent reads: the guard's tag and the lead on the first line, then `body`."""
+    return f"[mcpgawk guard] {DENY_LEAD}\n{body}"
+
+
 def _inline_deny(fmt: str, text: str, person: str | None = None) -> dict:
     """Each agent's deny shape, built HERE with no sibling import: agents.py may be the module that
     failed to load, and a hold must still reach the agent in its own shape. Pinned equal to
@@ -2120,13 +2150,14 @@ def _deny(fmt: str, reason: str, human: str | None = None, person: str | None = 
     (W1 class G, FOUNDER 2026-11-22): Claude Code's `systemMessage` and Cursor's `user_message`, the
     fields the agent does not read. Every other format has no such field, so it is dropped there and
     the agent's text alone says the person approves in their own terminal."""
-    payload = _inline_deny(fmt, f"[mcpgawk guard] {stopped(reason, human)}", person)
+    payload = _inline_deny(fmt, _agent_text(stopped(reason, human)),
+                           _led(person) if person else None)
     # Claude Code surfaces a top-level `systemMessage` to the USER (hooks docs); until today a
     # clean deny reached the person only if the client chose to render the agent's reason.
     # Claude Code only: the other clients' documented shapes have no such field, and an unknown
     # top-level key is a malformed hook on Cursor — which ALLOWS by default.
     if fmt == "claude" and (person or human):
-        payload["systemMessage"] = person or human
+        payload["systemMessage"] = _led(person or human)
     return payload
 
 
@@ -2759,13 +2790,13 @@ LAST_RESORT_REASON = "mcpgawk could not decide this call, so it blocked it."
 
 
 def _last_resort_verdict(fmt: str) -> _Verdict:
-    return _Verdict(fmt, _inline_deny(fmt, f"[mcpgawk guard] {stopped(LAST_RESORT_REASON)}"),
+    return _Verdict(fmt, _inline_deny(fmt, _agent_text(stopped(LAST_RESORT_REASON))),
                     err=[f"mcpgawk: blocked this call: it could not decide. Fix: {FIX_INSTALL}"])
 
 
 def _last_resort_write(fmt: str) -> None:
     """The inline deny, by the shortest path left: sys.stdout, else the raw descriptor."""
-    data = json.dumps(_inline_deny(fmt, f"[mcpgawk guard] {stopped(LAST_RESORT_REASON)}"))
+    data = json.dumps(_inline_deny(fmt, _agent_text(stopped(LAST_RESORT_REASON))))
     try:
         sys.stdout.write(data)
         sys.stdout.flush()
@@ -3092,12 +3123,23 @@ def installed_claim_dir() -> str:
     return _claim_dir(os.path.join(os.path.dirname(os.path.abspath(str(history))), "calls.jsonl"))
 
 
+#: MCPGAWK_NO_ORG_SEND as the hook was started with, read by _not_steered before it drops every
+#: MCPGAWK_* variable (review of 15 Dec 2026, L2), so the off switch still stops B4's send. None:
+#: not dropped (in-process callers and tests); report_on_block reads the environment then.
+_ORG_SEND_OFF: str | None = None
+
+#: The account's user site _not_steered added, passed on to B4's detached `org send` so it starts
+#: the way this process did (review of 15 Dec 2026, M1). None: none was added.
+_USER_SITE_ADDED: str | None = None
+
+
 def _not_steered() -> None:
     """Under -E: drop the MCPGAWK_*/GAWK_* redirects, put the account's own home in HOME before any
     path is derived, and add the account's own user site (site.addsitedir: its .pth files are
     processed, usercustomize never runs). When the account's home cannot be read, every MCP call is
     held (`_HOME_UNKNOWN`, raised as `_Undecidable` in _main_body)."""
-    global DEFAULT_HISTORY, DEFAULT_BEHAVIOUR, _HOME_UNKNOWN
+    global DEFAULT_HISTORY, DEFAULT_BEHAVIOUR, _HOME_UNKNOWN, _USER_SITE_ADDED, _ORG_SEND_OFF
+    _ORG_SEND_OFF = os.environ.get("MCPGAWK_NO_ORG_SEND") or ""
     for k in [k for k in os.environ if k.upper().startswith(("MCPGAWK_", "GAWK_"))]:
         os.environ.pop(k, None)
     try:
@@ -3120,6 +3162,7 @@ def _not_steered() -> None:
             if usersite:
                 import site
                 site.addsitedir(usersite)
+                _USER_SITE_ADDED = usersite
         except Exception:                           # noqa: BLE001 - a missing package is decided later
             pass
 

@@ -25,7 +25,8 @@ from test_guard_locked_signatures import anchor_dir, person, store  # noqa: F401
 from test_the_guard_blocks_a_changed_served_skill import AT0, AT1, _record, _skill
 from test_the_guard_blocks_a_changed_served_skill import _store as _skill_store
 
-PREFIX = "[mcpgawk guard] "
+#: The guard's tag and the lead line every deny opens with (A6, demo fix batch 15 Dec 2026).
+PREFIX = "[mcpgawk guard] mcpgawk blocked this MCP call.\n"
 #: guard_hook.LOCKED_REFUSAL_NO_KEY as first written (5 Dec 2026): an old row must still be read.
 FIRST_NO_KEY_REASON = ("this machine is locked, and notes has no approval signed with the approval "
                  "passphrase that this machine can verify, so mcpgawk blocks every call to it. "

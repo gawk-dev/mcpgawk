@@ -98,6 +98,48 @@ def strong_list_missing() -> bool:
         return False
 
 
+def org_list_words(version: int, *, strong: bool) -> str:
+    """A3 (W10, demo fix batch 15 Dec 2026; APPROVED wording, FOUNDER 15 Dec 2026): on an
+    organisation machine, which approved list decides its calls and which check it gives. No screen
+    said the stronger list was in use; `org inventory` on the approver's machine was the only place
+    that counted it."""
+    if strong:
+        # Not "each approved tool": a list can carry a full-length record for some servers only.
+        return (f"Your organisation's approved list (version {version}) decides calls on this "
+                f"machine, with the stronger check for the servers it fully records.")
+    return (f"Your organisation's approved list (version {version}) decides calls on this machine, "
+            f"on the older check. Your security team moves it to the stronger check by signing the "
+            f"list again.")
+
+
+def org_list_state() -> "dict | None":
+    """{"version": n, "strong": bool} for the organisation list this machine holds and would use,
+    or None (not managed, or no list held that verifies). Never raises."""
+    try:
+        from . import history, org_catalogue
+        if not history.org_managed():
+            return None
+        version = org_catalogue.stored_catalogue_version()
+        if version is None:
+            return None
+        return {"version": version, "strong": org_catalogue.stored_strong_version() is not None}
+    except Exception:                              # noqa: BLE001 - a missing line, never a crash
+        return None
+
+
+def org_older_writer_words(path: str | None) -> str | None:
+    """A10 (PROPOSED wording): an organisation machine whose list carries a full-length record and
+    whose guard file an older mcpgawk wrote. That file has no full-length digests, so
+    org_guard.decide holds every server the record covers as "not checked yet" (`last2` absent)
+    until this build scans. Without a full-length record the older check allows as before, and
+    nothing is said (the list line says it is on the older check)."""
+    if not path:
+        return None
+    return (f"An older mcpgawk on this machine wrote the guard file ({path}), so calls to servers "
+            f"your organisation approved with the stronger check are blocked until this mcpgawk "
+            f"scans them. Update every mcpgawk installed on this machine, then run `mcpgawk scan`.")
+
+
 def older_writer_words(path: str | None) -> str | None:
     """Spec case 17 (PROPOSED, final review round 3): an older mcpgawk on this machine wrote the
     guard file, so its servers are held. None when this build wrote it. The guard file does not
@@ -603,7 +645,8 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            managed_unreadable: list | None = None,
            weak_total: int = 0, older_writer: str | None = None,
            weak_names: list | None = None, unprotected_names: list | None = None,
-           strong_list_gone: bool = False) -> str:
+           strong_list_gone: bool = False, org_managed: bool = False,
+           org_list: dict | None = None) -> str:
     """The whole picture, ordered by what the reader must act on.
 
     `behaviour_tools is None` means "no profile" — distinct from 0, which would mean a profile that
@@ -768,9 +811,21 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
         # No warning mark: the proxy sandbox is the default, working as designed (FOUNDER
         # 2026-09-16). What it does not contain is still said.
         out.append(f"      {behavioural_note}")
-    for said in (weak_words(weak_total), unprotected_words(unprotected_names or []),
-                 older_writer_words(older_writer),
-                 STRONG_LIST_MISSING if strong_list_gone else None):
+    if org_managed:
+        # AN ORGANISATION MACHINE (demo fix batch, 15 Dec 2026): its own approvals decide no call
+        # (guard_hook._decide_org), so their older-check remedy is not offered (W9: `approve
+        # --stronger` refuses here), and the older-writer hold never applies after the list's
+        # allow (W3). What is said instead is the list that decides, and its check (W10).
+        org_said = [org_list_words(org_list["version"], strong=bool(org_list.get("strong")))
+                    if org_list and not (strong_list_gone and not org_list.get("strong")) else None,
+                    org_older_writer_words(older_writer)
+                    if org_list and org_list.get("strong") else None,
+                    STRONG_LIST_MISSING if strong_list_gone else None]
+    else:
+        org_said = [weak_words(weak_total), unprotected_words(unprotected_names or []),
+                    older_writer_words(older_writer),
+                    STRONG_LIST_MISSING if strong_list_gone else None]
+    for said in org_said:
         if said:
             out.append(f"      {said}")
     if muted_total:
@@ -1175,8 +1230,13 @@ def collect() -> dict:
         older_writer = history.guard_file_from_an_older_build()
     except Exception:                              # noqa: BLE001 - a missing extra line, not a verdict
         weak_total, older_writer, weak_names, unprotected_names = 0, None, [], []
+    try:
+        org_managed = history.org_managed()
+    except Exception:                              # noqa: BLE001 - a missing line, not a verdict
+        org_managed = False
     return dict(weak_total=weak_total, older_writer=older_writer,
                 strong_list_gone=strong_list_missing(),
+                org_managed=org_managed, org_list=org_list_state() if org_managed else None,
                 weak_names=weak_names, unprotected_names=unprotected_names,
                 hook_health=hook_health, hook_problems=hook_problems, guard_path=guard_path,
                 managed_hook=managed_hook, managed_hooks=managed_hooks,
