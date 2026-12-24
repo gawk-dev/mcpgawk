@@ -45,6 +45,12 @@ class AgentAdapter:
     parse: Callable[[dict], tuple[str | None, dict]]
     #: Builds this agent's own "deny" response from our reason string.
     deny: Callable[[str], dict]
+    #: The agent's own command, where a person can have it installed before its configuration
+    #: folder exists. Claude Code creates ~/.claude on its first run, not when it is installed, so
+    #: a bare `mcpgawk` typed before that first run found no agent and installed no hook
+    #: (MEASURED 2026-12-23, bare container, Claude Code 2.1.357). Claude Code only so far: it is
+    #: the one agent this was measured on.
+    binary: str | None = None
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -202,7 +208,7 @@ ADAPTERS: dict[str, AgentAdapter] = {
     "claude-code": AgentAdapter(
         key="claude-code", label="Claude Code",
         config=_home() / ".claude" / "settings.json",
-        fmt="claude", parse=_parse_claude, deny=_deny_claude),
+        fmt="claude", parse=_parse_claude, deny=_deny_claude, binary="claude"),
     "cursor": AgentAdapter(
         key="cursor", label="Cursor",
         config=_home() / ".cursor" / "hooks.json",
@@ -231,6 +237,33 @@ ADAPTERS: dict[str, AgentAdapter] = {
         config=_home() / ".codeium" / "windsurf" / "hooks.json",
         fmt="windsurf", parse=_parse_windsurf, deny=_deny_windsurf),
 }
+
+def installed_here(adapter: AgentAdapter) -> bool:
+    """Is this agent on this machine, for the purpose of giving it a hook because a PERSON asked
+    (bare `mcpgawk`)? Yes when its configuration folder exists, or when its command is on the PATH
+    and it has simply not been run yet. The second case writes the folder before the agent does;
+    `mcpgawk guard install` has always done the same.
+
+    NOT used by the paths that only report or put a hook back (hook_watch, org_report, org_ticks,
+    guard uninstall): after the front door has run the folder exists, and before it there is no
+    hook to report, remove or put back."""
+    try:
+        if adapter.config.parent.is_dir():
+            return True
+    except OSError:
+        pass
+    return bool(adapter.binary) and _on_path(adapter.binary)
+
+
+def _on_path(command: str) -> bool:
+    """Its own function so the test suite can answer for the machine (tests/public_conftest.py):
+    a test must not pass or fail by whether the developer has Claude Code installed."""
+    import shutil
+    try:
+        return shutil.which(command) is not None
+    except Exception:                              # noqa: BLE001 - a broken PATH is "not found"
+        return False
+
 
 #: Agents with MCP support but NO documented pre-execution interception point. Listed so `status`
 #: can say why they are uncovered instead of leaving a silent hole: VS Code exposes no API that can

@@ -105,7 +105,9 @@ def test_a_symlink_is_untrusted(folder, tmp_path):
 
 @pytest.mark.parametrize("doc, why", [
     ("{ not json", "not a readable"),
-    (_doc(v=2), "newer"),
+    # Phase 1, item 1c (docs/spec-plane-phase1-2026-12-24.md, decision D5, case V7): `v` 2 is now read
+    # (it is the lever that makes clients older than that change hold); 3 is the unknown version.
+    (_doc(v=3), "newer"),
     (_doc(keys=[]), "no approver keys"),
     (_doc(keys=[{"id": "k", "public_key": base64.b64encode(b"x" * 16).decode(), "not_before": "2026-01-01T00:00:00Z"}]), "32 bytes"),
     (_doc(keys=[{"id": "k", "public_key": "!!!", "not_before": "2026-01-01T00:00:00Z"}]), "public key"),

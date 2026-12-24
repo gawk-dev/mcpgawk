@@ -25,45 +25,13 @@ from .label import build_label
 # truth. Otherwise metadata is. Installed users pay one `is_file()` check and nothing else.
 
 
-def _source_tree_version() -> str | None:
-    """`[project] version` from a pyproject.toml above this package, or None if there isn't one."""
-    from pathlib import Path
-    here = Path(__file__).resolve().parent
-    for root in (here.parent.parent, here.parent):      # src/mcpgawk/.. -> src/.. and src/..
-        pp = root / "pyproject.toml"
-        if not pp.is_file():
-            continue
-        try:
-            raw = pp.read_text(encoding="utf-8")
-        except OSError:
-            return None
-        try:
-            import tomllib                              # 3.11+; regex fallback keeps 3.10 working
-            return str(tomllib.loads(raw)["project"]["version"])
-        except Exception:                               # noqa: BLE001 — never fail an import
-            import re
-            m = re.search(r'^\s*version\s*=\s*["\']([^"\']+)["\']', raw, re.M)
-            return m.group(1) if m else None
-    return None
+from . import _version  # noqa: E402 - the one resolver, shared with the guard hook (it loads the file by path)
+
+_source_tree_version = _version.source_tree_version
 
 
 def _resolve_version() -> str:
-    # Imported INSIDE, not at module scope. The names used to be module-level and `del`d right
-    # after the first call, so a second call raised NameError — a resolver that works once and is
-    # broken forever after. Found by its own test, which is the only thing that ever calls it twice.
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as _pkg_version
-    try:
-        meta: str | None = _pkg_version("mcpgawk")
-    except PackageNotFoundError:                        # raw source tree, no install at all
-        meta = None
-    try:
-        src = _source_tree_version()
-    except Exception:                                   # noqa: BLE001 — a version must never raise
-        src = None
-    if src:
-        return src
-    return meta or "0+unknown"
+    return _version.resolve(lambda: _source_tree_version())
 
 
 __version__ = _resolve_version()

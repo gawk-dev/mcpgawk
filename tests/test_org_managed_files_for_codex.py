@@ -226,3 +226,15 @@ def test_the_bare_run_still_adds_a_codex_hook_where_none_is_managed(machine, tmp
     out = _bare_run(tmp_path, monkeypatch, capsys)
     assert guard.MANAGED_COVERS_CODEX not in out, out
     assert guard.MARKER in codex.config.read_text(encoding="utf-8")
+
+
+def test_m2_codex_gains_no_setting_and_says_no_minimum_version_setting_is_known(machine, capsys):
+    """Phase 1, item 1d (docs/spec-plane-phase1-2026-12-24.md, case M2, words S27): nothing is
+    invented for Codex; the notes say so."""
+    code, out, err = _printed(capsys, "--print", "--agent", "codex")
+    assert code == 0
+    doc = tomllib.loads(out)
+    assert sorted(doc) == ["features", "hooks"], "no new TOML key"
+    assert ("mcpgawk knows of no Codex setting that requires a minimum Codex version; keep Codex at "
+            "0.173.0 or later with your device management.") in err
+    assert "An older Codex ignores onFailure: a hook that times out lets the call run." in err

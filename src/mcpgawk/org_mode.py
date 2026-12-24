@@ -74,6 +74,55 @@ def _hold(code: str, server: str, tool: str, why: str) -> OrgCall:
     return OrgCall(False, code, f"mcpgawk is blocking {server}.{tool}: {why}")
 
 
+# ── the organisation's minimum mcpgawk version (phase 1, item 1c) ─────────────────────────────────
+#: docs/spec-plane-phase1-2026-12-24.md, S18 and S19. Wording approved 24 Dec 2026 (the founder's "continue", plan D28).
+BELOW_MIN_VERSION_WORDS = (
+    "your organisation requires mcpgawk {floor} or later, and this machine has {version}. Every MCP "
+    "call is blocked until mcpgawk is updated. Ask your IT team, or run the update your organisation "
+    "uses.")
+UNKNOWN_VERSION_WORDS = (
+    "your organisation requires mcpgawk {floor} or later, and this install cannot tell its own "
+    "version. Ask your IT team to reinstall mcpgawk.")
+
+
+def _own_version_text() -> str | None:
+    """This install's version, from the ONE resolver the package uses for `mcpgawk.__version__`
+    (`_version.py`, loaded by path here: the hook never imports the package), so the hook compares
+    the very string this machine's report sends the plane. Never from the environment
+    (non-negotiable 8). The resolver reads the installed package's metadata, or, in a source tree,
+    the pyproject.toml above the package: both sit where the hook's own code sits, so whoever could
+    change them could change the hook. Its "0+unknown", and any error, cannot be told: held (D7).
+    Called only when the anchor carries a floor, so a personal machine and an organisation without
+    one pay nothing."""
+    return _sibling("_version").resolve()
+
+
+def _three(text: Any) -> tuple[int, int, int] | None:
+    """(major, minor, patch) for exactly `N.N.N`, optionally followed by a `+local` tag. Anything
+    else (a source tree's "0+unknown", a pre-release, a dev build) is None: it cannot be told."""
+    import re
+    m = (re.fullmatch(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(\+[A-Za-z0-9.]+)?", text)
+         if isinstance(text, str) else None)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def _below_floor(floor: str, server: str, tool: str) -> OrgCall | None:
+    """The hold when this install is below the anchor's floor or cannot tell its own version
+    (decision D7: hold); None when it is at or above it."""
+    want = _three(floor)
+    try:
+        text = _own_version_text()
+    except Exception:                               # noqa: BLE001 - no metadata: cannot be told
+        text = None
+    mine = _three(text)
+    if want is None or mine is None:
+        return _hold("below-min-version", server, tool, UNKNOWN_VERSION_WORDS.format(floor=floor))
+    if mine < want:
+        return _hold("below-min-version", server, tool,
+                     BELOW_MIN_VERSION_WORDS.format(floor=floor, version=text))
+    return None
+
+
 def catalogue_path(store_path: Path) -> Path:
     return Path(store_path).with_name(ORG_CATALOGUE_FILE)
 
@@ -141,6 +190,11 @@ def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str
         return _hold("anchor-untrusted", server, tool,
                      f"this laptop's organisation set-up cannot be trusted ({anchor.why or anchor.status}). "
                      f"Ask your IT team to reinstall it.")
+    if anchor.min_version is not None:
+        # Before the list is read: below the floor nothing this install would decide is trusted.
+        low = _below_floor(anchor.min_version, server, tool)
+        if low is not None:
+            return low
     try:
         # `read`: the guard hook's agent-writable-file reader (regular files only, never blocking);
         # anything it refuses raises past this function, and the hook holds the call.

@@ -108,3 +108,35 @@ def test_install_still_writes_where_no_managed_hook_covers(system_dir):
     said = guard.install_for(CLAUDE)
     assert guard.MANAGED_COVERS not in said, said
     assert guard.MARKER in CLAUDE.config.read_text(encoding="utf-8")
+
+
+# ── phase 1, item 1d (docs/spec-plane-phase1-2026-12-24.md): Claude Code's own minimum version ─────
+# Decision D8 after the vendor re-read of 24 Dec 2026 (code.claude.com/docs/en/managed-settings.md,
+# "the later file's value replaces the earlier one" for a single value): our drop-in could LOWER a
+# higher minimum the organisation set in managed-settings.json or an earlier drop-in, so the key is
+# printed as an instruction and never written into the file.
+def test_m1_the_minimum_version_is_an_instruction_and_never_a_key_in_the_file(system_dir, capsys):
+    code, out, err = _printed(capsys, "--print")
+    assert code == 0
+    doc = json.loads(out)
+    assert list(doc) == ["hooks"], "one top-level key: nothing here can lower a minimum set elsewhere"
+    assert "requiredMinimumVersion" not in out
+    (group,) = doc["hooks"]["PreToolUse"]                   # the hook group is unchanged
+    assert group["matcher"] == guard.CLAUDE_MATCHER and len(group["hooks"]) == 1
+    assert org_managed.CLAUDE_ONFAILURE_MIN == "2.1.295"
+    assert "If the hook cannot run, Claude Code 2.1.295 or later blocks the call." in err
+    assert org_managed.CLAUDE_MIN_VERSION_WORDS.format(min=org_managed.CLAUDE_ONFAILURE_MIN) in err
+    assert '"requiredMinimumVersion": "2.1.295"' in err, "the exact key and value, as the vendor names it"
+    # Review fix 5: the setting itself needs Claude Code 2.1.163 (vendor page, read 24 Dec 2026), so
+    # the words must not imply it reaches every laptop.
+    assert "A Claude Code older than 2.1.163 ignores this setting." in err
+    assert "This file also sets" not in err, "the file sets nothing: the spec's S25 tail would be false"
+
+
+def test_m6_the_readers_of_a_placed_file_ignore_any_other_top_level_key(system_dir):
+    """An administrator who adds the minimum to the placed file by hand breaks nothing we read."""
+    doc = org_managed.document()
+    _place(system_dir, {"requiredMinimumVersion": "2.1.300", **doc})
+    (entry,) = doc["hooks"]["PreToolUse"][0]["hooks"]
+    assert guard._entry_command(entry) in managed_policy.our_hook_commands()
+    assert guard.managed_hook_covers_claude()

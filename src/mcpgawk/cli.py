@@ -698,7 +698,7 @@ def build_parser() -> argparse.ArgumentParser:
             print(f"mcpgawk {_installed_version()}")
             try:
                 from .staleness import currency_line
-                print(f"  {currency_line()}")
+                print(f"  {currency_line(live=True)}")
             except Exception:                      # noqa: BLE001 — never fail the one command
                 pass                               # that people run when something is wrong
             parser_.exit()
@@ -1093,6 +1093,10 @@ def build_parser() -> argparse.ArgumentParser:
     og.add_argument("--renew", dest="org_renew", action="store_true",
                     help="with sign: re-sign the current list as the next version even when nothing "
                          "new is approved (lists expire)")
+    og.add_argument("--withdraw", dest="org_withdraw", metavar="SERVER", action="append", default=None,
+                    # Wording approved 24 Dec 2026 (the founder's "continue", plan D28) (phase 1, item 1b)
+                    help="with sign: withdraw the organisation's approval of this server (give it "
+                         "once per server). Nothing new is approved in the same run")
     og.add_argument("--anchor", dest="org_anchor", metavar="FILE",
                     # APPROVED wording (FOUNDER 8 Dec 2026)
                     help="with sign or inventory: the organisation's anchor document, to check a "
@@ -3149,7 +3153,7 @@ def _protect() -> int:
         from . import agents as agent_mod
         from .hook_watch import install_and_record
         for adapter in agent_mod.ADAPTERS.values():
-            if not adapter.config.parent.is_dir():
+            if not agent_mod.installed_here(adapter):
                 continue                            # that agent is not on this machine
             try:
                 # Recorded as protected by a person, so a hook removed later is put back
@@ -3430,9 +3434,13 @@ def _org_approver(args) -> int:
                     print(line)
             return 0
         out = oa.sign(args.org_plane, path, signer, key_id, ask=al.ask, say=print,
-                      renew=args.org_renew, anchor_doc=anchor_doc)
+                      renew=args.org_renew, anchor_doc=anchor_doc,
+                      withdraw=getattr(args, "org_withdraw", None))
         oa.remember_plane(path, args.org_plane)
-        if out["signed"] or (args.org_renew and out.get("expires_at") and out["version"]):
+        if out.get("withdrawn"):
+            names = ", ".join(out["withdrawn"])
+            print("\n" + oa.WITHDRAWN.format(names=names, n=out["version"]))
+        elif out["signed"] or (args.org_renew and out.get("expires_at") and out["version"]):
             print("\n" + signed_list_line(out))
         else:
             until = f" It is valid until {out['expires_at']}; `--renew` re-signs it." \

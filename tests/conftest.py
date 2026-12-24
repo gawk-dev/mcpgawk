@@ -279,6 +279,11 @@ def _repoint_import_time_paths(mp: pytest.MonkeyPatch, home: Path) -> None:
     rel = _relative_to_real_home(guard.CLAUDE_USER_SETTINGS)
     if rel is not None:
         mp.setattr(guard, "CLAUDE_USER_SETTINGS", home / rel)
+    # Same class, 2026-12-23: the front door also counts an agent as present when its command is
+    # on the PATH (agents.installed_here). On a developer's Mac `claude` is; on CI it is not. So
+    # the suite answers "no" for the machine, and a test that means "installed, never run" says so.
+    if hasattr(agents, "_on_path"):
+        mp.setattr(agents, "_on_path", lambda command: False)
     # W7, MEASURED 2026-11-27: every public-suite run appended two rows (server "mailer", session
     # "s") to the developer's REAL ~/.mcpgawk/calls.jsonl. The hook cannot import the package, so
     # it fixes its store and profile from Path.home() at IMPORT, before any test moves HOME, and

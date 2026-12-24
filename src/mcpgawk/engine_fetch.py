@@ -181,6 +181,21 @@ def looks_truncated(key: str) -> bool:
     return key.startswith("gawk-beta.") and not _BETA_SHAPE.match(key)
 
 
+def _held_open() -> str:
+    """What else runs from this install, as words; "" when nothing does or it cannot be told
+    (only Windows can tell, and only Windows locks a running install). Only for a uv tool install:
+    that is the reinstall measured to fail half-way (2026-12-15); pip and pipx are not measured,
+    and an unmeasured refusal would turn away a trial user who has an agent open."""
+    try:
+        if not (Path(sys.prefix) / "uv-receipt.toml").exists():
+            return ""
+        from . import install_holders
+        found = install_holders.holders()
+        return install_holders.said(found) if found else ""
+    except Exception:                              # noqa: BLE001 — a check must never cost a login
+        return ""
+
+
 def login_with_fetch(key: str) -> int:
     """Fetch → verify → install here → re-exec `mcpgawk login KEY` from the new binary."""
     if looks_truncated(key):
@@ -188,6 +203,15 @@ def login_with_fetch(key: str) -> int:
               "one does not — it was cut short in the paste. Run it again with the whole key, in single "
               "quotes:  mcpgawk login 'gawk-beta.…'", file=sys.stderr)
         return EXIT_NOT_ELIGIBLE
+    held = _held_open()
+    if held:
+        # W17: this command reinstalls mcpgawk where it lives. On Windows a copy still running from
+        # that folder makes the reinstall fail half-way (measured 2026-12-15 with uv), so stop
+        # before anything is fetched or removed. Words: FOUNDER yes, 23 Dec 2026.
+        print(f"mcpgawk login: close these first, then run this again: {held}. While a copy "
+              "of mcpgawk runs, replacing it fails half-way and leaves every MCP call blocked. "
+              "Nothing changed on this machine.", file=sys.stderr)
+        return EXIT_INCOMPLETE
     print("Fetching the paid engine with your key (pre-built, checksum-verified) …", flush=True)
     try:
         status, body = _post(ENDPOINT, json.loads(request_body(key)))

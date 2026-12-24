@@ -12,7 +12,7 @@ hooks.md, read 7 Dec 2026):
     every file are combined;
   * a hook in managed settings is not turned off by `disableAllHooks` in user, project or local
     settings, only by `disableAllHooks` in managed settings;
-  * `onFailure: "block"` (Claude Code 2.1.295 and later) refuses the call when the hook fails or
+  * `onFailure: "block"` (Claude Code 2.1.295 and later, CLAUDE_ONFAILURE_MIN) refuses the call when the hook fails or
     times out; older versions ignore it, so the launcher's `|| exit 2` is the floor (guard._join).
 
 The entry is guard.build_entry's, the same one every writer uses (W37), built in ORGANISATION mode
@@ -34,6 +34,32 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+
+#: The first Claude Code whose `onFailure: "block"` makes a failing hook refuse the call (the module
+#: docstring's third bullet). Phase 1, item 1d (docs/spec-plane-phase1-2026-12-24.md).
+CLAUDE_ONFAILURE_MIN = "2.1.295"
+
+#: Phase 1, item 1d, decision D8. Wording approved 24 Dec 2026 (the founder's "continue", plan D28); NOT the spec's S25 tail.
+#: Vendor pages re-read 24 Dec 2026 (code.claude.com/docs/en/managed-settings.md and
+#: settings-reference#requiredminimumversion): the managed key is `requiredMinimumVersion`, a string
+#: such as "2.1.150"; below it Claude Code exits at startup (the key itself needs 2.1.163 or later, and
+#: a value that is not a version is dropped, not enforced); and across managed-settings.json and
+#: managed-settings.d "the later file's value replaces the earlier one" for a single value. Nothing
+#: takes the highest. So a `50-` drop-in carrying the key could LOWER a higher minimum the
+#: organisation set in managed-settings.json or an earlier drop-in, and by D8 the key is printed as
+#: an instruction and never written into the file. S25's tail ("This file also sets ...") would be
+#: false on this branch, so it is not printed.
+CLAUDE_MIN_VERSION_WORDS = (
+    "To keep Claude Code at a version where that holds, set \"requiredMinimumVersion\": \"{min}\" in "
+    "your organisation's own managed-settings.json. A Claude Code older than 2.1.163 ignores this "
+    "setting. This file does not set it: Claude Code lets a "
+    "later managed file replace an earlier one's value, so this file could lower a higher minimum "
+    "you already set.")
+
+#: Phase 1, item 1d, S27. Wording approved 24 Dec 2026 (the founder's "continue", plan D28).
+CODEX_NO_MIN_VERSION_WORDS = (
+    "mcpgawk knows of no Codex setting that requires a minimum Codex version; keep Codex at "
+    "{min} or later with your device management.")
 
 #: Read after any managed-settings.json and earlier-named drop-ins; a later file wins only on a
 #: single value, and the hook list is combined, so the name does not decide whether it runs.
@@ -213,6 +239,7 @@ def codex_notes() -> str:
         "mcpgawk's, and still run the managed ones.",
         f"If the hook cannot run, Codex {CODEX_ONFAILURE_MIN} or later blocks the call "
         "(onFailure). An older Codex ignores onFailure: a hook that times out lets the call run.",
+        CODEX_NO_MIN_VERSION_WORDS.format(min=CODEX_ONFAILURE_MIN),
         "The lines name this install's Python and hook script, which every account on this "
         "machine can run: keep mcpgawk installed where it is. If an account cannot run them, its "
         "MCP calls are blocked.",
@@ -227,7 +254,8 @@ def notes(path: Path | None = None) -> str:
         f"Place this file at {where} (an administrator does this; it needs admin rights).",
         "Claude Code then runs mcpgawk's guard hook on every MCP call on this machine, and a "
         "user's own settings cannot turn it off.",
-        "If the hook cannot run, Claude Code 2.1.295 or later blocks the call.",
+        f"If the hook cannot run, Claude Code {CLAUDE_ONFAILURE_MIN} or later blocks the call.",
+        CLAUDE_MIN_VERSION_WORDS.format(min=CLAUDE_ONFAILURE_MIN),
         "The file names this install's Python and hook script, which every account on this "
         "machine can run: keep mcpgawk installed where it is. If an account cannot run them, its "
         "MCP calls are blocked.",

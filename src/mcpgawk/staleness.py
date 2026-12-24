@@ -137,7 +137,7 @@ def _fetch_within_deadline(fetch) -> str | None:
     return None if t.is_alive() else box[0]
 
 
-def currency_line(fetch=supplychain._get_json) -> str:
+def currency_line(fetch=supplychain._get_json, live: bool = False) -> str:
     """The one line `--version` prints UNDER the version: is this build current, or not, or unknown.
 
     `advisory()` deliberately stays silent on "up to date", "disabled" and "could not tell" — right
@@ -183,7 +183,7 @@ def currency_line(fetch=supplychain._get_json) -> str:
     if newest > have:
         return (f"OUT OF DATE — {latest} is newer. Upgrade: "
                 f"uv tool install --force mcpgawk   (or: pip install --upgrade mcpgawk)"
-                + _windows_upgrade_note())
+                + _windows_upgrade_note(live))
     if "+" in installed:
         # A local test build (`0.1.94+win1`): "up to date" against the release it was built from
         # would claim it IS that release (laptop, 2026-11-22).
@@ -191,14 +191,47 @@ def currency_line(fetch=supplychain._get_json) -> str:
     return "up to date" + stale_note
 
 
-def _windows_upgrade_note() -> str:
+#: W17 words. FOUNDER "yes approve all with the later end date change" (23 Dec 2026). (The W38 sentence they replace
+#: named only "the panel and any other window", and an agent session is not a window a person
+#: thinks of as running mcpgawk).
+UPGRADE_HALF_WAY = (" While a copy runs, the upgrade fails half-way and leaves mcpgawk removed "
+                    "and every MCP call blocked.")
+UPGRADE_CLOSE_THESE = " On Windows, close these first: {who}." + UPGRADE_HALF_WAY
+UPGRADE_NONE_RUNNING = (" On Windows, no other copy of mcpgawk is running right now. Keep agent "
+                        "sessions (Claude Code, Codex and the like) closed until the upgrade "
+                        "finishes.")
+UPGRADE_CANNOT_TELL = (" On Windows, close every agent session (Claude Code, Codex and the like), "
+                       "the mcpgawk panel and any other window running mcpgawk first."
+                       + UPGRADE_HALF_WAY)
+
+
+def _windows_upgrade_note(live: bool = False) -> str:
     """W38, Windows laptop 2026-11-22: a running mcpgawk (the panel, `mcpgawk mcp`) locks its own
     folder on Windows, and `uv tool install --force` then fails half-way and leaves mcpgawk removed,
-    with the hook blocking every MCP call. Say so before the person upgrades."""
+    with the hook blocking every MCP call. Say so before the person upgrades.
+
+    W17, 2026-12-15: the copy that did it was a `mcpgawk wrap` under a Claude Code session opened
+    the day before. So the line names what is running from this install when that can be read
+    (install_holders), and names agent sessions when it cannot.
+
+    `live` is only for a person asking at a terminal (`mcpgawk --version`). The saved report and
+    the line that rides on every run (hook and wrap included) get the standing sentence: a list of
+    what was running at one moment is wrong in a file read later, and reading every process is not
+    a cost to put on each call."""
     if sys.platform != "win32":
         return ""
-    return (" On Windows, close the mcpgawk panel and any other window running mcpgawk first: "
-            "a running copy locks its own files and the upgrade fails half-way.")
+    if not live:
+        return UPGRADE_CANNOT_TELL
+    try:
+        from . import install_holders
+        found = install_holders.holders()
+        if found is None:
+            return UPGRADE_CANNOT_TELL
+        if not found:
+            return UPGRADE_NONE_RUNNING
+        return UPGRADE_CLOSE_THESE.format(who=install_holders.said(found))
+    except Exception:                              # noqa: BLE001 — an advisory must never fail
+        return UPGRADE_CANNOT_TELL
 
 
 def advisory(fetch=supplychain._get_json) -> str | None:

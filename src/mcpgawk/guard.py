@@ -125,7 +125,7 @@ def hook_command(python: str | None = None) -> str:
 #         (crash, timeout, non-zero exit code, no output) block the action"; default false):
 #         false on personal, true on locked, organisation and undecidable machines.
 #       - Claude Code `onFailure` (docs at code.claude.com/docs/en/hooks: "continue" or "block",
-#         "Requires Claude Code v2.1.295 or later"): "continue" on personal, written explicitly
+#         "Requires Claude Code v2.1.295 or later", org_managed.CLAUDE_ONFAILURE_MIN): "continue" on personal, written explicitly
 #         because on Windows without Git Bash an unset onFailure BLOCKS a failed PreToolUse hook;
 #         "block" everywhere else.
 #       - Codex: the hooks page (learn.chatgpt.com/docs/hooks, read 2026-11-23 and 2026-12-07)
@@ -225,7 +225,7 @@ def _join(argv: list[str], windows: bool | None = None, *, legacy: bool = False)
     (`_fallback`) turns the shell's 126/127 (and a crash's 1) into the deny every agent reads, and
     leaves 0 and 2 as they are; for 126/127 it prints `_CANNOT_START` first.
     For EVERY agent, Claude Code and Cursor included: their own knob (onFailure / failClosed) stays,
-    but a Claude Code older than 2.1.295 ignores onFailure, so the exit code is the floor. POSIX
+    but a Claude Code older than 2.1.295 (org_managed.CLAUDE_ONFAILURE_MIN) ignores onFailure, so the exit code is the floor. POSIX
     shells only: Windows PowerShell 5.1 has no `||`, so it is not written there."""
     interpreter, e_flag, s_flag, c_flag, boot, script, fmt_flag, fmt, code, msg = argv
     win = _on_windows() if windows is None else windows

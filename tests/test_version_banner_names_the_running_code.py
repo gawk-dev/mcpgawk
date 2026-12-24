@@ -32,6 +32,11 @@ def test_a_source_tree_reports_its_own_pyproject_version(tmp_path):
     import mcpgawk
     src = (root / "src" / "mcpgawk" / "__init__.py")
     src.write_text(open(mcpgawk.__file__, encoding="utf-8").read(), encoding="utf-8")
+    # The resolver lives in `_version.py` since 24 Dec 2026 (one resolver for the package and the
+    # guard hook, which loads that file by path), so the copied tree carries it too.
+    from pathlib import Path
+    (root / "src" / "mcpgawk" / "_version.py").write_text(
+        Path(mcpgawk.__file__).with_name("_version.py").read_text(encoding="utf-8"), encoding="utf-8")
     for mod in ("probe", "measure", "label"):        # the __init__ imports these eagerly
         (root / "src" / "mcpgawk" / f"{mod}.py").write_text(
             "ServerSnapshot=probe_stdio=probe_http=probe_sse=probe_url=None\n"

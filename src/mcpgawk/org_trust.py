@@ -55,6 +55,17 @@ approval_lock = _sibling("approval_lock")
 
 ORG_ANCHOR_FILE = "org-anchor.json"
 ORG_ANCHOR_VERSION = 1
+#: Phase 1, item 1c (docs/spec-plane-phase1-2026-12-24.md, decision D5, 24 Dec 2026): `v` 2 is the
+#: same document, read the same way. It exists so an administrator can make every client OLDER than
+#: this change find the anchor untrusted and hold every call ("written for a newer or unknown
+#: version of mcpgawk; update mcpgawk"): those clients read named keys only and so ignore
+#: `min_version`. The guide's example stays `v` 1.
+ORG_ANCHOR_VERSIONS = (1, 2)
+#: `min_version`: exactly three numbers.
+_MIN_VERSION = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\Z")   # \Z, not $: no trailing newline
+#: S20 (wording approved 24 Dec 2026 (the founder's "continue", plan D28)): the reason an anchor with an unreadable floor is
+#: untrusted.
+BAD_MIN_VERSION = "its minimum version is not a version number like 0.1.108"
 _KEY_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _GROUP = re.compile(r"^(\*|[A-Za-z0-9._-]{1,64}(/[A-Za-z0-9._-]{1,64}){0,7})$")
 #: The plane address (FOUNDER 2026-11-24 "https; http on loopback"): https to any host, or plain http
@@ -85,6 +96,9 @@ class OrgAnchor:
     keys: tuple[ApproverKey, ...] = ()
     group: str = "*"
     member: str | None = None
+    #: The lowest mcpgawk version the organisation lets a laptop run ("0.1.108"), or None: no floor.
+    #: The guard hook holds every MCP call below it (org_mode.decide_call).
+    min_version: str | None = None
     #: The identity provider approvers sign in through (`mcpgawk org login`), when device management
     #: names one: {"issuer", "client_id"}, or {"problem": why} for a block that cannot be read.
     #: Never read by the guard hook: no laptop needs the identity provider to enforce (oidc spec N3).
@@ -144,7 +158,8 @@ class _Bad(ValueError):
 def _parse(doc: Any) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise _Bad("it is not a readable organisation anchor")
-    if doc.get("v") != ORG_ANCHOR_VERSION:
+    v = doc.get("v")
+    if isinstance(v, bool) or not isinstance(v, int) or v not in ORG_ANCHOR_VERSIONS:
         raise _Bad("it was written for a newer or unknown version of mcpgawk; update mcpgawk")
     org = doc.get("organisation")
     if not isinstance(org, str) or not org.strip() or len(org) > 120:
@@ -189,9 +204,17 @@ def _parse(doc: Any) -> dict[str, Any]:
     member = member.strip() if isinstance(member, str) and member.strip() else None
     if member is not None and (len(member) > 200 or _CONTROL.search(member)):
         member = None
+    # The floor (phase 1, item 1c). Absent: no floor. Present and unreadable: the anchor is NOT
+    # trusted. A label that cannot be read is ignored because a label never decides a block; a floor
+    # does, so an unreadable one must never silently mean "no floor".
+    floor = None
+    if "min_version" in doc:
+        floor = doc["min_version"]
+        if not isinstance(floor, str) or not _MIN_VERSION.fullmatch(floor):
+            raise _Bad(BAD_MIN_VERSION)
     return {"organisation": org.strip(), "name": name, "plane": plane.rstrip("/"),
             "enrolment_key": enrol, "keys": tuple(keys), "group": group, "member": member,
-            "oidc": _oidc_block(doc.get("oidc"))}
+            "min_version": floor, "oidc": _oidc_block(doc.get("oidc"))}
 
 
 def _oidc_block(raw: Any) -> dict[str, str] | None:

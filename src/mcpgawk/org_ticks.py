@@ -330,14 +330,17 @@ def _day(iso: str) -> str:
 #: FOUNDER "yes" 8 Dec 2026 (lapse words): said under the existing
 #: "agreement is past its renewal date" line when the last reply said `expired` and a list is here.
 #: FOUNDER "yes" 8 Dec 2026 (re-sign words); "extend it unchanged" replaced on FOUNDER decision 5
-#: (13 Dec 2026): a renewal may leave servers out. The exact words await the founder's yes (W104).
+#: (13 Dec 2026): a renewal may leave servers out. Exact words (W104):
+#: FOUNDER "yes approve all with the later end date change" (23 Dec 2026); "for longer" became "with a later end date".
 LAPSED_KEEPS_THE_LIST = ("Until your organisation renews, no new approved list can be signed; "
                          "this machine keeps using the one it has, and an approver can sign it "
-                         "again for longer, with no new approvals: `mcpgawk org sign --renew`.")
+                         "again with a later end date, with no new approvals: "
+                         "`mcpgawk org sign --renew`.")
 #: The same, when the list is past its grace: nothing is "kept using" any more (decision 3's end state).
 #: FOUNDER "yes" 8 Dec 2026 (re-sign words).
 LAPSED_PAST_THE_GRACE = ("Until your organisation renews, no new approved list can be signed. An "
-                         "approver can sign the list again for longer, with no new approvals "
+                         "approver can sign the list again with a later end date, with no new "
+                         "approvals "
                          "(`mcpgawk org sign --renew`), and calls run again.")
 
 

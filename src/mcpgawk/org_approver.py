@@ -392,9 +392,16 @@ def _trusted(store_path: str, organisation: str, anchor_doc: dict[str, Any] | No
 def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
          ask: Callable[[str], str], say: Callable[[str], None],
          now: datetime | None = None, renew: bool = False,
-         anchor_doc: dict[str, Any] | None = None) -> dict[str, Any]:
+         anchor_doc: dict[str, Any] | None = None,
+         withdraw: list[str] | None = None) -> dict[str, Any]:
     """Fetch the requests, ask per request, sign the new list with this machine's own measurements,
-    upload it. Returns {"version": n, "signed": [server_id...], "skipped": [...]}."""
+    upload it. Returns {"version": n, "signed": [server_id...], "skipped": [...]}.
+
+    `withdraw` (`mcpgawk org sign --withdraw SERVER`, phase 1 item 1b): each named server's approval
+    is taken off the list, asked per server, and the rest is signed again as the next version. A
+    withdrawal run approves NOTHING: no request is read out or asked, so the list it signs only
+    removes entries, which is the one shorter list a lapsed plane takes from any current key.
+    Returns "withdrawn": the names taken off."""
     from . import history, org_guard, org_plane, org_report, org_sign
     now = now or datetime.now(timezone.utc)
     signed_out = False
@@ -453,13 +460,13 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
         # Only the identical list: nothing is asked or approved in this run, so no entry is added,
         # changed or removed. Changes are approved in a later run, once this list is current.
         # FOUNDER decision 5 (13 Dec 2026): never "unchanged"; a renewal may leave servers out.
-        # These exact words await the founder's yes (W103).
-        say("\n  The approved list is past its grace, so mcpgawk signs it again for longer, with no "
-            "new approvals. Approve changes after this, with `mcpgawk org sign`.")
+        # Exact words (W103): FOUNDER "yes approve all with the later end date change" (23 Dec 2026).
+        say("\n  The approved list is past its grace, so mcpgawk signs it again with a later end "
+            "date, with no new approvals. Approve changes after this, with `mcpgawk org sign`.")
         skipped = [str(r.get("server_id") or "") for r in got.get("requests") or []]
     done: set[str] = set()                         # ids already decided in this run
     refused: set[str] = set()                      # C7 P3: a typed confirmation refused this run
-    for r in ([] if past_grace else got.get("requests") or []):
+    for r in ([] if past_grace or withdraw else got.get("requests") or []):
         sid, want = str(r.get("server_id") or ""), str(r.get("current_surface") or "")
         if sid in done:
             # MIGRATION: machines on two releases ask for one server under its new and its old id;
@@ -551,7 +558,33 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
                 new2[("*", i)] = mine2
         signed.append(sid)
         done.update(ids)
-    if not signed and not (renew and cur is not None):
+    withdrawn: list[str] = []
+    if withdraw:
+        # Named by its id on the list, or by the name THIS machine's own scan gives it. Never by a
+        # name in a request: those are machine-reported and relayed by the plane, and a made-up row
+        # could point a known name at another entry, so the run would drop the wrong server and say
+        # it dropped the right one (NEVER TRUST THE PLANE FOR CONTENT). One server may sit under two
+        # ids (the old and the new one).
+        known = _names(store, entries, [])
+        gone: set[str] = set()
+        for want in dict.fromkeys(w.strip() for w in withdraw):
+            ids = {str(e.get("server_id")) for e in entries
+                   if want and want in (str(e.get("server_id")), known.get(str(e.get("server_id"))))}
+            if not ids:
+                # The ids come from the signed list this run already holds, so the line is true on
+                # a lapsed plane too (which refuses `org inventory`).
+                listed = sorted({f"{known[i]} ({i})" if known.get(i) else i
+                                 for i in (str(e.get("server_id")) for e in entries)})
+                raise ApproverError(WITHDRAW_UNKNOWN.format(
+                    name=want, listed=", ".join(listed) if listed else "nothing"))
+            if ask(WITHDRAW_ASK.format(name=want)).lower() in ("y", "yes"):
+                gone |= ids
+                withdrawn.append(want)
+        if not withdrawn:
+            return {"version": cur.get("version") if cur else None, "signed": [], "skipped": skipped,
+                    "expires_at": cur.get("expires_at") if cur else None, "withdrawn": []}
+        entries = [e for e in entries if str(e.get("server_id")) not in gone]
+    elif not signed and not (renew and cur is not None):
         return {"version": cur.get("version") if cur else None, "signed": [], "skipped": skipped,
                 "expires_at": cur.get("expires_at") if cur else None}
     # Third review, 13 Dec 2026 (MJ1): an entry carried forward whose approved surface, as this
@@ -572,20 +605,18 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
     try:
         put = org_plane.call(plane, "PUT", "/api/org/catalogue", signer=signer, key_id=key_id, body=doc)
     except org_plane.PlaneError as exc:
-        # A lapsed plane takes the identical list from any key (decision 6 of 8 Dec), and one that
-        # leaves out only marked servers from the key that signed the current list (lapse spec C7,
-        # FOUNDER decision 6 of 13 Dec 2026). Refused for another key, its own words would send the
-        # approver back to `--renew`, the command that was just refused, so say why and the ways
-        # through. Only a run that approves nothing new: one with new approvals is refused for
-        # those, and the plane's words say so.
-        listed = str((cur or {}).get("key_id") or "")
-        if left and not signed and exc.code == "licence-lapsed" and listed and listed != key_id:
-            raise ApproverError(LAPSED_LEFT_OUT.format(names=", ".join(left), key=listed)) from None
+        # A lapsed plane takes the identical list from any key (decision 6 of 8 Dec), and, since
+        # phase 1 item 1b (24 Dec 2026), a list that only removes entries from any current key: the
+        # refusal for a key other than the stored list's own (LAPSED_LEFT_OUT, 13 Dec) is gone.
         # Where company sign-in is connected, the plane takes a list with servers left out only from
         # a signed-in approver (oidc spec section 4, 14 Dec 2026), on the signed-out and the lapsed
         # path alike. The bare sign-in line would not say why, nor that nothing was signed.
-        if left and not signed and exc.code == "sign-in-required":
+        if left and not signed and not withdrawn and exc.code == "sign-in-required":
             raise ApproverError(SIGN_IN_LEFT_OUT.format(names=", ".join(left), plane=plane)) from None
+        if withdrawn and exc.code == "sign-in-required" and exc.detail:
+            # A withdrawal refused for want of a session: the plane's own words (S10) say why, that
+            # nothing was taken and what to run. The bare sign-in line would say none of that.
+            raise ApproverError(exc.detail) from None
         raise
     if signed_out:
         # Approved 11 Dec 2026 (FOUNDER), "unchanged" dropped on FOUNDER decision 5 (13 Dec 2026,
@@ -596,20 +627,30 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
         # Said once the plane took the list (wording-pass code finding): before, a refused list
         # read "were left out of this list" above "Nothing was signed".
         say(STRONG_UNCHECKABLE.format(n=len(left), names=", ".join(left)))
+    # The strong list goes in the same run (a withdrawal too: a new version starts with none at the
+    # plane, and without it every kept server drops to the older check on every laptop). Carried
+    # entries are signed again from the verified strong list beside the current list; no fresh scan
+    # is needed for them.
     strong = _send_strong(plane, store, doc, entries, new2, carried2, signer, key_id, now, say,
                           _names(store, entries, got.get("requests") or []))
-    return {"version": put.get("version"), "signed": signed, "skipped": skipped,
-            "expires_at": doc["catalogue"]["expires_at"], "strong": strong}
+    out = {"version": put.get("version"), "signed": signed, "skipped": skipped,
+           "expires_at": doc["catalogue"]["expires_at"], "strong": strong}
+    if withdraw:
+        out["withdrawn"] = withdrawn
+    return out
 
 
-#: PROPOSED (wording-pass code finding, 13 Dec 2026; rewritten for FOUNDER decision 6, 13 Dec 2026):
-#: a renewal that left out marked servers (STRONG_UNCHECKABLE), refused by a plane whose licence
-#: has lapsed because another key signed it: the plane takes that removal only from the key that
-#: signed the current list. Laptops keep the list they have.
-LAPSED_LEFT_OUT = ("the plane's licence has lapsed, so it takes this list, which leaves out "
-                   "{names}, only from the key that signed the current list ({key}). Nothing was "
-                   "signed, and machines keep the list they have. Ask whoever holds {key} to run "
-                   "`mcpgawk org sign --renew`, or renew the plane's licence and run it again.")
+#: Phase 1, item 1b (docs/spec-plane-phase1-2026-12-24.md, S13): LAPSED_LEFT_OUT ("the plane's
+#: licence has lapsed, so it takes this list ... only from the key that signed the current list") is
+#: removed. A lapsed plane no longer refuses a list that only removes entries for a current key.
+#:
+#: `mcpgawk org sign --withdraw SERVER`, S14-S16. Wording approved 24 Dec 2026 (the founder's "continue", plan D28).
+WITHDRAW_ASK = ("Withdraw the organisation's approval of {name}? Every machine will block it from its "
+                "next report. [y/N] ")
+WITHDRAWN = ("Withdrawn: {names}. List version {n} signed; nothing new was approved. Machines block "
+             "{names} from their next report.")
+WITHDRAW_UNKNOWN = ("{name} is not on the approved list. Nothing was signed. The list holds: "
+                    "{listed}.")
 #: PROPOSED (14 Dec 2026, awaiting approval; wording list W113): a renewal that left out marked
 #: servers (STRONG_UNCHECKABLE), refused because company sign-in is connected and this approver is
 #: not signed in. Laptops keep the list they have.
