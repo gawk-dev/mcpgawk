@@ -211,6 +211,10 @@ def _configured_as(url: str, args) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+#: {settings name: history.launch_digest of its row as configured} for the scan now running.
+_CONFIGURED_LAUNCH: dict[str, str | None] = {}
+
+
 async def _run(args) -> tuple[list[ServerSnapshot], dict[str, dict], list[tuple[str, dict]]]:
     """Returns snapshots, the raw entry (command/args/headers) each came from, and the targets we
     deliberately did NOT scan (consent withheld). The entries feed the opt-in supply-chain/
@@ -410,6 +414,11 @@ async def _run(args) -> tuple[list[ServerSnapshot], dict[str, dict], list[tuple[
     # succeeded, the token worked when passed by hand with --header, and the scan refused anyway.
     # Attaching it here is not new consent: the browser sign-in WAS the consent, and a scan only
     # lists what the server exposes.
+    # The digest a scan keeps is of each row AS CONFIGURED, taken before a stored sign-in is
+    # attached: that is the row the 15-minute job reads and compares (plane phase 2, item B;
+    # review 25 Dec 2026). Taken after, a signed-in remote server never matched.
+    _CONFIGURED_LAUNCH.clear()
+    _CONFIGURED_LAUNCH.update({n: history.launch_digest(e) for n, e in approved})
     approved = [(n, with_stored_login(e)) for n, e in approved]
     held_snaps: dict[str, ServerSnapshot] = {}
     if getattr(args, "sign_in", False):
@@ -3892,13 +3901,18 @@ def _measure_each(snaps: list, *, track: bool, now: str, alias_of=None,
 
 
 def _record_sighting(sn, m, *, now: str, collided=frozenset(),
-                     alias: str | None = None, hold: bool = False) -> "_Sighting | None":
+                     alias: str | None = None, hold: bool = False,
+                     launch: str | None = None) -> "_Sighting | None":
     """One server's recording, never the scan's end (third review, 13 Dec 2026): a sighting that
     cannot be recorded leaves that server's guard row unverified and the scan goes on with the
     others. Until then one raise stopped the recording of every later server, and the failed
-    server's row kept saying ok. See `_record_sighting_unguarded` for the writer itself."""
+    server's row kept saying ok. See `_record_sighting_unguarded` for the writer itself.
+
+    `launch`: `history.launch_digest` of the entry a PERSON's scan started (plane phase 2, item
+    B). The 15-minute job passes none, so it never refreshes the digest it is compared against."""
     try:
-        return _record_sighting_unguarded(sn, m, now=now, collided=collided, alias=alias, hold=hold)
+        return _record_sighting_unguarded(sn, m, now=now, collided=collided, alias=alias, hold=hold,
+                                          launch=launch)
     except Exception as e:                          # noqa: BLE001 - one server, never the scan
         try:
             key = history.entry_key(history.load(history.default_path()), sn, alias, collided)
@@ -3912,7 +3926,8 @@ def _record_sighting(sn, m, *, now: str, collided=frozenset(),
 
 
 def _record_sighting_unguarded(sn, m, *, now: str, collided=frozenset(),
-                               alias: str | None = None, hold: bool = False) -> "_Sighting | None":
+                               alias: str | None = None, hold: bool = False,
+                               launch: str | None = None) -> "_Sighting | None":
     """THE single writer for a measured server. Every path that MEASURES must come through here.
 
     WHY IT IS A FUNCTION AND NOT A LOOP BODY (found 2026-08-27, on the founder's own machine). The
@@ -3991,7 +4006,7 @@ def _record_sighting_unguarded(sn, m, *, now: str, collided=frozenset(),
                               adopt_first=not hold,
                               org=None if key.startswith("mcp:") else getattr(sn, "org_ref", None),
                               split_of=asserted if key != asserted else None, converge=True,
-                              judged_by=asserted if key != asserted else None)
+                              judged_by=asserted if key != asserted else None, launch=launch)
     # Held: kept, not adopted. Read back rather than inferred from `hold`, because `record` also
     # holds a server that was ALREADY awaiting approval whatever this caller passed.
     held_now = previous is None and key in history.held(history.load())
@@ -4179,6 +4194,8 @@ def _org(args) -> int:
             return 0
         if doc is None:
             print("  organisation: not joined. This machine reports to nobody.")
+            if org_send.off_ignored():
+                print(f"    {org_send.OFF_IGNORED_WORDS}")       # plane phase 2, D8 (S11)
             print("\n".join(org_ticks.lines(checks)))
             return 0
         last = (time.strftime("%Y-%m-%d %H:%M", time.localtime(float(st["last_sent"])))
@@ -4188,6 +4205,8 @@ def _org(args) -> int:
               f"hostname: {'yes' if doc.get('hostname') else 'no'} · "
               f"label: {org_send.member_label(doc) or 'no'}\n"
               f"    last report sent: {last}")
+        if org_send.off_ignored():
+            print(f"    {org_send.OFF_IGNORED_WORDS}")           # plane phase 2, D8 (S11)
         cover = _org_cover_here()
         said = org_send.notice(always=True, cover=cover)
         if said:
@@ -4234,6 +4253,8 @@ def _org(args) -> int:
                  "another-copy": "  the report was not accepted.",
                  "refused": "  the report was not accepted.", "failed": "  the report could not be sent.",
                  "no-plane": f"  {org_send.NO_PLANE} Nothing was sent."}
+        if out.get("off_ignored"):
+            print(f"  {org_send.OFF_IGNORED_WORDS}")             # plane phase 2, D8 (S11)
         print(words.get(out["result"], "  the report could not be sent."))
         for line in out.get("hooks_set_up") or []:
             print(f"  {line}")
@@ -4992,7 +5013,9 @@ def _dispatch(argv: list[str] | None = None) -> int:
         for sn, m in (() if _store_err else zip(snaps, measurements)):
             seen_now = _record_sighting(sn, m, now=now, collided=collided,
                                         alias=_adhoc_name(sn.name, entries.get(sn.name)),
-                                        hold=sn.name in appeared)
+                                        hold=sn.name in appeared,
+                                        # the launch line as this scan started it (item B, Q14)
+                                        launch=_CONFIGURED_LAUNCH.get(sn.name))
             if seen_now is None:
                 continue          # an errored probe would record an empty tool list as the truth
             if seen_now.reidentified_from:

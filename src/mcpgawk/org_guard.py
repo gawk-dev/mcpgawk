@@ -312,9 +312,38 @@ def entry_for_ids(cat: dict[str, Any], group: str, server_id: str,
     return old
 
 
+#: S2 on a laptop that has never reported: `mcpgawk org send` asks for nothing there (approved 25 Dec 2026 (the founder's "yes", plan D31);
+#: not in the spec, review 25 Dec 2026, L7).
+STRONG_LIST_MISSING_SILENT = (
+    "mcpgawk is blocking {server}.{tool}: your organisation requires the full-length record of "
+    "each approved server, and this laptop has none for {server}. This laptop has not sent "
+    "your organisation a report yet: run mcpgawk org status.")
+
+
 def _hold(code: str, server: str, tool: str, why: str) -> Decision:
     return Decision(False, code, f"mcpgawk is blocking {server}.{tool}: {why} Your security team "
                                  f"can approve it; your other approved tools keep working.")
+
+
+#: S32 (spec plane phase 2, item B): "not seen", for a server the 15-minute job does not look at
+#: by itself (a project entry, a changed command, never scanned). The whole sentence. A copy of
+#: `org_rescan.S32_NOT_COVERED`, kept here because this file is loaded by path and imports nothing
+#: of ours; tests/test_the_not_seen_hold_says_who_looks_next.py pins the two equal.
+NOT_SEEN_RUN_SCAN = ("mcpgawk is blocking {server}.{tool}: this laptop has not checked this server "
+                     "yet. Run mcpgawk scan to check it.")
+
+
+def _not_seen(server: str, tool: str, rescanned: Any) -> Decision:
+    """The "not seen" hold. "It does so automatically" only where the job covers the record; any
+    doubt (a question that raises, an answer that is not True) says to scan. A hold either way."""
+    try:
+        covered = rescanned() if callable(rescanned) else rescanned
+    except Exception:                               # noqa: BLE001 - the words only; still a hold
+        covered = False
+    if covered is True:
+        return _hold("not-seen", server, tool,
+                     "this laptop has not checked this server yet. It does so automatically.")
+    return Decision(False, "not-seen", NOT_SEEN_RUN_SCAN.format(server=server, tool=tool))
 
 
 #: What a never-approved hold says about the request, by whether this laptop reports to its
@@ -342,6 +371,12 @@ SURFACE_UNCHECKABLE = ("mcpgawk is blocking {server}.{tool}: a tool name or desc
 #: Which sighting carried the mark (`org_lone` in the guard file): the last one, or one of the
 #: surface the organisation signed.
 LONE_LAST, LONE_SIGNED = "last", "signed"
+#: Phase 2 string S2 (wording approved 25 Dec 2026 (the founder's "yes", plan D31); docs/spec-plane-phase2-2026-12-24.md, item D part 1): the
+#: anchor requires the strong list and this laptop holds no verified strong entry for the server.
+STRONG_LIST_MISSING = ("mcpgawk is blocking {server}.{tool}: your organisation requires the "
+                       "full-length record of each approved server, and this laptop has none for "
+                       "{server}. mcpgawk asks for it at its next report. Run mcpgawk org send to "
+                       "ask now.")
 
 
 def decide(cat: dict[str, Any] | None, *, group: str, server_id: str, tool: str,
@@ -349,7 +384,8 @@ def decide(cat: dict[str, Any] | None, *, group: str, server_id: str, tool: str,
            reporting: bool = False, also_id: str | None = None,
            pin: str | None = None, strong: Any = None,
            seen2: dict[str, str] | None = None, signed2: Any = None,
-           last2: Any = (None, None), lone: Any = None) -> Decision:
+           last2: Any = (None, None), lone: Any = None,
+           require_strong: bool = False, rescanned: Any = True) -> Decision:
     """Allow only a tool whose fingerprint on this laptop equals the approved one. `cat` is an
     ACCEPTED catalogue (org_sign.accept_catalogue), never a raw file; `seen` is
     tool_fingerprints() of this laptop's last sighting of the server. `also_id`: a re-keyed nameless
@@ -361,7 +397,14 @@ def decide(cat: dict[str, Any] | None, *, group: str, server_id: str, tool: str,
 
     `lone` (`org_lone`): the last sighting, or a sighting of the signed surface, carries the
     lone-surrogate mark. The server is held whole, before either table: its full-length digests
-    exist and cannot vouch for it, which is not the "older scanner" case (second review, B1)."""
+    exist and cannot vouch for it, which is not the "older scanner" case (second review, B1).
+
+    `require_strong` (the anchor's key, phase 2): a server with no verified strong entry in
+    `signed2` is held, where the answer otherwise falls to the older check.
+
+    `rescanned` (phase 2, item B, case N13): does the 15-minute job look at this record by itself?
+    A bool, or a callable asked ONLY when the answer is about to be "not seen" (so an allowed call
+    pays nothing for it). It chooses the words of that hold and nothing else."""
     if not isinstance(cat, dict):
         return _hold("no-catalogue", server, tool,
                      "this laptop has no current approved list from your organisation.")
@@ -373,8 +416,7 @@ def decide(cat: dict[str, Any] | None, *, group: str, server_id: str, tool: str,
     if tool not in approved:
         return _hold("added", server, tool, "this tool was added after the server was approved.")
     if not isinstance(seen, dict) or tool not in seen:
-        return _hold("not-seen", server, tool,
-                     "this laptop has not checked this server yet. It does so automatically.")
+        return _not_seen(server, tool, rescanned)
     # BY NAME, over every definition the name could reach (review 12 Dec 2026, finding 1): a
     # server that lists `x` twice has two keys, and a call says only `x`.
     mine_keys = keys_for(tool, approved, seen)
@@ -386,14 +428,17 @@ def decide(cat: dict[str, Any] | None, *, group: str, server_id: str, tool: str,
     if lone == LONE_SIGNED:
         return Decision(False, "surface-unverified", SURFACE_UNVERIFIED.format(server=server, tool=tool))
     mine2 = signed2.get((entry.get("group"), entry.get("server_id"))) if isinstance(signed2, dict) else None
+    if not isinstance(mine2, dict) and require_strong:
+        return Decision(False, "strong-list-missing",
+                        (STRONG_LIST_MISSING if reporting else STRONG_LIST_MISSING_SILENT).format(
+                            server=server, tool=tool))
     if isinstance(mine2, dict):
         # THE STRONG LIST (spec 2026-12-12 section 11, V1 to V5): the organisation signed whole
         # digests for this server. The last scan is judged against THOSE; nothing is read from
         # this laptop's history, so there is no O4.
         d2, s2 = last2 if isinstance(last2, tuple) and len(last2) == 2 else (None, None)
         if not (isinstance(d2, dict) and isinstance(s2, dict)):
-            return _hold("not-seen", server, tool,
-                         "this laptop has not checked this server yet. It does so automatically.")
+            return _not_seen(server, tool, rescanned)
         a2, as2 = mine2["items2"], mine2["schemas2"]
         for k in mine_keys | keys_for(tool, a2, d2):
             if not (isinstance(a2.get(k), str) and a2.get(k) == d2.get(k)

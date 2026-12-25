@@ -107,7 +107,8 @@ def test_a_symlink_is_untrusted(folder, tmp_path):
     ("{ not json", "not a readable"),
     # Phase 1, item 1c (docs/spec-plane-phase1-2026-12-24.md, decision D5, case V7): `v` 2 is now read
     # (it is the lever that makes clients older than that change hold); 3 is the unknown version.
-    (_doc(v=3), "newer"),
+    # Phase 2 (spec-plane-phase2-2026-12-24.md, decision D7, case A17): `v` 3 is read too; 4 is unknown.
+    (_doc(v=4), "newer"),
     (_doc(keys=[]), "no approver keys"),
     (_doc(keys=[{"id": "k", "public_key": base64.b64encode(b"x" * 16).decode(), "not_before": "2026-01-01T00:00:00Z"}]), "32 bytes"),
     (_doc(keys=[{"id": "k", "public_key": "!!!", "not_before": "2026-01-01T00:00:00Z"}]), "public key"),

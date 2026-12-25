@@ -646,7 +646,8 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
            weak_total: int = 0, older_writer: str | None = None,
            weak_names: list | None = None, unprotected_names: list | None = None,
            strong_list_gone: bool = False, org_managed: bool = False,
-           org_list: dict | None = None) -> str:
+           org_list: dict | None = None,
+           rescan_said: "list[str] | None" = None) -> str:
     """The whole picture, ordered by what the reader must act on.
 
     `behaviour_tools is None` means "no profile" — distinct from 0, which would mean a profile that
@@ -821,6 +822,8 @@ def render(*, hook_health: dict[str, str], guard_path: "dict[str, Path] | Path |
                     org_older_writer_words(older_writer)
                     if org_list and org_list.get("strong") else None,
                     STRONG_LIST_MISSING if strong_list_gone else None]
+        # S31 (plane phase 2, item B): servers the 15-minute job will not start by itself.
+        org_said += list(rescan_said or [])
     else:
         org_said = [weak_words(weak_total), unprotected_words(unprotected_names or []),
                     older_writer_words(older_writer),
@@ -1234,7 +1237,14 @@ def collect() -> dict:
         org_managed = history.org_managed()
     except Exception:                              # noqa: BLE001 - a missing line, not a verdict
         org_managed = False
-    return dict(weak_total=weak_total, older_writer=older_writer,
+    rescan_said: list[str] = []
+    if org_managed:
+        try:
+            from . import org_rescan
+            rescan_said = org_rescan.status_lines()
+        except Exception:                          # noqa: BLE001 - a missing line, not a verdict
+            rescan_said = []
+    return dict(weak_total=weak_total, older_writer=older_writer, rescan_said=rescan_said,
                 strong_list_gone=strong_list_missing(),
                 org_managed=org_managed, org_list=org_list_state() if org_managed else None,
                 weak_names=weak_names, unprotected_names=unprotected_names,

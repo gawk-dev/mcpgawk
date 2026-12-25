@@ -125,6 +125,40 @@ _REFUSALS = {
                       "{id12}.",
 }
 
+#: Phase 2, item C (docs/spec-plane-phase2-2026-12-24.md, S14; wording approved 25 Dec 2026 (the founder's "yes", plan D31)): 401 `unauthorized`
+#: with the plane's fixed word `reason`. An older plane sends no reason and the words above are shown
+#: (case E17). The expired form names the date the plane sent as `since`; without a readable date it
+#: is said without one.
+CODE_SPENT_WORDS = ("This machine could not join your organisation: its enrolment code has already joined "
+                    "the machines it was made for. Ask your admin for a new code, then run mcpgawk org join.")
+CODE_EXPIRED_WORDS = ("This machine could not join your organisation: its enrolment code expired on "
+                      "{date}. Ask your admin for a new code, then run mcpgawk org join.")
+CODE_EXPIRED_UNDATED_WORDS = ("This machine could not join your organisation: its enrolment code expired. "
+                              "Ask your admin for a new code, then run mcpgawk org join.")
+#: The only values of `reason` this machine reads.
+CODE_REASONS = ("spent", "expired")
+
+#: Phase 2, item D part 2 (decision D8, S11; wording approved 25 Dec 2026 (the founder's "yes", plan D31)): on a machine with a TRUSTED
+#: organisation anchor the switch no longer stops the report, and `org send` / `org status` say so.
+OFF_IGNORED_WORDS = ("MCPGAWK_NO_ORG_SEND is set, and this machine is managed by your organisation, so "
+                     "mcpgawk sends the report anyway.")
+
+
+def managed() -> bool:
+    """This machine has a TRUSTED organisation anchor. Anything else (absent, untrusted, a reader
+    that raised) is not managed here, and the switch is honoured as before."""
+    try:
+        from .org_trust import read_org_anchor
+        return getattr(read_org_anchor(), "status", None) == "trusted"
+    except Exception:                               # noqa: BLE001
+        return False
+
+
+def off_ignored() -> bool:
+    """The switch is set and this machine is managed, so it is not honoured (S11)."""
+    return bool(_off()) and managed()
+
+
 #: Spec slice e, T7/T9 inside the 120 s window: the plane answered 409 `token-superseded` and this
 #: machine's own org.json still holds the token it showed, so no send here rotated it: another copy
 #: did. Said with this machine's id, as the token-conflict words are.
@@ -166,8 +200,15 @@ def _id12() -> str:
     return (org_report.current_install_id() or "")[:12] or "<machine id>"
 
 
-def refusal_words(code: str) -> str:
-    """The words for a refusal code, with this machine's id and, for a removal, its list's dates."""
+def refusal_words(code: str, st: dict[str, Any] | None = None) -> str:
+    """The words for a refusal code, with this machine's id and, for a removal, its list's dates.
+    `st` (the saved state): the plane's `reason` for an `unauthorized`, when it gave one."""
+    if code == "unauthorized" and isinstance(st, dict):
+        if st.get("refusal_reason") == "spent":
+            return CODE_SPENT_WORDS
+        if st.get("refusal_reason") == "expired":
+            date = _date(st.get("refusal_since"))
+            return CODE_EXPIRED_WORDS.format(date=date) if date else CODE_EXPIRED_UNDATED_WORDS
     if code == "machine-removed":
         try:
             from . import org_ticks
@@ -268,13 +309,23 @@ def send(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
     out = _send(force=force, now=now)
     if said:
         out = {**out, "hooks_set_up": said}
+    try:
+        if off_ignored():
+            out = {**out, "off_ignored": True}         # D8: callers say S11
+    except Exception:                              # noqa: BLE001 - never raises
+        pass
     return out
+
+
+def _off() -> str | None:
+    return os.environ.get(OFF_ENV)
 
 
 def _send(*, force: bool, now: float | None, again: bool = True) -> dict[str, Any]:
     now = time.time() if now is None else now
     try:
-        if os.environ.get(OFF_ENV):
+        if _off() and not managed():
+            # D8: the switch is honoured only where no trusted organisation anchor is in place.
             return {"result": "off"}
         from . import org, org_report
         chosen = org.joined()
@@ -386,8 +437,12 @@ def _send(*, force: bool, now: float | None, again: bool = True) -> dict[str, An
             _report.new_install_id()
             return _send(force=True, now=now, again=False)
         if status in (401, 402, 403) and code in _REFUSALS and (status == 402) == (code == "licence-lapsed"):
-            since = _date(reply.get("since")) if code == "licence-lapsed" else None
+            # `reason`: a fixed word, read only for a 401 `unauthorized` (phase 2, S14).
+            why = reply.get("reason") if status == 401 and code == "unauthorized" else None
+            why = why if isinstance(why, str) and why in CODE_REASONS else None
+            since = _date(reply.get("since")) if code == "licence-lapsed" or why == "expired" else None
             _save_state({**st, "result": "refused", "refusal": code,
+                         **({"refusal_reason": why} if why else {}),
                          **({"refusal_since": since} if since else {})})
             return {"result": "refused", "refusal": code}
         _save_state({**st, "result": "failed"})
@@ -469,7 +524,7 @@ def _notice(*, always: bool, cover: str | None) -> str:
     if st.get("result") == "refused" and st.get("refusal") in ENROL_REFUSED:
         return enrol_refused_words(str(st.get("refusal")), st, cover)
     if st.get("result") == "refused":
-        return refusal_words(str(st.get("refusal")))
+        return refusal_words(str(st.get("refusal")), st)
     if st.get("result") == "another-copy":
         return another_copy_words()
     if st.get("result") == "failed":

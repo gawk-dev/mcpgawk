@@ -60,7 +60,17 @@ ORG_ANCHOR_VERSION = 1
 #: this change find the anchor untrusted and hold every call ("written for a newer or unknown
 #: version of mcpgawk; update mcpgawk"): those clients read named keys only and so ignore
 #: `min_version`. The guide's example stays `v` 1.
-ORG_ANCHOR_VERSIONS = (1, 2)
+#: Phase 2 (docs/spec-plane-phase2-2026-12-24.md, decision D7, case A17): `v` 3 is again the same
+#: document read the same way. 0.1.108 and older find a `v` 3 anchor untrusted and hold every call,
+#: which is the lever for the keys they would otherwise ignore (`min_list_version`,
+#: `require_strong`, `max_record_age_days`).
+ORG_ANCHOR_VERSIONS = (1, 2, 3)
+#: Phase 2 strings S4, S5 and S22 (wording approved 25 Dec 2026 (the founder's "yes", plan D31)).
+BAD_MIN_LIST_VERSION = "its lowest list version is not a whole number from 1 upwards"
+BAD_REQUIRE_STRONG = "its strong-list setting is not true or false"
+BAD_MAX_RECORD_AGE = "its record age limit is not a whole number of days from 2 to 90"
+MAX_LIST_VERSION = 999_999_999
+RECORD_AGE_DAYS = (2, 90)
 #: `min_version`: exactly three numbers.
 _MIN_VERSION = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\Z")   # \Z, not $: no trailing newline
 #: S20 (wording approved 24 Dec 2026 (the founder's "continue", plan D28)): the reason an anchor with an unreadable floor is
@@ -99,6 +109,14 @@ class OrgAnchor:
     #: The lowest mcpgawk version the organisation lets a laptop run ("0.1.108"), or None: no floor.
     #: The guard hook holds every MCP call below it (org_mode.decide_call).
     min_version: str | None = None
+    #: Phase 2, item D part 1. The lowest approved-list version usable on this laptop, or None: no
+    #: floor (`org_sign.accept_catalogue` refuses a list below it, for every reader).
+    min_list_version: int | None = None
+    #: A server with no verified strong entry on this laptop is held (`org_guard.decide`).
+    require_strong: bool = False
+    #: Phase 2, item E. An allowed call is held when this laptop last looked at its server longer
+    #: ago than this many days; None: off.
+    max_record_age_days: int | None = None
     #: The identity provider approvers sign in through (`mcpgawk org login`), when device management
     #: names one: {"issuer", "client_id"}, or {"problem": why} for a block that cannot be read.
     #: Never read by the guard hook: no laptop needs the identity provider to enforce (oidc spec N3).
@@ -129,6 +147,43 @@ def org_anchor_path() -> Path | None:
         return d / ORG_ANCHOR_FILE
     p = approval_lock.anchor_path()
     return p.with_name(ORG_ANCHOR_FILE) if p is not None else None
+
+
+#: The anchor folders as shipped: a second copy of `approval_lock.ANCHOR_DIRS`, which tests move
+#: in-process (pinned to that file's text by a test). On Windows the folder is the product's own
+#: when `win_trust.ANCHOR_DIR` is unset.
+SHIPPED_ANCHOR_DIRS = {"darwin": "/Library/Application Support/mcpgawk", "linux": "/etc/mcpgawk"}
+#: Per thread: `wrap` asks from its two pump threads, and one thread's question must not read as
+#: "being asked" (so "honour the variable") in the other.
+_asking = __import__("threading").local()
+
+
+def anchor_folder_is_the_products_own() -> bool:
+    """False when the anchor folder was moved in-process, which only a test does."""
+    import sys
+    if sys.platform == "win32":
+        return _sibling("win_trust").ANCHOR_DIR is None
+    plat = approval_lock._platform()
+    d = approval_lock.ANCHOR_DIRS.get(plat)
+    return d is not None and str(d) == SHIPPED_ANCHOR_DIRS.get(plat)
+
+
+def env_paths_ignored() -> bool:
+    """D8 (review 25 Dec 2026, L4): on a MANAGED machine the variables that move this account's
+    mcpgawk files (MCPGAWK_HISTORY, MCPGAWK_ORG, MCPGAWK_INSTALL_ID_FILE, MCPGAWK_STATE_HOME) are
+    not read: pointed at an empty path, each one stopped the report as surely as the off switch
+    did, and moved the store `wrap` finds the signed list beside. Managed: a TRUSTED organisation
+    anchor in the product's own folder. Anything else, or cannot tell: honoured as before, so a
+    personal machine is unchanged. Callers ask only when a variable is set."""
+    if getattr(_asking, "now", False):              # reading the anchor never depends on the answer
+        return False
+    _asking.now = True
+    try:
+        return anchor_folder_is_the_products_own() and read_org_anchor().status == "trusted"
+    except Exception:                               # noqa: BLE001 - cannot tell: as before
+        return False
+    finally:
+        _asking.now = False
 
 
 def _trust_problems(p: Path, st: os.stat_result) -> list[str]:
@@ -212,9 +267,29 @@ def _parse(doc: Any) -> dict[str, Any]:
         floor = doc["min_version"]
         if not isinstance(floor, str) or not _MIN_VERSION.fullmatch(floor):
             raise _Bad(BAD_MIN_VERSION)
+    # Phase 2 (items D and E). Each of these decides a block, so the same rule as the floor above:
+    # absent is off, present and unreadable makes the anchor untrusted, never "off".
+    list_floor = None
+    if "min_list_version" in doc:
+        list_floor = doc["min_list_version"]
+        if (isinstance(list_floor, bool) or not isinstance(list_floor, int)
+                or not 1 <= list_floor <= MAX_LIST_VERSION):
+            raise _Bad(BAD_MIN_LIST_VERSION)
+    strong = False
+    if "require_strong" in doc:
+        strong = doc["require_strong"]
+        if not isinstance(strong, bool):
+            raise _Bad(BAD_REQUIRE_STRONG)
+    age = None
+    if "max_record_age_days" in doc:
+        age = doc["max_record_age_days"]
+        if (isinstance(age, bool) or not isinstance(age, int)
+                or not RECORD_AGE_DAYS[0] <= age <= RECORD_AGE_DAYS[1]):
+            raise _Bad(BAD_MAX_RECORD_AGE)
     return {"organisation": org.strip(), "name": name, "plane": plane.rstrip("/"),
             "enrolment_key": enrol, "keys": tuple(keys), "group": group, "member": member,
-            "min_version": floor, "oidc": _oidc_block(doc.get("oidc"))}
+            "min_version": floor, "min_list_version": list_floor, "require_strong": strong,
+            "max_record_age_days": age, "oidc": _oidc_block(doc.get("oidc"))}
 
 
 def _oidc_block(raw: Any) -> dict[str, str] | None:

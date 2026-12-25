@@ -123,6 +123,60 @@ def _below_floor(floor: str, server: str, tool: str) -> OrgCall | None:
     return None
 
 
+#: Phase 2 string S1 (wording approved 25 Dec 2026 (the founder's "yes", plan D31); docs/spec-plane-phase2-2026-12-24.md, item D part 1).
+BELOW_LIST_FLOOR_WORDS = (
+    "your organisation requires approved list version {floor} or later, and this laptop has "
+    "version {n}. mcpgawk blocks every MCP call until this laptop receives the newer list, which "
+    "it asks for at its next report. Run mcpgawk org send to ask now.")
+
+
+#: S1 on a laptop that has never reported (no token from the plane): `mcpgawk org send` asks for
+#: nothing there (approved 25 Dec 2026 (the founder's "yes", plan D31); not in the spec, review 25 Dec 2026, L7).
+BELOW_LIST_FLOOR_SILENT = (
+    "your organisation requires approved list version {floor} or later, and this laptop has "
+    "version {n}. mcpgawk blocks every MCP call until this laptop receives the newer list. This "
+    "laptop has not sent your organisation a report yet: run mcpgawk org status.")
+
+
+def below_list_floor_words(floor: Any, n: Any, reporting: bool) -> str:
+    return (BELOW_LIST_FLOOR_WORDS if reporting else BELOW_LIST_FLOOR_SILENT).format(floor=floor, n=n)
+
+
+#: Phase 2 strings S20 and S21 (wording approved 25 Dec 2026 (the founder's "yes", plan D31); item E, the record-age limit, off by default).
+RECORD_TOO_OLD_WORDS = (
+    "mcpgawk is blocking {server}.{tool}: this laptop last checked {server} {when}, and your "
+    "organisation requires a check within the last {n} days. Run mcpgawk scan to check it now.")
+RECORD_AHEAD_WORDS = (
+    "mcpgawk is blocking {server}.{tool}: this laptop's record says it checked {server} at a time "
+    "that has not come yet. Check this laptop's clock, then run mcpgawk scan.")
+RECORD_AHEAD_S = 300
+
+
+def _too_old(when: Any, days: int, now: datetime, server: str, tool: str) -> str | None:
+    """The words of the record-age hold, or None when this laptop looked at the server within the
+    limit. A time that is missing or unreadable is "at an unknown time": held (G4)."""
+    from datetime import timedelta
+    seen = None
+    try:
+        seen = datetime.fromisoformat(when.replace("Z", "+00:00")) if isinstance(when, str) else None
+    except ValueError:
+        seen = None
+    if seen is None or seen.tzinfo is None:
+        return RECORD_TOO_OLD_WORDS.format(server=server, tool=tool, when="at an unknown time", n=days)
+    if (seen - now).total_seconds() > RECORD_AHEAD_S:
+        return RECORD_AHEAD_WORDS.format(server=server, tool=tool)
+    if now - seen > timedelta(days=days):
+        return RECORD_TOO_OLD_WORDS.format(server=server, tool=tool, n=days,
+                                           when=f"on {seen.day} {seen:%b} {seen.year}")
+    return None
+
+
+def _version_of(signed: Any) -> Any:
+    """The version a held list states (read only after its signature verified)."""
+    cat = signed.get("catalogue") if isinstance(signed, dict) else None
+    return cat.get("version") if isinstance(cat, dict) else "?"
+
+
 def catalogue_path(store_path: Path) -> Path:
     return Path(store_path).with_name(ORG_CATALOGUE_FILE)
 
@@ -180,6 +234,15 @@ def _org_ids(projection: dict[str, Any] | None, org_report):
     return ids
 
 
+def _job_covers(store_path: Path, key: str, now: datetime, read) -> bool:
+    """Does the 15-minute job look at this record by itself (`org_rescan.job_covers`)? False on any
+    failure to ask: the hold then tells the person to scan."""
+    try:
+        return _sibling("org_rescan").job_covers(store_path, key, now, read) is True
+    except Exception:                               # noqa: BLE001 - the words only; still a hold
+        return False
+
+
 def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str, Any] | None,
                 store_path: Path, now: datetime, read=None) -> OrgCall:
     """The organisation's answer for one call. `keys` are the record keys the configured name
@@ -208,6 +271,10 @@ def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str
                      "this laptop's copy of your organisation's approved list is unreadable.")
     org_sign = _sibling("org_sign")
     verdict = org_sign.accept_catalogue(signed, anchor, seen=None, now=now, stored=True)
+    if not verdict.ok and verdict.code == "below-list-floor":
+        return _hold("catalogue-below-list-floor", server, tool,
+                     below_list_floor_words(anchor.min_list_version, _version_of(signed),
+                                            _reporting(store_path, read)))
     if not verdict.ok:
         return _hold(f"catalogue-{verdict.code}", server, tool,
                      f"your organisation's approved list is not usable here ({verdict.why}). "
@@ -250,8 +317,19 @@ def decide_call(*, server: str, tool: str, keys: list[str], projection: dict[str
                              pin=pin, strong=strong, seen2=seen2, signed2=signed2,
                              last2=org_guard.last_scan(_of("org_strong", key), pin),
                              # a lone-surrogate mark holds the server whole (second review, B1)
-                             lone=_of("org_lone", key))
+                             lone=_of("org_lone", key),
+                             # the anchor's strong-list requirement (phase 2, item D part 1)
+                             require_strong=anchor.require_strong is True,
+                             # the words of a "not seen" hold (phase 2, item B, N13); asked only
+                             # for that hold, so an allowed call never loads org_rescan
+                             rescanned=lambda key=key: _job_covers(store_path, key, now, read))
         if not d.allow:
             return OrgCall(False, d.code, d.reason, notice=notice)
         allowed = d
+    if anchor.max_record_age_days is not None:
+        # Item E, after the organisation's decision allows the call and only then (G6).
+        for key in keys:
+            old = _too_old(_of("org_seen_at", key), anchor.max_record_age_days, now, server, tool)
+            if old is not None:
+                return OrgCall(False, "record-too-old", old, notice=notice)
     return OrgCall(True, "approved", approved_props=allowed.approved_props, notice=notice)

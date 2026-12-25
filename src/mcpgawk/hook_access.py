@@ -118,6 +118,70 @@ def this_account_problem(path: str, *, executable: bool) -> str | None:
     return None
 
 
+_MAX_LINKS = 40
+
+
+def _folders_on_the_way(path: str) -> list[str]:
+    """Every folder whose contents decide which file `path` is: the folders of the path AS NAMED
+    (a link in a folder this account writes can be pointed elsewhere, whatever it leads to today:
+    review 25 Dec 2026, L6), and, one link at a time, the folders of each place a link on the way
+    leads to (a chain of links is only as fixed as the folder holding each one). More links than
+    any real install has: OSError, which the caller says as "cannot be checked"."""
+    seen: list[str] = []
+    todo = [os.path.abspath(path)]
+    followed = 0
+    while todo:
+        full = todo.pop()
+        drive, rest = os.path.splitdrive(full)
+        parts = [p for p in rest.split(os.sep) if p]
+        prefix = drive + os.sep
+        for i, part in enumerate(parts):
+            if prefix not in seen:
+                seen.append(prefix)                 # the folder that holds `part`
+            prefix = os.path.join(prefix, part)
+            if os.path.islink(prefix):
+                followed += 1
+                if followed > _MAX_LINKS:
+                    raise OSError("too many links")
+                target = os.readlink(prefix)
+                if not os.path.isabs(target):
+                    target = os.path.join(os.path.dirname(prefix), target)
+                todo.append(os.path.normpath(os.path.join(target, *parts[i + 1:])))
+                break
+    return sorted(seen, key=len, reverse=True)      # the nearest folder is the one named
+
+
+def this_account_can_write(path: str) -> str | None:
+    """What THIS account can change so that `path` becomes another file: the file itself, or any
+    folder above it (a folder you can write lets you replace what is in it). None when it can
+    change nothing. Plane phase 2, item F (I3; review finding 5a): the check used to ask only
+    whether OTHER accounts can read and run the hook, never whether the developer can rewrite it.
+    POSIX: the access the operating system would give this account. Windows: the owner and the
+    access list, read through `win_trust` (not measured on a real Windows machine yet)."""
+    try:
+        real = os.path.realpath(path)
+        if sys.platform.startswith("win"):
+            from pathlib import Path as _Path
+
+            from . import win_trust
+            found = win_trust.problems(_Path(real))
+            return f"{real}: {'; '.join(found)}" if found else None
+        if os.access(real, os.W_OK):
+            return f"{real} can be changed by this account"
+        for d in _folders_on_the_way(path):
+            if os.access(d, os.W_OK):
+                return f"{d} can be changed by this account (it leads to {path})"
+        return None
+    except Exception as exc:                        # noqa: BLE001 - cannot tell is said, not hidden
+        return f"{path} cannot be checked ({type(exc).__name__})"
+
+
+def install_writable(python: str, script: str) -> str | None:
+    """Why the account running this could change the hook a managed file names (its interpreter or
+    its script); None when it can change neither."""
+    return this_account_can_write(python) or this_account_can_write(script)
+
+
 def install_problem(python: str, script: str) -> str | None:
     """Why a hook command naming `python` and `script` cannot run in every account; None when it
     can. For the running interpreter, its standard library and venv are checked as well."""

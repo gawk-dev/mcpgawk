@@ -8,12 +8,15 @@ send` in a detached process and returns at once:
   second while an agent retries);
 - never waits for it and never fails because of it: any error is written to the state file next to
   the history (`report-on-block.json`, field `last_error`) and the verdict stands;
-- not started when report sending is switched off (MCPGAWK_NO_ORG_SEND), as `org send` itself
-  would do nothing then. The installed hook runs `-E` and drops every MCPGAWK_* variable before it
-  decides (guard_hook._not_steered), so it reads this one first and passes it here (`off`).
+- not started when report sending is switched off (MCPGAWK_NO_ORG_SEND) on a machine with NO trusted
+  organisation anchor, as `org send` itself would do nothing then. The installed hook runs `-E` and
+  drops every MCPGAWK_* variable before it decides (guard_hook._not_steered), so it reads this one
+  first and passes it here (`off`). On a machine with a TRUSTED organisation anchor the switch is
+  not honoured (plane phase 2, decision D8): nothing about the plane is steered by an environment
+  variable on a managed machine.
 
 Loaded by the hook WITHOUT a package context (guard_hook._load_sibling), so it imports nothing from
-mcpgawk.
+mcpgawk: the anchor is read through org_trust, found the way org_trust finds its own siblings.
 """
 from __future__ import annotations
 
@@ -189,6 +192,34 @@ def _claim(state_dir: Path, now: float) -> bool:
     return False
 
 
+def _org_trust() -> Any:
+    """org_trust: the package's copy when it is loaded (in-process callers and tests share it), else
+    the guard hook's copy, else loaded by file path as guard_hook._load_sibling does."""
+    import importlib.util
+    mod = sys.modules.get("mcpgawk.org_trust") or sys.modules.get("_mcpgawk_org_trust")
+    if mod is not None:
+        return mod
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "org_trust.py")
+    spec = importlib.util.spec_from_file_location("_mcpgawk_org_trust", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)            # half-loaded is not loaded
+        raise
+    return module
+
+
+def managed() -> bool:
+    """This machine has a TRUSTED organisation anchor. Anything else, or an anchor that cannot be
+    read here, is not managed: the switch is then honoured as before."""
+    try:
+        return getattr(_org_trust().read_org_anchor(), "status", None) == "trusted"
+    except Exception:                             # noqa: BLE001
+        return False
+
+
 def maybe_start(code: str, state_dir: Path, *, now: float | None = None,
                 spawn: Spawn | None = None, user_site: str | None = None,
                 off: str | None = None) -> str:
@@ -199,8 +230,8 @@ def maybe_start(code: str, state_dir: Path, *, now: float | None = None,
     try:
         if code not in CHANGE_CODES:
             return "not-a-change"
-        if (os.environ.get(OFF_ENV) if off is None else off):
-            return "off"
+        if (os.environ.get(OFF_ENV) if off is None else off) and not managed():
+            return "off"                          # D8: honoured only with no trusted anchor
         now = time.time() if now is None else now
         path = Path(state_dir) / STATE_FILE
         if not _claim(Path(state_dir), now):

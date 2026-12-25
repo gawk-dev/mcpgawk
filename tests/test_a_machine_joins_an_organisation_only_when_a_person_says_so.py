@@ -35,6 +35,13 @@ def _a_plane_is_set_up(monkeypatch):
     from mcpgawk import org_trust
     monkeypatch.setattr(org_trust, "read_org_anchor",
                         lambda: SimpleNamespace(status="trusted", plane="https://plane.acme.example"))
+    # Plane phase 2, D8 (case W9): with a trusted anchor the suite's switch no longer stops the
+    # report, so this test replaces the one outbound call itself: its plane is unreachable.
+    from mcpgawk import org_send as _org_send
+
+    def _unreachable(url, headers, body):
+        raise OSError("this test has no plane: nothing leaves it")
+    monkeypatch.setattr(_org_send, "_post", _unreachable)
 
 
 @pytest.fixture
@@ -66,8 +73,10 @@ def test_joining_shows_what_is_sent_asks_and_stores_the_choice(home, monkeypatch
     assert doc["key"] == KEY and doc["key_id"] == "a1b2c3d4e5f6"
     assert doc["tool_names"] is False and doc["hostname"] is False and doc["member"] == ""
     assert_owner_only(state / "org.json")
-    # the suite runs with sending switched off (MCPGAWK_NO_ORG_SEND); joining says so
-    assert "nothing was sent" in out
+    # Plane phase 2, D8 (case W9): this machine has a trusted anchor, so the suite's switch
+    # (MCPGAWK_NO_ORG_SEND) no longer stops the first report. This test's plane is unreachable
+    # (the fixture above), and joining says so.
+    assert "but the first report did not go through" in out and "switched off" not in out
 
 
 def test_the_key_is_never_printed_only_its_id(home, monkeypatch, capsys):

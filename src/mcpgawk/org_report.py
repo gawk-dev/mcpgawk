@@ -38,7 +38,9 @@ _BINARY = getattr(os, "O_BINARY", 0)
 def _id_path() -> Path:
     override = os.environ.get(ID_ENV)
     if override:
-        return Path(override)
+        from . import state_home
+        if not state_home._ignored():               # D8: not read on a managed machine
+            return Path(override)
     from . import history                          # the ONE module that knows where the store is
     return Path(os.path.dirname(os.path.abspath(history.default_path()))) / "install-id"
 

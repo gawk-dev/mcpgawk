@@ -865,6 +865,47 @@ def discover_report(home: Path | str | None = None, platform: str | None = None,
     return out, sources
 
 
+def home_level_identities(home: Path | str | None = None,
+                          platform: str | None = None) -> set[tuple[Any, ...]]:
+    """The launch identity (`_identity`) of every entry declared in a settings file in the
+    account's own home that an agent reads for EVERY project (spec plane phase 2, item B).
+
+    Left out, each on purpose: a project folder's own file; the per-project half of
+    `~/.claude.json` (`projects.<path>.mcpServers`, read for that project only); a Claude Code
+    plugin's file and a Claude Desktop extension's manifest (installed packages, not settings a
+    person wrote). An entry this cannot read is in nobody's set, which the caller treats as "origin
+    unknown". Compare with `_identity(_normalise_entry(entry))`; `discover_report`'s rows already
+    carry the normalised entry."""
+    home_path = Path(home) if home is not None else Path.home()
+    plat = platform if platform is not None else sys.platform
+    found: set[tuple[Any, ...]] = set()
+    for _client, rel, shape in _locations(plat):
+        if "*" in rel or shape == _SHAPE_DXT_MANIFEST:
+            continue
+        data, _status = _read_config_status(home_path / rel, shape)
+        if not data:
+            continue
+        if shape == _SHAPE_CLAUDE_CODE:
+            data = {"mcpServers": data.get("mcpServers")}
+        for _name, entry in _extract(data, shape).items():
+            entry = _normalise_entry(entry)
+            if _is_disabled(entry):
+                continue
+            ident = _identity(entry)
+            if ident is not None:
+                found.add(ident)
+    return found
+
+
+def identity_of(entry: Any) -> tuple[Any, ...] | None:
+    """`_identity` of a row `discover_report` returned (already normalised), for callers outside
+    this module; None when it cannot be identified."""
+    try:
+        return _identity(entry)
+    except Exception:                               # noqa: BLE001 - unknown, never a crash
+        return None
+
+
 def problem_lines(sources: list[dict[str, Any]]) -> list[str]:
     """Human lines for every source that existed but could not be fully used — the render-ready
     half of discover_report(), shared by the CLI and the panel so the two surfaces cannot drift.

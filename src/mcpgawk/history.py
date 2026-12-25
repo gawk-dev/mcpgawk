@@ -30,6 +30,8 @@ STORE_FILENAME = "history.json"
 
 def default_path() -> str:
     override = os.environ.get(STORE_ENV)
+    if override and state_home._ignored():
+        override = None                             # D8: not on a managed machine
     if override:
         # Absolute, always. A bare file name has no directory part, and everything that writes
         # beside the store (`os.makedirs(dirname)`, the lock file) crashed on the empty string:
@@ -1032,6 +1034,45 @@ ORG_REF_KEY = "org_ref"
 #: something re-derived from which siblings answered this time (spec-stable-entry-key, C4).
 SPLIT_OF_KEY = "split_of"
 
+#: On a server ENTRY, beside its sightings: a digest of the launch line (the command and its
+#: arguments, nothing else) as it was at the last look a person started or `wrap` made. The
+#: 15-minute job starts a local server by itself only while the configured line still has this
+#: digest (org_rescan; spec plane phase 2, item B, Q14). Written only by a caller that passes
+#: `launch` to `record`. The unattended look passes none, so it can never refresh the value it is
+#: compared against.
+LAUNCH_KEY = "launch_digest"
+
+
+def launch_digest(entry: Any) -> str | None:
+    """The digest kept under LAUNCH_KEY for a config entry: everything that decides WHAT the
+    15-minute job would start or contact by itself (plane phase 2, item B; review 25 Dec 2026).
+
+    A LOCAL entry: its command, arguments, environment (names and values) and working folder. A
+    REMOTE entry: its address and the NAMES of its headers (a refreshed token is not a new
+    address). None for an entry that is neither, or whose shape cannot be read.
+
+    Only ever a digest. The values that go into it sit in the settings file this account already
+    reads; the store gains no copy of them. `wrap` knows its own command line and nothing else,
+    so it keeps the digest of `{command, args}`: an entry that also sets an environment or a
+    working folder does not match it and waits for a person's scan."""
+    if not isinstance(entry, dict):
+        return None
+    if isinstance(entry.get("command"), str) and entry["command"]:
+        args, env, cwd = entry.get("args") or [], entry.get("env") or {}, entry.get("cwd")
+        if not isinstance(args, list) or not isinstance(env, dict) or not (cwd is None or isinstance(cwd, str)):
+            return None
+        body: list[Any] = ["local", entry["command"], [str(a) for a in args],
+                           sorted([str(k), str(v)] for k, v in env.items()), cwd or ""]
+    elif isinstance(entry.get("url"), str) and entry["url"]:
+        headers = entry.get("headers") or {}
+        if not isinstance(headers, dict):
+            return None
+        body = ["remote", entry["url"], sorted(str(k).lower() for k in headers)]
+    else:
+        return None
+    line = json.dumps(body, ensure_ascii=True)
+    return hashlib.sha256(("gawk.launch/2:" + line).encode("utf-8")).hexdigest()
+
 
 def _org_ids(store: dict[str, Any]) -> dict[str, list[str]]:
     """`{key: [organisation id, old id]}` (old id only for a re-keyed nameless server), the ids
@@ -1055,6 +1096,18 @@ def _org_seen(store: dict[str, Any]) -> dict[str, dict[str, str]]:
         fps = org_guard.tool_fingerprints(last)
         if fps is not None:
             out[str(key)] = fps
+    return out
+
+
+def _org_seen_at(store: dict[str, Any]) -> dict[str, str]:
+    """`{record key: measured_at of its last sighting}`; a record with no such time is absent."""
+    out: dict[str, str] = {}
+    for key, entry in (store.get("servers") or {}).items():
+        sightings = entry.get("history") if isinstance(entry, dict) else None
+        last = sightings[-1] if isinstance(sightings, list) and sightings else None
+        when = last.get("measured_at") if isinstance(last, dict) else None
+        if isinstance(when, str) and when:
+            out[str(key)] = when
     return out
 
 
@@ -1400,6 +1453,10 @@ def _write_projection(store: dict[str, Any], path: str,
             surfaces = _signed_surfaces(path)
             projection["org_pin"], projection["org_strong"] = _org_strong(store, surfaces)
             projection["org_lone"] = _org_lone(store, surfaces)
+            # Plane phase 2, item E: when each server was last looked at with success (the last
+            # sighting's own time), for the anchor's optional record-age limit. The developer's
+            # own file: it stops neglect, not forgery (spec case G7).
+            projection["org_seen_at"] = _org_seen_at(store)
         proj = projection_path(path)
         tmp = f"{proj}.{os.getpid()}.tmp"
         try:
@@ -1610,8 +1667,12 @@ def record(key: str, rec: dict[str, Any], path: str | None = None,
            keep: int = 50, migrate_from: tuple[str, ...] = (),
            alias: str | None = None, adopt_first: bool = True,
            org: dict[str, Any] | None = None, split_of: str | None = None,
-           converge: bool = False, judged_by: str | None = None) -> dict[str, Any] | None:
+           converge: bool = False, judged_by: str | None = None,
+           launch: str | None = None) -> dict[str, Any] | None:
     """Append `rec` under `key` and return the APPROVED baseline, the whole cycle under one lock.
+
+    `launch`: `launch_digest` of the entry this look started, kept on the ENTRY (LAUNCH_KEY). None
+    leaves what is there untouched, which is what the unattended look relies on.
 
     `split_of`: the asserted key this config-identity record stands in for (SPLIT_OF_KEY).
     `converge`: after writing, take `alias` off other records that carry the same surface
@@ -1652,7 +1713,7 @@ def record(key: str, rec: dict[str, Any], path: str | None = None,
         alias = adhoc_target(alias)      # at the write, so no caller can store a key in a URL
     try:
         return _record_locked(key, rec, path, keep, migrate_from, alias, adopt_first, org,
-                              split_of, converge, judged_by)
+                              split_of, converge, judged_by, launch)
     except Exception:
         # A record that fails must not leave yesterday's row saying ok: the store as it was on
         # disk (nothing half-written is saved) gains a mark, the row goes unverified, and the
@@ -1686,7 +1747,8 @@ def mark_record_failed(key: str, path: str | None = None, when: str | None = Non
 def _record_locked(key: str, rec: dict[str, Any], path: str, keep: int,
                    migrate_from: tuple[str, ...], alias: str | None, adopt_first: bool,
                    org: dict[str, Any] | None, split_of: str | None = None,
-                   converge: bool = False, judged_by: str | None = None) -> dict[str, Any] | None:
+                   converge: bool = False, judged_by: str | None = None,
+                   launch: str | None = None) -> dict[str, Any] | None:
     with locked(path):
         store = load(path)
         adopted = _migrate(store, key, migrate_from, alias)
@@ -1723,6 +1785,8 @@ def _record_locked(key: str, rec: dict[str, Any], path: str, keep: int,
             entry[ORG_REF_KEY] = {k: str(v) for k, v in org.items() if k in ("by", "id")}
         if isinstance(split_of, str) and split_of.startswith("mcp:") and not key.startswith("mcp:"):
             entry[SPLIT_OF_KEY] = split_of
+        if isinstance(launch, str) and re.match(r"^[a-f0-9]{64}$", launch):
+            entry[LAUNCH_KEY] = launch
         append(store, key, rec, keep=keep)
         if converge:
             _converge_alias(store, key, alias)

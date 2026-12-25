@@ -31,7 +31,9 @@ def path() -> Path:
     """`MCPGAWK_ORG`, else beside the history store (a moved store takes this with it)."""
     override = os.environ.get(STORE_ENV)
     if override:
-        return Path(override)
+        from . import state_home
+        if not state_home._ignored():               # D8: not read on a managed machine
+            return Path(override)
     from . import history                          # the ONE module that knows where the store is
     return Path(os.path.dirname(os.path.abspath(history.default_path()))) / "org.json"
 

@@ -27,7 +27,18 @@ def state_home() -> Path:
     """The folder standing in for the home, for mcpgawk's own state. Absolute when overridden:
     a relative root would move with the working directory of whichever command read it."""
     root = os.environ.get(ROOT_ENV)
+    if root and _ignored():
+        root = None                                 # D8: not on a managed machine
     return Path(os.path.abspath(root)) if root else Path.home()
+
+
+def _ignored() -> bool:
+    """On a managed machine the variable is not read (org_trust.env_paths_ignored, D8)."""
+    try:
+        from . import org_trust
+        return org_trust.env_paths_ignored()
+    except Exception:                               # noqa: BLE001 - cannot tell: as before
+        return False
 
 
 def mcpgawk_dir() -> Path:

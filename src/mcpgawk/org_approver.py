@@ -389,6 +389,20 @@ def _trusted(store_path: str, organisation: str, anchor_doc: dict[str, Any] | No
         raise ApproverError(f"cannot check the plane's list: {exc}") from None
 
 
+def _own_list_floor(organisation: str) -> int:
+    """`min_list_version` from this machine's own organisation anchor, when it is trusted and for
+    this organisation; else 0. An approver whose machine carries no floor numbers the next list as
+    before (spec phase 2, case A4)."""
+    try:
+        from . import org_trust
+        a = org_trust.read_org_anchor()
+        if a.status == "trusted" and a.organisation == organisation and a.min_list_version:
+            return int(a.min_list_version)
+    except Exception:                               # noqa: BLE001 - no floor known, never a crash
+        pass
+    return 0
+
+
 def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
          ask: Callable[[str], str], say: Callable[[str], None],
          now: datetime | None = None, renew: bool = False,
@@ -428,11 +442,11 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
         # by THIS key, so the list they come from must verify against keys this machine trusts
         # (its own, plus any listed in the organisation document given with --anchor).
         trusted = _trusted(store_path, organisation, anchor_doc, plane)
-        verdict = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True)
+        verdict = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True, ignore_floor=True)
         if not verdict.ok and verdict.code == "expired" and renew:
             # Decision 6 (FOUNDER "yes", 8 Dec 2026): the list re-signed UNCHANGED is allowed past
             # its 14 days' grace. Signature and key (valid when signed and now) still checked.
-            again = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True,
+            again = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True, ignore_floor=True,
                                               ignore_expiry=True)
             if again.ok:
                 verdict, past_grace = again, True
@@ -599,8 +613,9 @@ def sign(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
         left = list(dict.fromkeys(str(names.get(e["server_id"]) or e["server_id"]) for e in marked))
     # RENEW: a list expires (VALID_DAYS); with nothing new approved it is re-signed unchanged, as the
     # next version, so managed laptops never fall into holding every call when it lapses.
-    cat = {"v": 1, "organisation": organisation, "version": int((cur or {}).get("version") or 0) + 1,
-           "entries": entries}
+    # A4 (phase 2): a floor in THIS approver's own anchor above every list is signed past in one go.
+    version = max(int((cur or {}).get("version") or 0) + 1, _own_list_floor(organisation))
+    cat = {"v": 1, "organisation": organisation, "version": version, "entries": entries}
     doc = org_sign.sign_catalogue(cat, signer, key_id, now=now, valid_days=VALID_DAYS)
     try:
         put = org_plane.call(plane, "PUT", "/api/org/catalogue", signer=signer, key_id=key_id, body=doc)
@@ -819,7 +834,7 @@ def inventory(plane: str, store_path: str, signer: al.Signer, key_id: str, *,
     else:
         try:
             trusted = _trusted(store_path, organisation, anchor_doc, plane)
-            verdict = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True)
+            verdict = org_sign.accept_catalogue(current, trusted, seen=None, now=now, stored=True, ignore_floor=True)
         except ApproverError as exc:
             verdict = org_sign._no("no-trusted-key", str(exc))
         if verdict.ok:

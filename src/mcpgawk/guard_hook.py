@@ -3133,6 +3133,21 @@ _ORG_SEND_OFF: str | None = None
 _USER_SITE_ADDED: str | None = None
 
 
+def _script_in_home(home: str) -> bool:
+    """Whether this hook script sits inside the account's own home (plane phase 2, decision D11,
+    review finding 5b). An install laid down OUTSIDE it (a system-wide or packaged install, which
+    carries its own packages) must not load the account's own packages folder: that folder is the
+    developer's to write, and whatever is in it would run inside the hook. Inside the home the
+    install is the developer's already, and the folder is added as before. Cannot tell: not added
+    (a missing package is then decided later, as a broken install)."""
+    try:
+        here = os.path.realpath(os.path.abspath(__file__))
+        root = os.path.realpath(home)
+        return os.path.commonpath([here, root]) == root
+    except Exception:                               # noqa: BLE001 - cannot tell: do not add it
+        return False
+
+
 def _not_steered() -> None:
     """Under -E: drop the MCPGAWK_*/GAWK_* redirects, put the account's own home in HOME before any
     path is derived, and add the account's own user site (site.addsitedir: its .pth files are
@@ -3156,7 +3171,7 @@ def _not_steered() -> None:
         os.environ["USERPROFILE"] = home
     DEFAULT_HISTORY = _account_history(home)
     DEFAULT_BEHAVIOUR = Path(home) / ".gawk" / "behaviour.json"
-    if sys.flags.no_user_site:
+    if sys.flags.no_user_site and _script_in_home(home):
         try:
             usersite = _account_user_site(home)
             if usersite:

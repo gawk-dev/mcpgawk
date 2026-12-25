@@ -758,6 +758,15 @@ def _watch(args: list[str]) -> int:
     said = hook_watch.watch_all()
     for w in said:
         print(f"  {w['message']}")
+    # A laptop with a TRUSTED organisation anchor looks again at approved servers whose record is
+    # getting old (spec plane phase 2, item B): after the hooks, before the send, so the report
+    # carries what was just seen. Without that anchor it reads nothing and scans nothing, as
+    # before. Any fault is swallowed: the pass still repaired the hooks and still sends.
+    try:
+        from . import org_rescan
+        org_rescan.run()
+    except Exception:                              # noqa: BLE001
+        pass
     # A machine that JOINED an organisation reports on the same 15-minute pass (FOUNDER
     # 2026-11-20 "2. yes"). Unjoined machines send nothing; a failure never stops this pass.
     try:

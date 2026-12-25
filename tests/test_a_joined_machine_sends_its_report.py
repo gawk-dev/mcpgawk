@@ -177,9 +177,17 @@ def test_the_everyday_status_stays_quiet_until_28_days_over(joined):
 
 
 def test_the_switch_turns_sending_off(joined, monkeypatch):
+    """Plane phase 2, decision D8 (case W9): only on a machine with NO trusted organisation anchor.
+    With one (this fixture's), the switch is not honoured and the report goes (to this test's own
+    fake). Both halves in full: tests/test_the_send_switch_on_a_managed_machine.py."""
     state, sent, _ = joined
     monkeypatch.setenv(org_send.OFF_ENV, "1")
-    assert org_send.send(force=True)["result"] == "off" and not sent
+    out = org_send.send(force=True)
+    assert out["result"] == "sent" and out["off_ignored"] is True and len(sent) == 1
+    from types import SimpleNamespace
+    from mcpgawk import org_trust
+    monkeypatch.setattr(org_trust, "read_org_anchor", lambda: SimpleNamespace(status="absent", plane=None))
+    assert org_send.send(force=True) == {"result": "off"} and len(sent) == 1
 
 
 def test_the_token_and_key_are_never_printed(joined, capsys):

@@ -121,6 +121,26 @@ def _run(command: str, stdin: str, timeout: float) -> tuple[int | None, str, str
         return None, "", ""
 
 
+#: Plane phase 2, item F (I3, decision D11). Wording by Claude, approved 25 Dec 2026 (the founder's "yes", plan D31): the spec gives the
+#: behaviour and no string. Said, never a failure: every install made without an installer
+#: package is the developer's own to change, and the check must keep working there.
+HOOK_WRITABLE = ("  ! this account can change the hook this file names: {why}. A program running as "
+                 "this account could replace the hook. Install mcpgawk where only an administrator "
+                 "can write, then print the file from that install.")
+HOOK_NOT_WRITABLE = ("  ✓ this account cannot change the Python or the hook script this file names, "
+                     "or any folder above them.")
+
+
+def writable_lines(command: str) -> list[str]:
+    """What `--check` says about whether the account running it can rewrite the hook."""
+    from . import guard, hook_access
+    m = guard._HOOK_CMD.match(command or "")
+    if m is None:
+        return []
+    why = hook_access.install_writable(m.group(1), m.group(2))
+    return [HOOK_WRITABLE.format(why=why) if why else HOOK_NOT_WRITABLE]
+
+
 def check(agent: str = "claude-code", say=print) -> int:
     from . import guard, guard_hook, org_managed
     name, fmt = NAMES[agent]
@@ -138,6 +158,8 @@ def check(agent: str = "claude-code", say=print) -> int:
             for line in org_managed.fix_lines(agent):
                 say(f"    {line}")
         return 3
+    for line in writable_lines(command):
+        say(line)
     call_id = f"mcpgawk-check-{uuid.uuid4().hex}"
     server = f"mcpgawk-check-{call_id[-12:]}"
     # Claimed first, so the hook writes no row for this call (see the module docstring).

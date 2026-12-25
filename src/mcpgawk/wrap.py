@@ -90,6 +90,9 @@ class Session:
         #: The server command this wrap launched (set by `run`), and the login fingerprint of OUR
         #: config entry, looked up once at the first baseline (None = no login, or not certain).
         self.argv: list[str] = []
+        #: True in organisation mode (`run`): the organisation half decides and logs each call
+        #: (`org_wrap`), so `check_call` only counts it.
+        self.org_decides = False
         self.credential_fingerprint: str | None = None
         self.fingerprint_looked_up = False
 
@@ -211,7 +214,12 @@ def record_baseline(session: Session, *, now: str | None = None) -> str | None:
         sn = _snapshot(session)
         m = _measure(sn)
         stamp = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
-        sighting = _record_sighting(sn, m, now=stamp)
+        # The launch line this session started, as a person's scan keeps it (plane phase 2, item
+        # B): the 15-minute job compares a config entry's command against it before starting it.
+        # ONLY on an organisation laptop: on a personal machine `wrap` writes what it always wrote.
+        launch = (history.launch_digest({"command": session.argv[0], "args": session.argv[1:]})
+                  if session.org_decides and session.argv else None)
+        sighting = _record_sighting(sn, m, now=stamp, launch=launch)
         session.recorded = True
         session.recorded_surface = surface
         # The key the sighting was written under (C4/C5: a split already in the store holds), so
@@ -276,6 +284,8 @@ def check_call(session: Session, message: dict[str, Any]) -> None:
         if not isinstance(tool, str) or not tool:
             return
         session.calls += 1
+        if session.org_decides:
+            return
         key = session.key
         name = session.config_name or session.server_name or key or "unknown"
         if not key:
@@ -485,8 +495,16 @@ def _check_served(session: Session, uri: str, result: dict[str, Any]) -> None:
             return
 
 
+#: On a managed laptop the organisation half could not be set up: the server is not started
+#: (the nearest fail-closed form of spec string S29, which is a tool result; there is no session
+#: to answer in). Wording approved 25 Dec 2026 (the founder's "yes", plan D31).
+ORG_CANNOT_START = ("this laptop is managed by your organisation and mcpgawk's check of {server} "
+                    "could not run ({why}). Nothing runs unchecked; your IT team can repair mcpgawk.")
+
+
 def _pump(src: BinaryIO, dst: BinaryIO, session: Session, *, from_client: bool,
-          close_dst: bool = False) -> None:
+          close_dst: bool = False, org: Any = None, client: BinaryIO | None = None,
+          client_lock: Any = None) -> None:
     """Copy one direction, line by line, observing as it goes.
 
     Line-framed because that is what MCP stdio is. A message we cannot parse is still forwarded
@@ -495,8 +513,15 @@ def _pump(src: BinaryIO, dst: BinaryIO, session: Session, *, from_client: bool,
     `close_dst` is only ever true for the client→server direction, where the child must see EOF.
     The client's stdout belongs to whoever started us and closing it is not ours to do — the first
     version closed both, which shut the stream the responses were still being written to.
+
+    `org` (plane phase 2, item A): the organisation half, on a laptop with an organisation anchor
+    file. None everywhere else, and then not one line below the first `if` differs from before.
     """
     try:
+        if org is not None:
+            _pump_org(src, dst, session, org, from_client=from_client, client=client,
+                      client_lock=client_lock)
+            return
         for line in iter(src.readline, b""):
             # OBSERVE FIRST, THEN FORWARD. Forwarding first let the client see a tools/list
             # response and send its next call before this thread had recorded the baseline, so a
@@ -518,6 +543,55 @@ def _pump(src: BinaryIO, dst: BinaryIO, session: Session, *, from_client: bool,
                 pass
 
 
+def _pump_org(src: BinaryIO, dst: BinaryIO, session: Session, org: Any, *, from_client: bool,
+              client: BinaryIO | None, client_lock: Any) -> None:
+    """One direction in ORGANISATION MODE (spec plane phase 2, item A). The forward-or-hold
+    decision is `org`'s (`org_wrap.OrgSession`), whose every fault is a hold; it sits OUTSIDE
+    `observe`, whose every fault lets traffic through. Rule 1 changes here and only here: a held
+    tool is taken out of a list, and a held call is answered by us and never reaches the server.
+    Both directions write to the agent's stream, so each write to it takes the one lock."""
+    for line in iter(src.readline, b""):
+        if from_client:
+            out, answers, held = org.from_client(line)
+            if out is not None:
+                if not held:
+                    observe(session, line, from_client=True)    # as ever: record, never decide
+                try:
+                    dst.write(out)
+                    dst.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    return
+            if answers and client is not None:
+                try:
+                    with client_lock:
+                        for a in answers:
+                            client.write(a)
+                        client.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    return
+            continue
+        observe(session, line, from_client=False)    # the list as the server sent it is recorded
+        out = org.from_server(line)
+        try:
+            with client_lock:
+                dst.write(out)
+                dst.flush()
+        except (BrokenPipeError, ValueError, OSError):
+            return
+
+
+def _org_half(session: Session) -> Any:
+    """The organisation half for this session, or None on a machine with no organisation anchor
+    file (free mode: nothing below changes). Raises when it cannot be told or cannot be built: on
+    a managed laptop a fault of ours is a hold (D2), so `run` then starts nothing."""
+    from . import org_wrap
+    if not org_wrap.active():
+        return None
+    session.org_decides = True
+    return org_wrap.OrgSession(config_name=session.config_name, argv=session.argv,
+                               note=lambda msg: _note(session, msg))
+
+
 def run(argv: list[str], *, name: str | None = None,
         stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -> int:
     """Launch the real server and sit in the middle of its session. Returns its exit code."""
@@ -532,6 +606,12 @@ def run(argv: list[str], *, name: str | None = None,
     # `GITHUB_TOKEN=keychain:gh-work` in the config becomes the real token HERE, in the child's
     # environment only. Our own environment keeps the reference; a reference that does not resolve
     # refuses to start the server (inject.py: fail closed, name the reference, never a value).
+    try:
+        org = _org_half(session)
+    except Exception as exc:                       # noqa: BLE001 - cannot tell is not "personal"
+        print(f"mcpgawk wrap: {ORG_CANNOT_START.format(server=session.label, why=type(exc).__name__)}",
+              file=sys.stderr)
+        return 1
     from . import inject
     try:
         env = inject.child_env(os.environ.copy())
@@ -544,10 +624,11 @@ def run(argv: list[str], *, name: str | None = None,
     except OSError as exc:
         print(f"mcpgawk wrap: could not start {argv[0]!r}: {exc}", file=sys.stderr)
         return 127
+    extra = {} if org is None else {"org": org, "client": cout, "client_lock": threading.Lock()}
     up = threading.Thread(target=_pump, args=(cin, proc.stdin, session),
-                          kwargs={"from_client": True, "close_dst": True}, daemon=True)
+                          kwargs={"from_client": True, "close_dst": True, **extra}, daemon=True)
     down = threading.Thread(target=_pump, args=(proc.stdout, cout, session),
-                            kwargs={"from_client": False}, daemon=True)
+                            kwargs={"from_client": False, **extra}, daemon=True)
     up.start()
     down.start()
     code = proc.wait()

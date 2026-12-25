@@ -255,7 +255,8 @@ def _strings(path: Path) -> list[tuple[int, str]]:
             if t.type == tokenize.STRING and t.start[0] not in docs]
 
 
-@pytest.mark.parametrize("module", ["guard_hook.py", "org_mode.py", "org_guard.py", "org_sign.py"])
+@pytest.mark.parametrize("module", ["guard_hook.py", "org_mode.py", "org_guard.py", "org_sign.py",
+                                    "org_wrap.py", "org_rescan.py"])   # the last two: review 25 Dec 2026, L8
 def test_no_string_the_hook_can_say_calls_a_call_held(module):
     """The hook and the organisation modules it loads: no string in them may say held, holding or
     holds (none of theirs is a server's state)."""

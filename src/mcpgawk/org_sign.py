@@ -178,14 +178,25 @@ class Verdict:
     grace_ends: str = ""
 
 
+#: Phase 2 string S3 (wording approved 25 Dec 2026 (the founder's "yes", plan D31)): the reason kept when a list is below the anchor's floor.
+BELOW_LIST_FLOOR_WHY = "version {n} is below version {floor}, the lowest your organisation allows on this laptop"
+
+
 def _no(code: str, why: str) -> Verdict:
     return Verdict(False, code, why)
 
 
 def accept_catalogue(signed: Any, anchor: Any, *, seen: Seen | None, now: datetime,
-                     stored: bool = False, ignore_expiry: bool = False) -> Verdict:
+                     stored: bool = False, ignore_expiry: bool = False,
+                     ignore_floor: bool = False) -> Verdict:
     """Whether this machine may use `signed`. Codes: no-anchor, malformed, wrong-organisation,
-    unknown-key, bad-signature, not-yet-valid, expired, older-version; and on success "" or "grace".
+    unknown-key, bad-signature, not-yet-valid, expired, below-list-floor, older-version; and on
+    success "" or "grace".
+
+    `ignore_floor` (phase 2, item D part 1) is for the approver's own reads and the plane: the
+    anchor's `min_list_version` is a LAPTOP setting. An approver must be able to read an old list
+    to sign the next one, and the plane's copy of the anchor is never updated. Never use it to
+    decide whether a laptop may USE a list.
 
     `stored` is True for the list this laptop already accepted (the guard re-checks it on every call):
     it alone may be used inside the grace after expiry. A list arriving now must be current.
@@ -233,6 +244,9 @@ def accept_catalogue(signed: Any, anchor: Any, *, seen: Seen | None, now: dateti
             return _no("expired", f"it expired at {cat['expires_at']}"
                                   + ("" if not stored else f" and the grace ended at {_stamp(grace_ends)}"))
         in_grace = True
+    floor = getattr(anchor, "min_list_version", None)
+    if floor is not None and not ignore_floor and cat["version"] < floor:
+        return _no("below-list-floor", BELOW_LIST_FLOOR_WHY.format(n=cat["version"], floor=floor))
     digest = hashlib.sha256(approval_lock.canonical(signed)).hexdigest()
     if seen is not None and (cat["version"] < seen.version
                              or (cat["version"] == seen.version and digest != seen.digest)):
