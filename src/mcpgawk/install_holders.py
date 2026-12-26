@@ -128,7 +128,15 @@ def holders(table: Callable[[], tuple[dict[int, int], dict[int, str]]] | None = 
     return found
 
 
-def said(found: Counter) -> str:
+#: What a holder no agent started may be. The second names a running plane, for a Platform build
+#: only (25 Dec 2026: `mcpgawk plane serve` held the install and the line
+#: named only the panel). Which command a copy runs is not read, so the words say what it may be.
+OTHER_COPY = "the panel, or a window left running"
+# Approved 26 Dec 2026 (the founder's "yes")
+OTHER_COPY_PLANE = "the panel, a running `mcpgawk plane serve`, or a window left running"
+
+
+def said(found: Counter, plane: bool = False) -> str:
     """The holders as a person would name them: "Claude Code (running 2 copies of mcpgawk)",
     "1 other copy of mcpgawk (the panel, or a window left running)"."""
     def copies(n: int) -> str:
@@ -138,5 +146,6 @@ def said(found: Counter) -> str:
     other = found.get(NO_AGENT, 0)
     if other:
         n, rest = copies(other).split(" ", 1)
-        parts.append(f"{n} {'other ' if parts else ''}{rest} (the panel, or a window left running)")
+        parts.append(f"{n} {'other ' if parts else ''}{rest} "
+                     f"({OTHER_COPY_PLANE if plane else OTHER_COPY})")
     return ", ".join(parts)

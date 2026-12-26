@@ -15,7 +15,10 @@ sweep removes claims after an hour (guard_hook.CLAIM_KEEP_S).
 
 What it proves: the command in the file runs and blocks a call to a server nobody can have
 approved (its name holds a fresh random part). It does NOT prove the agent loaded the file: the
-"hook in a real session" check in `mcpgawk org status` (org_ticks) shows that.
+"hook in a real session" check in `mcpgawk org status` (org_ticks) shows that. For Claude Code the
+file may not be loaded at all: a higher-ranked managed source makes it ignore managed files
+(org_managed's docstring). `--check` says so each time, and says when a device-management policy
+for Claude Code is on this machine (`higher_source_lines`).
 
 Exits, from the CLI's table: 0 the file is there and the hook blocked; 1 the hook ran but did not
 block, or did not answer in time; 3 no file, or its hook cannot run (in this account, or, since
@@ -141,6 +144,76 @@ def writable_lines(command: str) -> list[str]:
     return [HOOK_WRITABLE.format(why=why) if why else HOOK_NOT_WRITABLE]
 
 
+# Approved 26 Dec 2026 (the founder's "yes")
+#: Which of its keys count as policy settings is not read here, so this does not say the file IS
+#: ignored: it says a policy is present and what follows if it carries a policy setting.
+HIGHER_SOURCE_PRESENT = ("  ! a device-management policy for Claude Code is present on this "
+                         "machine ({what}). If it carries a policy setting, Claude Code ignores "
+                         "this file and the hook in it. Check with /status in Claude Code.")
+# Approved 26 Dec 2026 (the founder's "yes")
+HIGHER_SOURCE_COMBINES = ("  a device-management policy for Claude Code is present on this "
+                          "machine ({what}) and is set to combine sources. If it is your "
+                          "highest-ranked source, Claude Code 2.1.242 or later reads this file as "
+                          "well. Check with /status in Claude Code.")
+# Approved 26 Dec 2026 (the founder's "yes")
+HIGHER_SOURCE_HAS_HOOK = ("  a device-management policy for Claude Code is present on this "
+                          "machine ({what}) and carries mcpgawk's guard hook itself. Check with "
+                          "/status in Claude Code.")
+
+#: The device-management policy's place in the Windows registry (managed_policy._windows_registry).
+WINDOWS_POLICY_KEY = r"HKLM\SOFTWARE\Policies\ClaudeCode"
+
+
+def _device_policies() -> list[tuple[str, dict[str, Any]]]:
+    """(where, document) for each device-management policy for Claude Code that can be read on this
+    machine and carries a key. Read-only. Server-managed settings are not looked for, by choice:
+    managed_policy reads a saved copy in the user's home, which is not proof of what the server
+    delivers now."""
+    import plistlib
+
+    from . import managed_policy
+    out: list[tuple[str, dict[str, Any]]] = []
+    for p in managed_policy._mdm_plists():
+        try:
+            doc = plistlib.loads(p.read_bytes())
+        except Exception:                          # noqa: BLE001 - absent or unreadable
+            continue
+        if isinstance(doc, dict) and doc:
+            out.append((str(p), doc))
+            break
+    out += [(WINDOWS_POLICY_KEY, doc) for doc in managed_policy._windows_registry() if doc]
+    return out
+
+
+def higher_source_lines(where: str) -> list[str]:
+    """What `--check` says, for Claude Code, about whether the placed FILE is used at all. Nothing
+    when our hook was found in a device-management policy or in server-managed settings."""
+    from . import org_managed
+    if not os.path.isabs(where):
+        return []                                  # the hook sits in a higher source, not a file
+    lines = [f"  {org_managed.MANAGED_FILE_RANK_WORDS}"]
+    try:
+        found = _device_policies()
+    except Exception:                              # noqa: BLE001 - cannot read is "none seen"
+        found = []
+    from . import guard
+    for what, doc in found[:1]:
+        try:
+            ours = bool(guard._our_entries(doc.get("hooks") or {}))
+        except Exception:                          # noqa: BLE001 - unreadable hooks are not ours
+            ours = False
+        if ours:
+            words = HIGHER_SOURCE_HAS_HOOK
+        elif doc.get("managedSourcesBehavior") == "merge":
+            # Only the documented value, as written: how Claude Code treats another letter case
+            # is not known, so any other value gets the general sentence.
+            words = HIGHER_SOURCE_COMBINES
+        else:
+            words = HIGHER_SOURCE_PRESENT
+        lines.append(words.format(what=what))
+    return lines
+
+
 def check(agent: str = "claude-code", say=print) -> int:
     from . import guard, guard_hook, org_managed
     name, fmt = NAMES[agent]
@@ -152,6 +225,9 @@ def check(agent: str = "claude-code", say=print) -> int:
             + (" --agent codex" if agent == "codex" else ""))
         return 3
     say(f"  file: {where}")
+    if agent == "claude-code":
+        for line in higher_source_lines(where):
+            say(line)
     if why:
         say(f"  ✗ {why}.")
         if "account" in why:

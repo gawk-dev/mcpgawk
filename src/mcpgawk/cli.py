@@ -2985,11 +2985,32 @@ _PLATFORM_UNAVAILABLE = (
 )
 
 
-def plane_not_here_words(command: str, *, paid: bool) -> str:
+# Approved 26 Dec 2026 (the founder's "yes")
+#: `mcpgawk login` on the free build fetches and installs the Platform build (the ImportError
+#: branch of `_run_account_command` below; engine_fetch.login_with_fetch). Read from the code, not
+#: run for a plane's host, and not on Windows.
+PLANE_DATA_HERE_NO_PLATFORM = (
+    "mcpgawk {command}: not run. This machine has a plane's data at {path}, but the mcpgawk "
+    "Platform build that runs the plane is not installed here: this is the free build. If you "
+    "have a licence key, run `mcpgawk login` and give it: that fetches the Platform build and "
+    "installs it here. If you installed from a Platform wheel and a licence file, install the "
+    "wheel again (docs/plane-self-hosting.md, section \"Upgrade\"). Then run this command again. "
+    "This command changed nothing in that folder.")
+
+
+def plane_not_here_words(command: str, *, paid: bool, data: str | None = None) -> str:
     """A8 (W12, demo dry run 14 Dec 2026): a `plane` command on a machine with no plane. It was
     offered a "7-day free trial"; the plane runs on the machine that hosts it, so say that it is not
     here and where it runs: the plane this laptop reports to, when the organisation anchor names
-    one. PROPOSED wording (docs/words-demo-fix-batch-2026-12-15.md)."""
+    one. PROPOSED wording (docs/words-demo-fix-batch-2026-12-15.md).
+
+    25 Dec 2026: the free build said "this laptop reports to the plane at ..." on the machine that
+    HOSTS that plane, after an upgrade from PyPI had replaced its Platform build. `data` is a
+    folder on this machine that holds a plane's database (plane_host.data_folder): then the answer
+    says what is seen and how to put the plane back, and says nothing of why the build is free."""
+    if data and not paid:
+        from . import plane_host
+        return PLANE_DATA_HERE_NO_PLATFORM.format(command=command, path=plane_host.shown(data))
     try:
         from . import org_send
         url = org_send.plane()
@@ -3024,7 +3045,11 @@ def _run_platform_capability(capability: str, rest: list[str]) -> int:
             # Not something a licence would unlock: say what it is, not where to buy.
             print(f"mcpgawk {capability}: {WITHDRAWN_CAPABILITIES[capability]}", file=sys.stderr)
             return 3
-        _msg = (plane_not_here_words("plane", paid=False) if capability == "plane" else
+        _data = None
+        if capability == "plane":
+            from . import plane_host
+            _data = plane_host.data_folder(rest)
+        _msg = (plane_not_here_words("plane", paid=False, data=_data) if capability == "plane" else
                 _PLATFORM_UNAVAILABLE.format(capability=capability, cap=capability,
                                              desc=PLATFORM_CAPABILITIES[capability]))
         if _absent_help(capability, rest, _msg):

@@ -181,6 +181,9 @@ def currency_line(fetch=supplychain._get_json, live: bool = False) -> str:
     if have is None or newest is None:
         return f"newest on PyPI is {latest} (could not compare version numbers){stale_note}"
     if newest > have:
+        if _paid_build():
+            return (PAID_OUT_OF_DATE.format(latest=latest, how=_paid_upgrade(_plane_folder()))
+                    + _windows_upgrade_note(live, plane_aware=True))
         return (f"OUT OF DATE — {latest} is newer. Upgrade: "
                 f"uv tool install --force mcpgawk   (or: pip install --upgrade mcpgawk)"
                 + _windows_upgrade_note(live))
@@ -205,7 +208,76 @@ UPGRADE_CANNOT_TELL = (" On Windows, close every agent session (Claude Code, Cod
                        + UPGRADE_HALF_WAY)
 
 
-def _windows_upgrade_note(live: bool = False) -> str:
+# ---- the Platform build (25 Dec 2026) ---------------------------------------------------------
+# A Windows laptop that hosts a plane from the Platform wheel followed the PyPI line above. PyPI
+# holds only the free build: the plane was removed, and the install failed half-way first because
+# `mcpgawk plane serve` was running. `mcpgawk login` on a Platform build only saves the key
+# (gawk_platform/cli.py `_cmd_login`), it installs nothing; on the free build it fetches and
+# installs the Platform build. So a Platform build has two lines, below.
+
+#: How every file of the plane kit names the guide (deploy/plane/*). It has no published address.
+PLANE_GUIDE = 'docs/plane-self-hosting.md, section "Upgrade"'
+
+# Approved 26 Dec 2026 (the founder's "yes")
+#: A plane's data is known to be on this machine. No PyPI command, no `login`: this is a host.
+PAID_UPGRADE_PLANE_HERE = (
+    "This is the mcpgawk Platform build and this machine has a plane's data at {path}. Do not "
+    "upgrade from PyPI: PyPI holds the free build, which cannot run the plane. Stop the plane, "
+    "install the newer Platform wheel over this one (" + PLANE_GUIDE + "), then start it again. "
+    "To get the wheel, reply to your purchase email.")
+# Approved 26 Dec 2026 (the founder's "yes")
+#: No plane's data is known here. The two steps are what the code does, read and NOT RUN: PyPI
+#: gives the free build; `mcpgawk login` on a free build asks for the key, fetches the Platform
+#: build the licence server names and installs it where this one lives (cli.py, the ImportError
+#: branch of the account commands; engine_fetch.login_with_fetch, install_argv). Which version
+#: the server sends is not checked here. The plane sentence comes first: a host must not follow
+#: the command (25 Dec 2026).
+PAID_UPGRADE = (
+    "This is the mcpgawk Platform build. PyPI holds only the free build. If this machine runs a "
+    "plane, do not upgrade from PyPI: read " + PLANE_GUIDE + ". Otherwise, with your licence "
+    "key: run `uv tool install --force mcpgawk` (or: pip install --upgrade mcpgawk), then "
+    "`mcpgawk login` and give your key, which fetches the Platform build again. Between the two "
+    "steps this machine has the free build.")
+# Approved 26 Dec 2026 (the founder's "yes")
+PAID_OUT_OF_DATE = "OUT OF DATE: {latest} is newer. {how}"
+# Approved 26 Dec 2026 (the founder's "yes")
+PAID_ADVISORY = "mcpgawk {latest} is out (you have {installed}). {how}"
+# Approved 26 Dec 2026 (the founder's "yes")
+UPGRADE_PLANE_TASK = (" A scheduled task or service that starts the plane is not a running copy "
+                      "and is not in that list: stop it too, or it starts the plane again "
+                      "during the upgrade.")
+# Approved 26 Dec 2026 (the founder's "yes")
+UPGRADE_PLANE_TASK_ALONE = (" A scheduled task or service that starts the plane is not a running "
+                            "copy: stop it too, or it starts the plane during the upgrade.")
+# Approved 26 Dec 2026 (the founder's "yes")
+UPGRADE_CANNOT_TELL_PLANE = (" On Windows, close every agent session (Claude Code, Codex and the "
+                             "like), the mcpgawk panel, a running `mcpgawk plane serve` and any "
+                             "other window running mcpgawk first." + UPGRADE_HALF_WAY)
+
+
+def _paid_build() -> bool:
+    """The one place this module asks which build it is (tests replace it)."""
+    from . import plane_host
+    return plane_host.paid_build()
+
+
+def _plane_folder() -> str | None:
+    """A plane's data folder on this machine, when one is known (plane_host), else None."""
+    try:
+        from . import plane_host
+        return plane_host.data_folder()
+    except Exception:                              # noqa: BLE001 — an advisory must never fail
+        return None
+
+
+def _paid_upgrade(plane: str | None) -> str:
+    if plane:
+        from . import plane_host
+        return PAID_UPGRADE_PLANE_HERE.format(path=plane_host.shown(plane))
+    return PAID_UPGRADE
+
+
+def _windows_upgrade_note(live: bool = False, plane_aware: bool = False) -> str:
     """W38, Windows laptop 2026-11-22: a running mcpgawk (the panel, `mcpgawk mcp`) locks its own
     folder on Windows, and `uv tool install --force` then fails half-way and leaves mcpgawk removed,
     with the hook blocking every MCP call. Say so before the person upgrades.
@@ -220,18 +292,25 @@ def _windows_upgrade_note(live: bool = False) -> str:
     a cost to put on each call."""
     if sys.platform != "win32":
         return ""
+    # `plane_aware`: a Platform build only. The free build runs no plane, so a free build beside a
+    # plane's data reads the same words as any free build. Then a running
+    # `plane serve` is named among what to close, and one sentence covers the scheduled task or
+    # service that starts the plane, which no process list shows. Nothing lists scheduled tasks.
+    cannot_tell = (UPGRADE_CANNOT_TELL_PLANE + UPGRADE_PLANE_TASK_ALONE if plane_aware
+                   else UPGRADE_CANNOT_TELL)
     if not live:
-        return UPGRADE_CANNOT_TELL
+        return cannot_tell
     try:
         from . import install_holders
         found = install_holders.holders()
         if found is None:
-            return UPGRADE_CANNOT_TELL
+            return cannot_tell
         if not found:
-            return UPGRADE_NONE_RUNNING
-        return UPGRADE_CLOSE_THESE.format(who=install_holders.said(found))
+            return UPGRADE_NONE_RUNNING + (UPGRADE_PLANE_TASK_ALONE if plane_aware else "")
+        return (UPGRADE_CLOSE_THESE.format(who=install_holders.said(found, plane=plane_aware))
+                + (UPGRADE_PLANE_TASK if plane_aware else ""))
     except Exception:                              # noqa: BLE001 — an advisory must never fail
-        return UPGRADE_CANNOT_TELL
+        return cannot_tell
 
 
 def advisory(fetch=supplychain._get_json) -> str | None:
@@ -250,6 +329,10 @@ def advisory(fetch=supplychain._get_json) -> str | None:
         have, newest = _parse(installed), _parse(latest)
         if have is None or newest is None or newest <= have:
             return None
+        if _paid_build():
+            return (PAID_ADVISORY.format(latest=latest, installed=installed,
+                                         how=_paid_upgrade(_plane_folder()))
+                    + _windows_upgrade_note(plane_aware=True))
         return (f"mcpgawk {latest} is out (you have {installed}) — a stale scanner misses what "
                 f"newer checks catch. Upgrade: uv tool install --force mcpgawk"
                 + _windows_upgrade_note())

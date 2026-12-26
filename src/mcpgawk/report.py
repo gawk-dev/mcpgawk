@@ -159,7 +159,8 @@ def _environment() -> tuple[Section, str, str]:
     from .staleness import currency_line
 
     try:
-        currency = currency_line()
+        # The Platform line can name a plane's data folder on this machine.
+        currency = scrub_paths(currency_line())
     except Exception as exc:                                     # noqa: BLE001
         currency = f"could not check ({type(exc).__name__})"
 

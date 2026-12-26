@@ -15,6 +15,16 @@ hooks.md, read 7 Dec 2026):
   * `onFailure: "block"` (Claude Code 2.1.295 and later, CLAUDE_ONFAILURE_MIN) refuses the call when the hook fails or
     times out; older versions ignore it, so the launcher's `|| exit 2` is the floor (guard._join).
 
+WHEN THE FILE IS NOT USED AT ALL (vendor page managed-settings.md as read 25 Dec 2026; NOT measured
+on a managed machine). Claude Code ranks its managed sources: 1 server-managed settings; 2 a
+device-management policy (macOS managed preferences, Windows HKLM); 3 the managed settings files
+(managed-settings.json and managed-settings.d/*.json, merged). By default it uses the highest-ranked
+source that delivers at least one policy key and ignores the rest. This drop-in is rank 3. So every
+bullet above holds only where files are the source in use, or where the highest-ranked source is
+set to combine sources (Claude Code 2.1.242 or later). mcpgawk never writes or prints that setting:
+it changes how an organisation's other policies combine, which is the administrator's decision.
+The printed notes and `--check` say this (MANAGED_FILE_RANK_WORDS).
+
 The entry is guard.build_entry's, the same one every writer uses (W37), built in ORGANISATION mode
 whatever this machine's mode is today: the file exists to be placed on an organisation machine.
 Printing only. Placing it under the system folder needs an administrator, and this module never
@@ -63,11 +73,24 @@ CODEX_NO_MIN_VERSION_WORDS = (
 
 #: Read after any managed-settings.json and earlier-named drop-ins; a later file wins only on a
 #: single value, and the hook list is combined, so the name does not decide whether it runs.
+#: Whether managed FILES are read at all is decided elsewhere (the module docstring's ranking).
 FILE_NAME = "50-mcpgawk-guard.json"
+
+# Approved 26 Dec 2026 (the founder's "yes")
+#: From the vendor's page as read on 25 Dec 2026; not measured on a managed machine.
+MANAGED_FILE_RANK_WORDS = (
+    "Claude Code uses this file only when it has no higher-ranked managed source: server-managed "
+    "settings, or a device-management policy, that carries a policy setting. With one of those, "
+    "Claude Code ignores this file and the hook in it, unless your administrator has set that "
+    "source to combine sources. To see which source is in use, run /status in Claude Code and "
+    "read \"Setting sources\". mcpgawk does not check for server-managed settings. "
+    "This is from Claude Code's own documentation as read on 25 Dec 2026; mcpgawk has not "
+    "measured it on a managed machine.")
 
 
 def drop_in_path() -> Path:
-    """Where Claude Code reads it on this platform (managed_policy's own system folder)."""
+    """Where Claude Code looks for it on this platform (managed_policy's own system folder). It
+    reads the file only when managed files are the source in use (MANAGED_FILE_RANK_WORDS)."""
     from . import managed_policy
     return managed_policy._system_dirs()[0] / "managed-settings.d" / FILE_NAME
 
@@ -254,6 +277,7 @@ def notes(path: Path | None = None) -> str:
         f"Place this file at {where} (an administrator does this; it needs admin rights).",
         "Claude Code then runs mcpgawk's guard hook on every MCP call on this machine, and a "
         "user's own settings cannot turn it off.",
+        MANAGED_FILE_RANK_WORDS,
         f"If the hook cannot run, Claude Code {CLAUDE_ONFAILURE_MIN} or later blocks the call.",
         CLAUDE_MIN_VERSION_WORDS.format(min=CLAUDE_ONFAILURE_MIN),
         "The file names this install's Python and hook script, which every account on this "
