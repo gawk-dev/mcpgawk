@@ -1126,6 +1126,16 @@ def build_parser() -> argparse.ArgumentParser:
                     default="claude-code",
                     help="with managed-files: which agent's file (default claude-code; codex "
                          "prints requirements.toml lines)")
+    og.add_argument("--form", dest="org_form",
+                    choices=["file", "profile", "profile-keys", "registry", "server"],
+                    default=None,
+                    # Approved 26 Dec 2026 (the founder's "Yes")
+                    help="with managed-files --print: the form to print the Claude Code hook "
+                         "settings in. file (the default): a managed settings file. profile: a "
+                         "complete macOS device-management profile. profile-keys: the keys to "
+                         "add to a profile you already have. registry: the Windows policy key, "
+                         "as .reg text. server: the JSON for server-managed settings. mcpgawk "
+                         "only prints; an administrator delivers it. Claude Code only")
     og.add_argument("--tool-names", action="store_true",
                     help="include the names of changed tools (off by default)")
     og.add_argument("--hostname", action="store_true",
@@ -4468,7 +4478,8 @@ def _main_body(argv: list[str] | None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw or raw[0] != "scan":
         code = _dispatch(argv)
-        _staleness_advisory()
+        if not _prints_only(raw):
+            _staleness_advisory()
         return code
 
     # `--no-track` means "measure but write nothing" — the run log included. It is the flag the
@@ -4530,6 +4541,24 @@ def _tracked_scan(raw: list[str], argv: list[str] | None = None) -> int:
         runlog.finish_run(run_id, runlog.FINDINGS if code else runlog.OK,
                           {"exit_code": code, **_who})
     return code
+
+
+def _write_bytes_to_stdout(data: bytes) -> None:
+    """The bytes as they are. A text stream on Windows would turn CRLF into CR CR LF, and an ASCII
+    one would fail on a path outside ASCII. A stream with no byte layer gets the text."""
+    sys.stdout.flush()
+    raw = getattr(sys.stdout, "buffer", None)
+    if raw is None:
+        sys.stdout.write(data.decode("utf-8"))
+        return
+    raw.write(data)
+    raw.flush()
+
+
+def _prints_only(raw: list[str]) -> bool:
+    """`org managed-files --print`: its output is a payload an administrator saves or pipes on, so
+    the run asks the network nothing and writes no file (phase 3, item A)."""
+    return raw[:2] == ["org", "managed-files"] and "--print" in raw
 
 
 def _staleness_advisory() -> None:
@@ -4871,6 +4900,15 @@ def _dispatch(argv: list[str] | None = None) -> int:
         if args.org_check and args.org_print:
             print("mcpgawk org managed-files: use --print or --check, not both.", file=sys.stderr)
             return 2
+        form = args.org_form or "file"
+        if args.org_form and (args.org_check or not args.org_print):
+            # Approved 26 Dec 2026 (the founder's "Yes")
+            print("mcpgawk org managed-files: --form goes with --print. Nothing was printed.",
+                  file=sys.stderr)
+            return 2
+        if args.org_agent == "codex" and form != "file":
+            print(org_managed.CODEX_HAS_NO_FORM_WORDS.format(form=form), file=sys.stderr)
+            return 2
         if args.org_check:
             # Runs the PLACED file's hook once (org_check, FOUNDER 2026-12-07 option A).
             from . import org_check
@@ -4882,13 +4920,24 @@ def _dispatch(argv: list[str] | None = None) -> int:
         # A machine-wide file naming a Python another account cannot run blocks every MCP call
         # there with a bare "Permission denied" (measured 2026-12-10): refused, exit 3 ("could
         # not"), as --check says for a hook that cannot run.
-        refused = org_managed.refusal(args.org_agent)
+        refused = org_managed.refusal(args.org_agent, form=form)
         if refused:
             print(refused, file=sys.stderr)
             return 3
         if args.org_agent == "codex":
             sys.stdout.write(org_managed.codex_text())
             print(org_managed.codex_notes(), file=sys.stderr)
+            return 0
+        if form != "file":
+            # Phase 3, item A: the same settings in a higher-ranked source's own form. Built in
+            # full before a byte is printed, so a form that cannot be built prints nothing.
+            try:
+                payload = org_managed.form_bytes(form)
+            except ValueError as exc:
+                print(org_managed.form_refusal(form, str(exc)), file=sys.stderr)
+                return 3
+            _write_bytes_to_stdout(payload)
+            print(org_managed.form_notes(form), file=sys.stderr)
             return 0
         sys.stdout.write(org_managed.text())
         print(org_managed.notes(), file=sys.stderr)

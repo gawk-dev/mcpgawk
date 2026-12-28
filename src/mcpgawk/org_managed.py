@@ -131,8 +131,10 @@ def system_install_command(uv: str | None = None) -> str:
             f"UV_CACHE_DIR={SYSTEM_PREFIX}/cache {uv} tool install mcpgawk'")
 
 
-def fix_lines(agent: str = "claude-code") -> list[str]:
+def fix_lines(agent: str = "claude-code", form: str = "file") -> list[str]:
     flag = " --agent codex" if agent == "codex" else ""
+    if form != "file":
+        flag += f" --form {form}"
     return ["Fix: install mcpgawk where every account can run it, then print the file from that "
             "install:",
             f"  {system_install_command()}",
@@ -149,7 +151,7 @@ def every_account_problem(python: str, script: str) -> str | None:
 
 
 def refusal(agent: str = "claude-code", python: str | None = None,
-            script: str | None = None) -> str | None:
+            script: str | None = None, form: str = "file") -> str | None:
     """What `managed-files --print` says instead of printing a file another account cannot run."""
     from . import guard
     python = python or sys.executable
@@ -157,14 +159,19 @@ def refusal(agent: str = "claude-code", python: str | None = None,
     why = every_account_problem(python, script)
     if why is None:
         return None
+    # Approved 26 Dec 2026 (the founder's "Yes"): the first line for a form other than file
+    first = ("mcpgawk org managed-files: refused. The file would name this Python and hook script:"
+             if form == "file" else
+             f"mcpgawk org managed-files: refused. The {form} form would name this Python and hook "
+             "script:")
     return "\n".join([
-        "mcpgawk org managed-files: refused. The file would name this Python and hook script:",
+        first,
         f"  {python}",
         f"  {script}",
         f"and another account on this machine cannot run them: {why}.",
         "Placed machine-wide, every MCP call in that account would be blocked with only "
         "\"Permission denied\". Nothing was printed.",
-        *fix_lines(agent),
+        *fix_lines(agent, form),
     ])
 
 
@@ -285,3 +292,267 @@ def notes(path: Path | None = None) -> str:
         "MCP calls are blocked.",
         "Claude Code only: other agents on this machine are not covered by this file.",
     ])
+
+
+# ------------------------------------------------ the same hook in the other delivery forms #
+# Phase 3, item A (docs/spec-plane-phase3-2026-12-26.md; plan D32, 26 Dec 2026). A fleet whose
+# Claude Code has a higher-ranked managed source ignores the drop-in file (the module docstring), so
+# the same `document()` is printed in that source's own form. PRINTING ONLY: installing a profile,
+# importing a .reg file and changing server-managed settings are the administrator's acts, and
+# nothing below opens a file for writing, starts a program or touches the registry.
+#
+# The setting that makes Claude Code combine sources is never in any payload (decision 3): every
+# payload is `document()`, which holds the one key `hooks`, and the notes explain it in words.
+#
+# WHERE EACH ENCODING COMES FROM (vendor pages read 26 Dec 2026; none measured on a managed machine):
+#   * profile-keys: code.claude.com/docs/en/managed-settings.md, "Where each mechanism stores
+#     the policy": "macOS configuration profile: the `com.anthropic.claudecode` managed preferences
+#     domain. Use the same top-level keys as `managed-settings.json`, with nested settings as
+#     dictionaries and lists as plist arrays." managed_policy's own reader (plistlib, then
+#     doc.get("hooks")) reads that shape.
+#   * profile, the complete .mobileconfig (a `Configuration` profile holding one
+#     `com.apple.ManagedClient.preferences` payload whose content is DOMAIN > Forced >
+#     mcx_preference_settings): ONLY from the vendor's example,
+#     github.com/anthropics/claude-code examples/mdm/macos/com.anthropic.claudecode.mobileconfig
+#     (at d2b22528), whose README says "These examples are community-maintained templates which may
+#     be unsupported or incorrect." No vendor page states the wrapper. The notes say so.
+#   * registry: the same page: "Windows HKLM registry: the JSON as a `REG_SZ` or `REG_EXPAND_SZ`
+#     value named `Settings` under `HKLM\SOFTWARE\Policies\ClaudeCode`", and that README: "Writes
+#     `HKLM\SOFTWARE\Policies\ClaudeCode\Settings` (REG_SZ, single-line JSON)". REG_SZ is printed, so
+#     a % in a path is never expanded. The .reg FILE format itself (the header line, a backslash
+#     before each backslash and quote, a ; comment) is Microsoft's and is not from either source;
+#     no .reg printed here has been imported on a Windows machine.
+#   * server: code.claude.com/docs/en/server-managed-settings.md: "Add your configuration as JSON."
+#     and "Hooks use the same format as in `settings.json`." The same page: "Because hooks execute
+#     shell commands, users approve them first when Claude Code asks for approval."
+FORMS = ("file", "profile", "profile-keys", "registry", "server")
+
+# Approved 26 Dec 2026 (the founder's "Yes")
+#: The FIRST paragraph of the notes for profile, profile-keys and registry, and a comment line in
+#: the .reg text. The vendor's page (managed-settings.md, read 26 Dec 2026): "When a managed
+#: settings file, drop-in file, MDM plist, or HKLM registry value is present but can't be parsed as
+#: a JSON object, Claude Code refuses to start and prints an error naming the source, even when
+#: another admin source delivers a valid policy." What its page says, never our measurement.
+START_WARNING_WORDS = ("Try this on one machine before you send it to a fleet. Claude Code's "
+                       "documentation, as read on 26 Dec 2026, says Claude Code refuses to start "
+                       "when a profile or policy value for it is present and Claude Code cannot "
+                       "read it as a JSON object. mcpgawk has not measured that, or this output, "
+                       "on a managed machine.")
+# Approved 26 Dec 2026 (the founder's "Yes")
+NOT_MEASURED_WORDS = ("This is from Claude Code's own documentation as read on 26 Dec 2026; "
+                      "mcpgawk has not measured it on a managed machine.")
+# Approved 26 Dec 2026 (the founder's "Yes") (spec A4)
+COMBINE_WORDS = ("If you would rather keep the hook in the managed file, your highest-ranked "
+                 "source must be set to combine sources. That changes how all your policies "
+                 "combine. It is your administrator's decision and mcpgawk does not print that "
+                 "setting.")
+# Approved 26 Dec 2026 (the founder's "Yes")
+FORM_PATHS_WORDS = ("These settings name this install's Python and hook script. Every laptop that "
+                    "gets them needs mcpgawk installed at the same paths, where every account can "
+                    "run it. If an account cannot run them, its MCP calls are blocked.")
+# Approved 26 Dec 2026 (the founder's "Yes")
+FORM_ONLY_CLAUDE_WORDS = ("Claude Code only: other agents on a laptop are not covered by these "
+                          "settings.")
+# Approved 26 Dec 2026 (the founder's "Yes")
+PROFILE_NOT_A_MAC_WORDS = ("Note: this machine is not a Mac. mcpgawk built the hook command for "
+                           "this machine, not for the Macs a profile goes to. Print it on a Mac "
+                           "that has mcpgawk installed as your fleet has it.")
+# Approved 26 Dec 2026 (the founder's "Yes")
+REGISTRY_NOT_WINDOWS_WORDS = ("Note: this machine does not run Windows. mcpgawk built the hook "
+                              "command for this machine, not for the Windows laptops the policy "
+                              "goes to. Print it on a Windows machine that has mcpgawk installed "
+                              "as your fleet has it.")
+# Approved 26 Dec 2026 (the founder's "Yes"). Shown by macOS in the profile's own details.
+PROFILE_NAME = "mcpgawk guard hook for Claude Code"
+# Approved 26 Dec 2026 (the founder's "Yes")
+PROFILE_DESCRIPTION = ("Adds mcpgawk's guard hook to Claude Code's managed settings. mcpgawk org "
+                       "managed-files printed this profile. It is not signed.")
+#: FIXED, in mcpgawk's own label space (the one its background check already uses), never the
+#: vendor's. Fixed so that a profile printed again and pushed again takes the place of the earlier
+#: one, and two copies of the hook are not installed side by side (Apple's profile rule as generally
+#: described; not measured here). Only the two PayloadUUIDs are new each time.
+PROFILE_IDENTIFIER = "dev.gawk.mcpgawk.claudecode-guard"
+PROFILE_PAYLOAD_IDENTIFIER = PROFILE_IDENTIFIER + ".settings"
+# Approved 26 Dec 2026 (the founder's "Yes")
+PROFILE_IDENTIFIER_WORDS = (
+    f"The profile's identifier is always {PROFILE_IDENTIFIER}, so a profile you print and push "
+    "again should take the place of the earlier one. Only its UUIDs are new each time. mcpgawk "
+    "has not measured that on a managed machine.")
+# Approved 26 Dec 2026 (the founder's "Yes"). A comment line inside the .reg text.
+REG_JSON_ALONE_WORDS = ("The same JSON alone, for Intune or Group Policy (the one line below, "
+                        "without the leading semicolon and space):")
+# Approved 26 Dec 2026 (the founder's "Yes")
+REG_BYTES_WORDS = ("mcpgawk prints this file as plain ASCII text with CRLF line ends and no "
+                   "byte-order mark. mcpgawk has not measured an import of it by regedit or by "
+                   "reg import.")
+
+
+def profile_keys_bytes(doc: dict[str, Any]) -> bytes:
+    """`--form profile-keys`: the settings as plist XML (UTF-8, as its first line declares), the
+    keys to add to the organisation's own payload for the domain. Raises ValueError for a value a
+    plist string cannot hold (a control character in a path)."""
+    import plistlib
+    return plistlib.dumps(doc, fmt=plistlib.FMT_XML, sort_keys=False)
+
+
+def profile_bytes(doc: dict[str, Any], new_id: Any = None) -> bytes:
+    """`--form profile`: ONE document, a complete unsigned configuration profile, so standard
+    output saved to a .mobileconfig file is that profile. Fixed identifiers, new UUIDs each time
+    (`new_id` is for tests). The wrapper is the vendor example's."""
+    import plistlib
+    import uuid
+
+    from . import managed_policy
+    new_id = new_id or (lambda: str(uuid.uuid4()).upper())
+    profile = {
+        "PayloadDisplayName": PROFILE_NAME,
+        "PayloadDescription": PROFILE_DESCRIPTION,
+        "PayloadIdentifier": PROFILE_IDENTIFIER,
+        "PayloadScope": "System",
+        "PayloadType": "Configuration",
+        "PayloadUUID": new_id(),
+        "PayloadVersion": 1,
+        "PayloadContent": [{
+            "PayloadDisplayName": PROFILE_NAME,
+            "PayloadIdentifier": PROFILE_PAYLOAD_IDENTIFIER,
+            "PayloadType": "com.apple.ManagedClient.preferences",
+            "PayloadUUID": new_id(),
+            "PayloadVersion": 1,
+            "PayloadContent": {
+                managed_policy.MDM_DOMAIN: {"Forced": [{"mcx_preference_settings": doc}]}},
+        }],
+    }
+    return plistlib.dumps(profile, fmt=plistlib.FMT_XML, sort_keys=False)
+
+
+def _one_line_json(doc: dict[str, Any]) -> str:
+    """Compact and ASCII only: json's default writes any other character as a \\uXXXX escape, which
+    the reader of the JSON turns back. So the text suits any code page."""
+    return json.dumps(doc, separators=(",", ":"), ensure_ascii=True)
+
+
+def _reg_quoted(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def registry_bytes(doc: dict[str, Any]) -> bytes:
+    """`--form registry`: a .reg text that sets the policy value to the settings as one JSON string
+    (REG_SZ), then the same JSON alone inside a comment, so the whole text is still one .reg file.
+    ASCII, CRLF line ends, no byte-order mark. A path with a character outside ASCII is carried as
+    JSON's own \\uXXXX escape, so no byte here depends on a code page."""
+    from . import managed_policy
+    value = _one_line_json(doc)
+    return "\r\n".join([
+        "Windows Registry Editor Version 5.00",
+        "",
+        f"; {START_WARNING_WORDS}",
+        "",
+        f"[HKEY_LOCAL_MACHINE\\{managed_policy.WINDOWS_POLICY_SUBKEY}]",
+        f"{_reg_quoted(managed_policy.WINDOWS_POLICY_VALUE)}={_reg_quoted(value)}",
+        "",
+        f"; {REG_JSON_ALONE_WORDS}",
+        f"; {value}",
+        "",
+    ]).encode("ascii")
+
+
+def form_bytes(form: str, python: str | None = None, script: str | None = None) -> bytes:
+    """The exact bytes `--print --form FORM` sends to standard output for a form other than `file`.
+    Every form is built from one `document()`, so every form names the same interpreter and hook
+    script. Bytes, not text: a text stream on Windows would turn the .reg file's CRLF into CR CR LF,
+    and an ASCII terminal could not take a plist that holds a path outside ASCII."""
+    doc = document(python, script)
+    if form == "profile":
+        return profile_bytes(doc)
+    if form == "profile-keys":
+        return profile_keys_bytes(doc)
+    if form == "registry":
+        return registry_bytes(doc)
+    if form == "server":
+        return (json.dumps(doc, indent=2) + "\n").encode("ascii")
+    raise ValueError(f"unknown form: {form}")
+
+
+def form_notes(form: str) -> str:
+    """What the administrator needs to know about a form other than `file` (whose notes are
+    `notes()`, unchanged)."""
+    from . import managed_policy
+    domain = managed_policy.MDM_DOMAIN
+    key = "HKLM\\" + managed_policy.WINDOWS_POLICY_SUBKEY
+    value = managed_policy.WINDOWS_POLICY_VALUE
+    # Approved 26 Dec 2026 (the founder's "Yes")
+    from_profile = ("Claude Code then runs mcpgawk's guard hook from the profile, which ranks "
+                    f"above managed settings files. {NOT_MEASURED_WORDS}")
+    if form == "profile":
+        first = [
+            START_WARNING_WORDS,
+            # Approved 26 Dec 2026 (the founder's "Yes") (spec A1)
+            f"This is a complete device-management profile for {domain}, not signed. Use it "
+            "only if you have no profile for that domain. If you have one, do not install a "
+            "second: add the hooks block to the one you have, from mcpgawk org managed-files "
+            "--print --form profile-keys.",
+            from_profile,
+            PROFILE_IDENTIFIER_WORDS,
+            # Approved 26 Dec 2026 (the founder's "Yes")
+            "The layout of the profile follows the vendor's published example, which the vendor "
+            "says may be unsupported or incorrect. /status in Claude Code should list the "
+            "profile under \"Setting sources\".",
+        ]
+    elif form == "profile-keys":
+        first = [
+            START_WARNING_WORDS,
+            # Approved 26 Dec 2026 (the founder's "Yes") (spec A1)
+            f"Add these keys to your device-management profile for {domain}. If you have no such "
+            "profile, mcpgawk org managed-files --print --form profile prints a complete one.",
+            from_profile,
+        ]
+    elif form == "registry":
+        first = [
+            START_WARNING_WORDS,
+            # Approved 26 Dec 2026 (the founder's "Yes") (spec A2)
+            f"This sets the policy value {value} under {key}. If the value already exists, add "
+            "the hooks block to it; this file would replace it.",
+            # Approved 26 Dec 2026 (the founder's "Yes")
+            "An administrator imports it, or gives the JSON in the last line to Intune or Group "
+            "Policy as that value. Claude Code then runs mcpgawk's guard hook from the policy, "
+            f"which ranks above managed settings files. {NOT_MEASURED_WORDS}",
+            REG_BYTES_WORDS,
+        ]
+    elif form == "server":
+        first = [
+            # Approved 26 Dec 2026 (the founder's "Yes") (spec A3)
+            "Paste this block into your server-managed settings. If hooks are already set there, "
+            "add this entry to that list. mcpgawk cannot see server-managed settings and cannot "
+            "check that this is in place.",
+            # Approved 26 Dec 2026 (the founder's "Yes")
+            "A hook delivered this way waits, in some sessions, for each person's approval "
+            f"before it runs, and Claude Code exits if they refuse. {NOT_MEASURED_WORDS}",
+        ]
+    else:
+        raise ValueError(f"no notes for form: {form}")
+    if form in ("profile", "profile-keys") and sys.platform != "darwin":
+        first.append(PROFILE_NOT_A_MAC_WORDS)
+    if form == "registry" and not sys.platform.startswith("win"):
+        first.append(REGISTRY_NOT_WINDOWS_WORDS)
+    return "\n".join([
+        *first,
+        COMBINE_WORDS,
+        f"If the hook cannot run, Claude Code {CLAUDE_ONFAILURE_MIN} or later blocks the call.",
+        FORM_PATHS_WORDS,
+        FORM_ONLY_CLAUDE_WORDS,
+    ])
+
+
+def form_refusal(form: str, why: str) -> str:
+    """Said instead of printing a form that cannot carry this install's paths."""
+    # Approved 26 Dec 2026 (the founder's "Yes")
+    return (f"mcpgawk org managed-files: refused. The {form} form cannot carry this install's "
+            f"Python or hook script path ({why}). Nothing was printed.")
+
+
+# Approved 26 Dec 2026 (the founder's "Yes")
+#: Codex comes last in the founder's order (plan D32, decision 1), so no Codex form is in item A.
+CODEX_HAS_NO_FORM_WORDS = (
+    "mcpgawk org managed-files: --form {form} is for Claude Code only. For Codex, mcpgawk prints "
+    "the requirements.toml lines: mcpgawk org managed-files --print --agent codex. Nothing was "
+    "printed.")

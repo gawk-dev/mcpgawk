@@ -22,6 +22,12 @@ STANDING = (
     "This is from Claude Code's own documentation as read on 25 Dec 2026; mcpgawk has not "
     "measured it on a managed machine.")
 
+#: Phase 3, item A (26 Dec 2026): said last, unless a policy on the machine already carries the hook.
+POINTER = (
+    "  To deliver the hook through a higher-ranked source instead, print it in that source's form: "
+    "mcpgawk org managed-files --print --form profile (a macOS device-management profile), "
+    "--form registry (the Windows policy key) or --form server (server-managed settings).")
+
 
 @pytest.fixture
 def placed(tmp_path, monkeypatch):
@@ -81,7 +87,8 @@ def test_a_policy_set_to_combine_sources_is_not_called_ignored(placed, tmp_path,
         f"  {STANDING}",
         f"  a device-management policy for Claude Code is present on this machine ({plist}) and is "
         f"set to combine sources. If it is your highest-ranked source, Claude Code 2.1.242 or "
-        f"later reads this file as well. Check with /status in Claude Code."]
+        f"later reads this file as well. Check with /status in Claude Code.",
+        POINTER]
 
 
 def test_another_spelling_of_the_combine_value_gets_the_general_sentence(placed, tmp_path,
@@ -91,7 +98,7 @@ def test_another_spelling_of_the_combine_value_gets_the_general_sentence(placed,
     plist = tmp_path / "com.anthropic.claudecode.plist"
     plist.write_bytes(plistlib.dumps({"managedSourcesBehavior": "Merge"}))
     monkeypatch.setattr(managed_policy, "_mdm_plists", lambda: [plist])
-    (_standing, line) = org_check.higher_source_lines(str(placed))
+    (_standing, line, _pointer) = org_check.higher_source_lines(str(placed))
     assert line.startswith("  ! a device-management policy for Claude Code is present")
     assert "If it carries a policy setting" in line
 
@@ -100,14 +107,14 @@ def test_a_policy_that_carries_our_hook_itself_is_said_so(placed, tmp_path, monk
     plist = tmp_path / "com.anthropic.claudecode.plist"
     plist.write_bytes(plistlib.dumps(org_managed.document(script=str(tmp_path / "guard_hook.py"))))
     monkeypatch.setattr(managed_policy, "_mdm_plists", lambda: [plist])
-    assert org_check.higher_source_lines(str(placed))[1] == (
+    assert org_check.higher_source_lines(str(placed))[1:] == [
         f"  a device-management policy for Claude Code is present on this machine ({plist}) and "
-        f"carries mcpgawk's guard hook itself. Check with /status in Claude Code.")
+        f"carries mcpgawk's guard hook itself. Check with /status in Claude Code."]
 
 
 def test_the_windows_policy_key_is_named_as_the_registry_names_it(placed, monkeypatch):
     monkeypatch.setattr(managed_policy, "_windows_registry", lambda: [{"disableAllHooks": False}])
-    (_standing, line) = org_check.higher_source_lines(str(placed))
+    (_standing, line, _pointer) = org_check.higher_source_lines(str(placed))
     assert line == ("  ! a device-management policy for Claude Code is present on this machine "
                     "(HKLM\\SOFTWARE\\Policies\\ClaudeCode). If it carries a policy setting, "
                     "Claude Code ignores this file and the hook in it. Check with /status in "
@@ -120,7 +127,7 @@ def test_an_empty_or_unreadable_policy_is_not_reported(placed, tmp_path, monkeyp
     broken = tmp_path / "broken.plist"
     broken.write_bytes(b"not a plist")
     monkeypatch.setattr(managed_policy, "_mdm_plists", lambda: [broken, empty])
-    assert org_check.higher_source_lines(str(placed)) == [f"  {STANDING}"]
+    assert org_check.higher_source_lines(str(placed)) == [f"  {STANDING}", POINTER]
 
 
 def test_a_hook_carried_by_the_higher_source_itself_gets_no_caveat():

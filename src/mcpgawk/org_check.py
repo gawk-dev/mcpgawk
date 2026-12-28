@@ -37,6 +37,8 @@ import time
 import uuid
 from typing import Any
 
+from .managed_policy import WINDOWS_POLICY_SUBKEY
+
 #: The agent stops waiting for the hook after the entry's own timeout (guard.HOOK_TIMEOUT_S).
 TIMEOUT_S: float | None = None
 
@@ -160,8 +162,16 @@ HIGHER_SOURCE_HAS_HOOK = ("  a device-management policy for Claude Code is prese
                           "machine ({what}) and carries mcpgawk's guard hook itself. Check with "
                           "/status in Claude Code.")
 
+# Approved 26 Dec 2026 (the founder's "Yes")
+#: Phase 3, item A. Said under the standing sentence each time, because server-managed settings
+#: cannot be seen from here; left out only when a policy on this machine already carries the hook.
+PRINT_FORMS_POINTER = ("  To deliver the hook through a higher-ranked source instead, print it in "
+                       "that source's form: mcpgawk org managed-files --print --form profile (a "
+                       "macOS device-management profile), --form registry (the Windows policy "
+                       "key) or --form server (server-managed settings).")
+
 #: The device-management policy's place in the Windows registry (managed_policy._windows_registry).
-WINDOWS_POLICY_KEY = r"HKLM\SOFTWARE\Policies\ClaudeCode"
+WINDOWS_POLICY_KEY = "HKLM\\" + WINDOWS_POLICY_SUBKEY
 
 
 def _device_policies() -> list[tuple[str, dict[str, Any]]]:
@@ -211,6 +221,9 @@ def higher_source_lines(where: str) -> list[str]:
         else:
             words = HIGHER_SOURCE_PRESENT
         lines.append(words.format(what=what))
+        if ours:
+            return lines                           # already delivered through that source
+    lines.append(PRINT_FORMS_POINTER)
     return lines
 
 

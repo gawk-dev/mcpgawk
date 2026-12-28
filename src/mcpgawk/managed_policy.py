@@ -32,6 +32,13 @@ from typing import Any
 PLUGIN_NAME = "mcpgawk"
 MARKER = "mcpgawk-guard"
 
+#: Where a device-management policy for Claude Code lives. The readers below and the printer
+#: (org_managed, `--form profile` and `--form registry`) take these names from here and nowhere else.
+#: Vendor page code.claude.com/docs/en/managed-settings.md, "Where each mechanism stores the policy".
+MDM_DOMAIN = "com.anthropic.claudecode"
+WINDOWS_POLICY_SUBKEY = r"SOFTWARE\Policies\ClaudeCode"      # under HKEY_LOCAL_MACHINE
+WINDOWS_POLICY_VALUE = "Settings"                            # one string value holding the JSON
+
 
 def _system_dirs() -> list[Path]:
     if sys.platform == "darwin":
@@ -46,7 +53,7 @@ def _mdm_plists() -> list[Path]:
         return []
     user = os.environ.get("USER") or ""
     base = Path("/Library/Managed Preferences")
-    return [base / user / "com.anthropic.claudecode.plist", base / "com.anthropic.claudecode.plist"]
+    return [base / user / f"{MDM_DOMAIN}.plist", base / f"{MDM_DOMAIN}.plist"]
 
 
 def _remote_cache() -> Path:
@@ -59,8 +66,8 @@ def _windows_registry() -> list[dict[str, Any]]:
         return []
     try:
         import winreg                                  # type: ignore[import-not-found]
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\ClaudeCode") as k:
-            value, _kind = winreg.QueryValueEx(k, "Settings")
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, WINDOWS_POLICY_SUBKEY) as k:
+            value, _kind = winreg.QueryValueEx(k, WINDOWS_POLICY_VALUE)
         doc = json.loads(value)
         return [doc] if isinstance(doc, dict) else []
     except Exception:                                  # noqa: BLE001 - absent or unreadable
