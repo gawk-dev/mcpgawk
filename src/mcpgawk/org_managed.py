@@ -41,6 +41,7 @@ so the file suits this machine (the signed installer, S10, makes them the organi
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -95,11 +96,27 @@ def drop_in_path() -> Path:
     return managed_policy._system_dirs()[0] / "managed-settings.d" / FILE_NAME
 
 
+def _whole(path: str) -> str:
+    """A path as its real text. Under a C or POSIX locale on Linux, Python reads a path outside
+    ASCII one byte at a time and hands back stand-in characters; written into settings, those
+    would name a path that does not exist. The bytes are still there, so read them as UTF-8.
+    A path that is not UTF-8 either is returned as it came."""
+    try:
+        path.encode("utf-8")
+        return path
+    except UnicodeEncodeError:
+        pass
+    try:
+        return os.fsencode(path).decode("utf-8")
+    except (UnicodeError, ValueError):
+        return path
+
+
 def document(python: str | None = None, script: str | None = None) -> dict[str, Any]:
     """The drop-in: one PreToolUse group, the guard's matcher and the guard's own entry."""
     from . import guard
-    entry = guard.build_entry("claude", python or sys.executable,
-                              script or str(guard.hook_script_path()), "organisation",
+    entry = guard.build_entry("claude", _whole(python or sys.executable),
+                              _whole(script or str(guard.hook_script_path())), "organisation",
                               timeout=guard.HOOK_TIMEOUT_S, nested=True)
     return {"hooks": {"PreToolUse": [{"matcher": guard.CLAUDE_MATCHER, "hooks": [entry]}]}}
 
@@ -156,9 +173,10 @@ def refusal(agent: str = "claude-code", python: str | None = None,
     from . import guard
     python = python or sys.executable
     script = script or str(guard.hook_script_path())
-    why = every_account_problem(python, script)
+    why = every_account_problem(python, script)        # the file system takes the path as it came
     if why is None:
         return None
+    python, script = _whole(python), _whole(script)    # the words show it as its real text
     # Approved 26 Dec 2026 (the founder's "Yes"): the first line for a form other than file
     first = ("mcpgawk org managed-files: refused. The file would name this Python and hook script:"
              if form == "file" else
@@ -208,8 +226,8 @@ CODEX_ONFAILURE_MIN = "0.173.0"
 def codex_entry(python: str | None = None, script: str | None = None) -> dict[str, Any]:
     """The guard's own Codex entry (guard.build_entry, W37), organisation mode, plus onFailure."""
     from . import guard
-    entry = guard.build_entry("codex", python or sys.executable,
-                              script or str(guard.hook_script_path()), "organisation",
+    entry = guard.build_entry("codex", _whole(python or sys.executable),
+                              _whole(script or str(guard.hook_script_path())), "organisation",
                               timeout=guard.HOOK_TIMEOUT_S, nested=True)
     entry["onFailure"] = "block"
     return entry

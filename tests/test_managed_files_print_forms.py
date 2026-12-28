@@ -758,3 +758,20 @@ def test_check_points_at_the_print_forms(machine):
         "form: mcpgawk org managed-files --print --form profile (a macOS device-management "
         "profile), --form registry (the Windows policy key) or --form server (server-managed "
         "settings).")
+
+
+def test_a_path_the_locale_mangled_is_written_as_its_real_text():
+    """Under LC_ALL=C on Linux, Python hands back a path outside ASCII as stand-in characters, one
+    per byte. Written into settings they would name a path that does not exist. This is that
+    string, built by hand, so the case runs on every platform (the public CI found it on Linux)."""
+    from mcpgawk import org_managed
+    mangled_py = NOT_ASCII_PY.encode("utf-8").decode("ascii", "surrogateescape")
+    mangled_script = NOT_ASCII_SCRIPT.encode("utf-8").decode("ascii", "surrogateescape")
+    assert mangled_py != NOT_ASCII_PY
+    doc = org_managed.document(mangled_py, mangled_script)
+    command = doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert NOT_ASCII_PY in command and NOT_ASCII_SCRIPT in command
+    json.dumps(doc).encode("utf-8")                    # no stand-in character is left to refuse
+    assert org_managed._whole("/usr/bin/python3") == "/usr/bin/python3"
+    not_utf8 = b"/opt/\xff/python".decode("ascii", "surrogateescape")
+    assert org_managed._whole(not_utf8) == not_utf8    # returned as it came, never a traceback
