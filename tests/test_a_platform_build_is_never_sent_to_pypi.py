@@ -157,11 +157,16 @@ def test_a_platform_build_on_a_planes_host_is_given_no_pypi_command(paid, plane_
         assert order == sorted(order), said
 
 
-def test_the_wheel_command_is_the_one_the_guide_gives():
-    guide = open(os.path.join(os.path.dirname(__file__), "..", "docs", "plane-self-hosting.md"),
-                 encoding="utf-8").read()
-    assert WHEEL in " ".join(guide.split())
+def test_the_wheel_command_is_in_both_messages():
     assert WHEEL in staleness.STEP_INSTALL and WHEEL in cli.PLANE_DATA_HERE_NO_PLATFORM
+
+
+def test_the_wheel_command_is_the_one_the_guide_gives():
+    root = os.path.join(os.path.dirname(__file__), "..")
+    if not os.path.isfile(os.path.join(root, "src", "gawk_platform", "__init__.py")):
+        pytest.skip("the plane guide is not in the public repository, where this suite also runs")
+    guide = open(os.path.join(root, "docs", "plane-self-hosting.md"), encoding="utf-8").read()
+    assert WHEEL in " ".join(guide.split())
 
 
 def test_a_path_is_printed_as_one_plain_line(paid, tmp_path, monkeypatch):
