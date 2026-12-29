@@ -594,7 +594,7 @@ def _process_ancestry() -> list[str]:
     import subprocess
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True,
-                             timeout=5).stdout
+                             errors="replace", timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     parent: dict[int, int] = {}

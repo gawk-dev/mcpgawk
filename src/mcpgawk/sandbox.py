@@ -148,7 +148,7 @@ class DockerSandbox:
         try:
             out = subprocess.run(
                 [self._docker, "info", "--format", "{{.Runtimes}}"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, errors="replace", timeout=10,
             )
             return "runsc" if "runsc" in (out.stdout or "") else None
         except (subprocess.SubprocessError, OSError):
@@ -184,7 +184,7 @@ class DockerSandbox:
         argv = self._build_argv(spec, limits, name)
         try:
             proc = subprocess.run(
-                argv, capture_output=True, text=True,
+                argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=limits.wall_clock_s,
             )
         except subprocess.TimeoutExpired as exc:
@@ -252,6 +252,7 @@ class SubprocessSandbox:
         try:
             proc = subprocess.run(
                 list(spec.command), capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
                 timeout=limits.wall_clock_s,
                 env=server_env(spec.env),           # F10: never the agent's environment
                 # rlimits are POSIX; on Windows subprocess refuses any preexec_fn outright.

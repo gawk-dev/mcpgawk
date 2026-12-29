@@ -105,7 +105,10 @@ def test_off_windows_it_is_cannot_tell():
 def _line(monkeypatch, found, live=True):
     monkeypatch.setattr(staleness.sys, "platform", "win32")
     monkeypatch.delenv(staleness.ENV_DISABLE, raising=False)
+    # A Platform build (a source checkout is one) asks holders_named; the free build asks holders.
+    named = None if found is None else install_holders.Named(found, ())
     with mock.patch.object(install_holders, "holders", lambda: found), \
+         mock.patch.object(install_holders, "holders_named", lambda: named), \
          mock.patch.object(staleness, "_fetch_within_deadline", lambda fetch: "9.9.9"), \
          mock.patch.object(staleness, "version", lambda n: "0.1.33"):
         return staleness.currency_line(live=live)

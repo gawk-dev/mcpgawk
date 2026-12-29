@@ -273,7 +273,7 @@ def _claude_code_version() -> str | None:
             exe = shutil.which("claude")
             if exe:
                 out = subprocess.run([exe, "--version"], capture_output=True, text=True,
-                                     timeout=10).stdout
+                                     errors="replace", timeout=10).stdout
         except Exception:                          # noqa: BLE001 - unknown keeps the shell form
             out = None
         _CLAUDE_VERSION.append(out)

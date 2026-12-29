@@ -110,7 +110,8 @@ def _run(argv: list[str], capture: bool = False, stdin_text: str | None = None) 
     without sitting in its argv (review M12)."""
     if not capture:
         return subprocess.run(argv, check=False, input=stdin_text, text=True).returncode
-    proc = subprocess.run(argv, check=False, capture_output=True, text=True, input=stdin_text)
+    proc = subprocess.run(argv, check=False, capture_output=True, text=True,
+                          errors="replace", input=stdin_text)
     if proc.returncode != 0:
         out = ((proc.stdout or "") + (proc.stderr or "")).rstrip()
         if out:
@@ -122,22 +123,58 @@ def _download_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="mcpgawk-engine-"))
 
 
-def install_argv(wheel: Path) -> list[str]:
-    """The ONE rule: install where this interpreter lives."""
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def install_steps(wheel: Path) -> list[list[str]]:
+    """The ONE rule: install where this interpreter lives. The commands, in order.
+
+    `login` runs from the install it replaces, so only mcpgawk itself is replaced, never the
+    packages it needs: Windows will not replace a file in use, and login has compiled ones loaded
+    (cryptography, cffi, pydantic_core). Measured 29 Dec 2026 on windows-latest: replacing them all
+    failed for every kind of install, and left three of the four with no working mcpgawk."""
     prefix = Path(sys.prefix)
     uv = shutil.which("uv")
-    if (prefix / "uv-receipt.toml").exists() and uv:
-        return [uv, "tool", "install", "--force", str(wheel)]
-    pipx = shutil.which("pipx")
-    if "pipx" in prefix.parts and pipx:
-        return [pipx, "install", "--force", str(wheel)]
+    if not _on_windows():
+        # Both rebuild the tool's whole environment. On Windows that deletes the folder this
+        # command is running from and stops half-way, so there the wheel goes into this interpreter.
+        if (prefix / "uv-receipt.toml").exists() and uv:
+            return [[uv, "tool", "install", "--force", str(wheel)]]
+        pipx = shutil.which("pipx")
+        if "pipx" in prefix.parts and pipx:
+            return [[pipx, "install", "--force", str(wheel)]]
     # A plain venv installs with its own pip — unless it has none. `uv venv` creates no pip, so
     # `uv venv && uv pip install mcpgawk` (a common path) reached here and died AFTER the engine
     # was fetched: "No module named pip" (measured on the published 0.1.52, 2026-09-22). When pip
     # is absent and uv is on PATH, let uv install into THIS interpreter — still the one rule.
     if _has_pip() is False and uv:
-        return [uv, "pip", "install", "--quiet", "--python", sys.executable, "--reinstall", str(wheel)]
-    return [sys.executable, "-m", "pip", "install", "--quiet", "--force-reinstall", str(wheel)]
+        return [[uv, "pip", "install", "--quiet", "--python", sys.executable,
+                 "--reinstall-package", "mcpgawk", str(wheel)]]
+    pip = [sys.executable, "-m", "pip", "install", "--quiet"]
+    # What is missing first: pip puts everything back when that fails. Then mcpgawk alone, by
+    # force, because the free and the Platform build may carry the same version number.
+    return [[*pip, str(wheel)], [*pip, "--force-reinstall", "--no-deps", str(wheel)]]
+
+
+def install_argv(wheel: Path) -> list[str]:
+    """The step that replaces mcpgawk: the last of `install_steps`."""
+    return install_steps(wheel)[-1]
+
+
+def _launcher_in_use() -> bool:
+    """Whether Windows will refuse to replace this install's own `mcpgawk.exe`, because this command
+    was started by it. A running program cannot be opened for writing; nothing is written here. A
+    uv tool or pipx command is started by a copy elsewhere, so its own launcher is free."""
+    if not _on_windows():
+        return False
+    try:
+        with open(Path(sys.prefix) / "Scripts" / "mcpgawk.exe", "r+b"):
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def _has_pip() -> bool:
@@ -148,7 +185,7 @@ def _has_pip() -> bool:
 
 def _own_binary() -> str:
     """The `mcpgawk` this process was launched as — the one the install just replaced."""
-    here = Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin") / "mcpgawk"
+    here = Path(sys.prefix) / ("Scripts/mcpgawk.exe" if _on_windows() else "bin/mcpgawk")
     if here.exists():
         return str(here)
     return shutil.which("mcpgawk") or "mcpgawk"
@@ -196,6 +233,23 @@ def _held_open() -> str:
         return ""
 
 
+def _other_copies() -> str:
+    """The launcher is in use: by which other copies, as words; "" when only by this command.
+    Started as `python -m mcpgawk` this command does not hold it, so another copy does even where
+    Windows will not say which."""
+    from . import install_holders
+    try:
+        found = install_holders.holders()
+    except Exception:                              # noqa: BLE001 - cannot read is "cannot tell"
+        found = None
+    if found:
+        return install_holders.said(found)
+    if os.path.basename(sys.argv[0] or "") == "__main__.py":
+        # Approved 29 Dec 2026 (the founder's "yes")
+        return "every other running copy of mcpgawk (agent sessions, the panel)"
+    return ""
+
+
 def login_with_fetch(key: str) -> int:
     """Fetch → verify → install here → re-exec `mcpgawk login KEY` from the new binary."""
     if looks_truncated(key):
@@ -203,7 +257,8 @@ def login_with_fetch(key: str) -> int:
               "one does not — it was cut short in the paste. Run it again with the whole key, in single "
               "quotes:  mcpgawk login 'gawk-beta.…'", file=sys.stderr)
         return EXIT_NOT_ELIGIBLE
-    held = _held_open()
+    in_use = _launcher_in_use()
+    held = _held_open() or (_other_copies() if in_use else "")
     if held:
         # W17: this command reinstalls mcpgawk where it lives. On Windows a copy still running from
         # that folder makes the reinstall fail half-way (measured 2026-12-15 with uv), so stop
@@ -211,6 +266,15 @@ def login_with_fetch(key: str) -> int:
         print(f"mcpgawk login: close these first, then run this again: {held}. While a copy "
               "of mcpgawk runs, replacing it fails half-way and leaves every MCP call blocked. "
               "Nothing changed on this machine.", file=sys.stderr)
+        return EXIT_INCOMPLETE
+    if in_use:
+        # Plain where it can be: that line works in both PowerShell and cmd. With a space in the path
+        # it needs PowerShell's `&`.
+        python = f'& "{sys.executable}"' if " " in sys.executable else sys.executable
+        # Approved 29 Dec 2026 (the founder's "yes")
+        print("mcpgawk login: Windows cannot replace mcpgawk.exe while it runs this command. Nothing "
+              f'changed on this machine. Run this instead: {python} -m mcpgawk login',
+              file=sys.stderr)
         return EXIT_INCOMPLETE
     print("Fetching the paid engine with your key (pre-built, checksum-verified) …", flush=True)
     try:
@@ -247,9 +311,11 @@ def login_with_fetch(key: str) -> int:
     dest.write_bytes(data)
     print(f"  ✓ engine {body.get('version', '')} fetched and checksum-verified", flush=True)
 
-    argv = install_argv(dest)
     print(f"  installing into {sys.prefix} …", flush=True)
-    rc = _run(argv, capture=True)     # quiet on success; the installer's chatter is not the login's
+    for argv in install_steps(dest):
+        rc = _run(argv, capture=True)     # quiet on success; the installer's chatter is not the login's
+        if rc != 0:
+            break
     try:
         dest.unlink()
     except OSError:
@@ -274,7 +340,7 @@ def _reads_stdin(binary: str) -> bool:
     """Whether this `mcpgawk` binary's `login` takes `--stdin` (0.1.94 and later)."""
     try:
         proc = subprocess.run([binary, "login", "--help"], check=False, capture_output=True,
-                              text=True, timeout=30)
+                              text=True, encoding="utf-8", errors="replace", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return False
     return "--stdin" in (proc.stdout or "")

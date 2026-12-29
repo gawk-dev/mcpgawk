@@ -414,12 +414,32 @@ def test_verify_button_runs_the_real_engine_and_records_a_report(panel):
     status, _ = panel.post("verify", key="fixture")
     assert status == 200            # 303 followed to the tokened page
     panel.wait_for(
-        lambda: report.is_file() and json.loads(report.read_text()),
+        lambda: report.is_file() and json.loads(report.read_text(encoding="utf-8")),
         "the verify button's run to write last-verify.json", timeout=180)
-    data = json.loads(report.read_text())
+    data = json.loads(report.read_text(encoding="utf-8"))
     assert "fixture" in json.dumps(data), \
         "the verify report does not name the server the button was pressed for"
     # An honest report of what actually ran — clean, findings, or incomplete — never a fabricated
     # pass. summary.status is the engine's own word for it.
     assert data.get("summary", {}).get("status") in {"clean", "findings", "incomplete"}, \
         f"unexpected verify status in the report: {data.get('summary')}"
+
+
+def test_a_rescan_reads_a_server_name_outside_the_systems_code_page(tmp_path):
+    """The button's own function with a real `scan` child, under THIS process's locale. The child
+    always writes UTF-8 (console.py), so the panel has to read UTF-8: under LC_ALL=C on Linux every
+    scan ended the button in "UnicodeDecodeError", though the scan itself had run. On the Windows
+    runner this case passed before any fix (run 52466474329, 29 Dec 2026)."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text(json.dumps(
+        {"mcpServers": {"\u65e5\u672c \u25cf": {"command": "never-launched"}}}), encoding="utf-8")
+    code = ("import json\nfrom mcpgawk import panel\n"
+            "try:\n    print(json.dumps(panel.run_scan()))\n"
+            "except Exception as e:\n    print(json.dumps({'ok': False, 'message': repr(e)[:200]}))\n")
+    env = {**os.environ, **home_env(tmp_path / "home"), "MCPGAWK_HISTORY": str(tmp_path / "h.json")}
+    done = subprocess.run([sys.executable, "-c", code], cwd=project, env=env, capture_output=True,
+                          text=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    got = json.loads(done.stdout.strip().splitlines()[-1])
+    assert got["ok"] and got["message"].startswith("rescanned"), got

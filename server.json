@@ -8,12 +8,12 @@
     "url": "https://github.com/gawk-dev/mcpgawk",
     "source": "github"
   },
-  "version": "0.1.111",
+  "version": "0.1.112",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "mcpgawk",
-      "version": "0.1.111",
+      "version": "0.1.112",
       "runtimeHint": "uvx",
       "packageArguments": [
         {

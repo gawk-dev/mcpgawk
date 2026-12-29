@@ -707,7 +707,9 @@ def build_parser() -> argparse.ArgumentParser:
             print(f"mcpgawk {_installed_version()}")
             try:
                 from .staleness import currency_line
-                print(f"  {currency_line(live=True)}")
+                # An out-of-date Platform build answers in several lines; each is indented.
+                for said in currency_line(live=True, several_lines=True).split("\n"):
+                    print(f"  {said}")
             except Exception:                      # noqa: BLE001 — never fail the one command
                 pass                               # that people run when something is wrong
             parser_.exit()
@@ -2995,17 +2997,24 @@ _PLATFORM_UNAVAILABLE = (
 )
 
 
-# Approved 26 Dec 2026 (the founder's "yes")
+# Approved 29 Dec 2026 (the founder's "yes")
 #: `mcpgawk login` on the free build fetches and installs the Platform build (the ImportError
 #: branch of `_run_account_command` below; engine_fetch.login_with_fetch). Read from the code, not
-#: run for a plane's host, and not on Windows.
+#: run for a plane's host, and not on Windows. The wheel command is the guide's own
+#: (docs/plane-self-hosting.md, "Upgrade a plane installed straight from the wheel", step 4).
+#: Several lines since 28 Dec 2026: it goes to a person's terminal on stderr and nothing parses it.
 PLANE_DATA_HERE_NO_PLATFORM = (
     "mcpgawk {command}: not run. This machine has a plane's data at {path}, but the mcpgawk "
-    "Platform build that runs the plane is not installed here: this is the free build. If you "
-    "have a licence key, run `mcpgawk login` and give it: that fetches the Platform build and "
-    "installs it here. If you installed from a Platform wheel and a licence file, install the "
-    "wheel again (docs/plane-self-hosting.md, section \"Upgrade\"). Then run this command again. "
-    "This command changed nothing in that folder.")
+    "Platform build that runs the plane is not installed here: this is the free build. To put it "
+    "back:\n"
+    "- With a licence key: run `mcpgawk login` and give it. That fetches the Platform build and "
+    "installs it here.\n"
+    "- With a Platform wheel and a licence file: install the wheel again, naming the wheel file. "
+    "For an install made with `uv tool`: "
+    "`uv tool install --force path/to/mcpgawk-<version>-py3-none-any.whl`. If you no longer have "
+    "the wheel, ask whoever sent it to you. The guide: docs/plane-self-hosting.md, section "
+    "\"Upgrade\".\n"
+    "Then run this command again. This command changed nothing in that folder.")
 
 
 def plane_not_here_words(command: str, *, paid: bool, data: str | None = None) -> str:

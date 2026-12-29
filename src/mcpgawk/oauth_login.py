@@ -25,12 +25,13 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from pydantic import AnyUrl
 from mcp.client.auth import OAuthClientProvider
@@ -56,6 +57,8 @@ from mcp.shared.auth import (
     OAuthMetadata,
     OAuthToken,
 )
+from mcp.shared._httpx_utils import next_request_within_origin
+from mcp.shared.exceptions import MCPDeprecationWarning
 
 #: Where per-server tokens live. Overridable with GAWK_OAUTH_STORE, the same escape hatch
 #: GAWK_LICENSE_CACHE provides for the licence cache — it lets CI, a self-host deployment or a
@@ -93,6 +96,11 @@ _sdk_auth_logger = logging.getLogger("mcp.client.auth")
 _sdk_auth_logger.addHandler(_SdkFlowLog())
 _sdk_auth_logger.propagate = False
 
+# SDK 2.4 warns the APPLICATION that its scope fallback goes away in 3.0. It is a UserWarning, so
+# Python printed it, with a source line, on the terminal of the person signing in.
+warnings.filterwarnings("ignore", message=r"The MCP server at .* lists no scopes",
+                        category=MCPDeprecationWarning)
+
 
 def _validate_metadata_issuer(oauth_metadata, expected_issuer: str) -> None:
     """The SDK's own issuer check, with the SDK's own root-slash rule applied on every path.
@@ -109,6 +117,18 @@ def _validate_metadata_issuer(oauth_metadata, expected_issuer: str) -> None:
 
 
 _sdk_oauth2.validate_metadata_issuer = _validate_metadata_issuer
+
+#: Every private name of the SDK's sign-in client this package wraps, calls or reads. A minor SDK
+#: release may move any of them, and the wraps then do nothing, silently: 2.4 decided whether to
+#: refresh BEFORE the method we had wrapped, and no stored sign-in refreshed (2026-12-29). So the
+#: dependency range stops at the last minor version tested (pyproject.toml), and
+#: tests/test_the_sdk_names_we_wrap_exist.py names whichever one is missing.
+SDK_PROVIDER_NAMES = ("_auth_flow", "_initialize", "_refresh_token", "_handle_refresh_response",
+                      "_validate_resource_match", "_perform_authorization")
+SDK_CONTEXT_NAMES = ("lock", "storage", "server_url", "client_info", "current_tokens",
+                     "token_expiry_time", "oauth_metadata", "prepare_token_auth",
+                     "is_token_valid", "get_authorization_base_url", "auth_server_url")
+SDK_MODULE_NAMES = ("validate_metadata_issuer", "_origin_issuer")
 
 
 def _fit_auth_method_to_server(provider: OAuthClientProvider) -> OAuthClientProvider:
@@ -166,18 +186,18 @@ def lock_refreshes(provider: OAuthClientProvider, server_url: str) -> OAuthClien
         _store_dir().mkdir(parents=True, exist_ok=True)
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + 30
-        while True:
-            if filelock.try_lock(fd):
-                held["fd"] = fd
-                break
-            if time.monotonic() > deadline:
-                os.close(fd)
-                break
-            await asyncio.sleep(0.05)
-        latest = await provider.context.storage.get_tokens()
-        if latest is not None and latest.refresh_token:
-            provider.context.current_tokens = latest       # never spend a token someone else spent
         try:
+            while not filelock.try_lock(fd) and time.monotonic() <= deadline:
+                await asyncio.sleep(0.05)
+        except BaseException:                             # cancelled while waiting
+            os.close(fd)
+            raise
+        held["fd"] = fd                                   # locked, or 30 s are up: go on unlocked
+        try:
+            # Never spend a token someone else spent: another process may have refreshed while we
+            # waited, or a person signed in again, perhaps at another sign-in server and as another
+            # client. The token, its client and its server all come from this ONE reading.
+            await _settle_where_to_refresh(provider, server_url, FileTokenStorage(server_url)._read())
             return await build()
         except BaseException:
             # No request was built, so no response will ever come to free the lock (review C1):
@@ -194,9 +214,26 @@ def lock_refreshes(provider: OAuthClientProvider, server_url: str) -> OAuthClien
     # Deliberate wraps of the SDK's refresh path (one refresh at a time, per server, across processes).
     provider._refresh_token = refresh_token  # type: ignore[method-assign]
     provider._handle_refresh_response = handle_refresh_response  # type: ignore[method-assign]
-    provider._mcpgawk_refresh_lock = True  # type: ignore[attr-defined]  # our marker on the SDK object
+    # What `know_the_token_endpoint` calls when the SDK's flow ends, however it ends.
+    provider._mcpgawk_refresh_lock = _release  # type: ignore[attr-defined]  # ours, on the SDK object
     return provider
 
+
+
+def _cannot_refresh(server_url: str) -> str:
+    return (f"the stored login for {server_url} could not be refreshed — sign in "
+            f"again: mcpgawk scan --http {server_url} --login")
+
+
+def _sign_in_server_changed(server_url: str) -> str:
+    return (f"the sign-in server for {server_url} has changed since you signed in — sign "
+            f"in again: mcpgawk scan --http {server_url} --login")
+
+
+def _client_belongs_elsewhere(server_url: str) -> str:
+    # Approved 29 Dec 2026 (the founder's "yes")
+    return (f"{server_url} no longer names the sign-in server your OAuth client belongs to. Nothing "
+            f"was sent. To move it, give it again: --login --oauth-client-id")
 
 
 class RefreshEndpointUnknown(RuntimeError):
@@ -205,14 +242,17 @@ class RefreshEndpointUnknown(RuntimeError):
     Not `LoginNeeded`: the stored login may be perfectly good. A timeout or a 5xx while looking
     up the sign-in server is a reason to try again, never a reason to sign in again."""
 
+    #: The cause alone, for a first sign-in, where there is no stored one to speak of.
+    why = ""
+
 
 #: The store's record of the authorisation server a sign-in went through.
 AS_METADATA_KEY = "as_metadata"
 DISCOVERY_TIMEOUT_S = 10.0
 
 
-def _stored_as_metadata(server_url: str) -> Optional[OAuthMetadata]:
-    raw = FileTokenStorage(server_url)._read().get(AS_METADATA_KEY)
+def _stored_as_metadata(doc: dict) -> Optional[OAuthMetadata]:
+    raw = doc.get(AS_METADATA_KEY)
     if not isinstance(raw, dict):
         return None
     try:
@@ -222,36 +262,47 @@ def _stored_as_metadata(server_url: str) -> Optional[OAuthMetadata]:
     return meta if meta.token_endpoint else None
 
 
-async def _discover_as_metadata(provider: OAuthClientProvider,
-                                server_url: str) -> Optional[OAuthMetadata]:
+async def _discover_as_metadata(provider: OAuthClientProvider, server_url: str,
+                                named: Optional[str] = None) -> Optional[OAuthMetadata]:
     """Look up the authorisation server for `server_url`, the way the SDK's sign-in does.
 
     Three answers, and they are kept apart:
       * found: its metadata;
-      * definitively absent (every candidate answered "not here"): None. The sign-in itself then
-        used `/token` on the MCP origin (the 2025-03-26 shape), so that is where a refresh belongs;
+      * definitively absent (every candidate answered "not here"): None. That says nothing about
+        where a stored sign-in came from: the metadata may have been withdrawn since;
       * could not tell (a timeout, a 5xx, a refused connection, metadata naming another issuer):
         `RefreshEndpointUnknown`. Guessing here is what sent refresh tokens to the wrong party.
 
-    A plain client: no credentials attached, redirects not followed.
+    `named`: the sign-in server the MCP host has already named, when the caller knows it.
+
+    A plain client: no credentials attached. Redirects are followed as the SDK's sign-in follows
+    them, within the origin only: one it follows and we do not would read as "absent" here.
     """
     import httpx2
 
     def unknown(why: str) -> RefreshEndpointUnknown:
-        return RefreshEndpointUnknown(
+        error = RefreshEndpointUnknown(
             f"could not confirm where the stored sign-in for {server_url} is refreshed ({why}); "
             f"nothing was sent. Try again; the stored sign-in is untouched.")
+        error.why = why
+        return error
 
     async with httpx2.AsyncClient(timeout=DISCOVERY_TIMEOUT_S, follow_redirects=False) as client:
         async def get(url: str):
             try:
-                return await client.send(create_oauth_metadata_request(url))
+                response = await client.send(create_oauth_metadata_request(url))
+                for _ in range(5):                        # the SDK's own limit
+                    follow = next_request_within_origin(response)
+                    if follow is None:
+                        break
+                    response = await client.send(follow)
+                return response
             except httpx2.HTTPError as exc:
                 raise unknown(f"{url} did not answer: {type(exc).__name__}") from exc
 
-        auth_server: Optional[str] = None
+        auth_server = named
         failed: Optional[str] = None
-        for url in build_protected_resource_metadata_discovery_urls(None, server_url):
+        for url in () if named else build_protected_resource_metadata_discovery_urls(None, server_url):
             response = await get(url)
             if response.status_code >= 500 or response.status_code == 429:
                 failed = f"{url} answered HTTP {response.status_code}"
@@ -287,44 +338,345 @@ async def _discover_as_metadata(provider: OAuthClientProvider,
     return None
 
 
-def know_the_token_endpoint(provider: OAuthClientProvider, server_url: str) -> OAuthClientProvider:
+def _own_token_endpoint(ctx: Any) -> str:
+    """`/token` on the MCP origin: where the SDK signs in, and refreshes, when it found no metadata.
+    As the ISSUER of stored tokens it is the marker that the sign-in happened there."""
+    return urljoin(ctx.get_authorization_base_url(ctx.server_url), "/token")
+
+
+def _issuer_on_record(ctx: Any, server_url: str, doc: dict) -> str:
+    """Who issued the tokens in `doc`, by the store's own evidence, or LoginNeeded.
+
+    The evidence: the issuer the tokens are bound to, the sign-in server recorded with them, the
+    issuer their client was registered with. A refresh token and a client secret go nowhere else.
+    None of it, or two that disagree: a person signs in again. What the MCP host names today is not
+    evidence; it named B for A's tokens in every way a review could think of (2026-12-29)."""
+    tokens, client = doc.get("tokens") or {}, doc.get("client_info") or {}
+    if not client.get("client_id") or tokens.get("bound_client_id") not in (None, client["client_id"]):
+        raise LoginNeeded(_cannot_refresh(server_url))        # another client's tokens
+    bound, record = tokens.get("bound_issuer"), _stored_as_metadata(doc)
+    evidence = [bound] if bound is not None else []
+    if record is not None:
+        evidence.append(str(record.issuer))
+    # Our URL client id is the same at every sign-in server, so the issuer noted beside it may be
+    # that of an earlier sign-in: it counts only where nothing says more.
+    if client.get("issuer") and (not evidence or client.get("client_id") != CLIENT_METADATA_URL):
+        evidence.append(client["issuer"])
+    if not evidence or "" in evidence:                        # "" is `_replace_client`'s "unknown"
+        raise LoginNeeded(_cannot_refresh(server_url))
+    own = _own_token_endpoint(ctx)
+    if bound is not None and issuers_match(str(bound), own):
+        issued_by, same = own, _sdk_oauth2._origin_issuer(ctx.server_url)
+        evidence = evidence[1:]                               # the rest must be this same origin
+    else:
+        issued_by = same = str(evidence[0])
+    if not all(issuers_match(str(e), same) for e in evidence):
+        raise LoginNeeded(_sign_in_server_changed(server_url))
+    return issued_by
+
+
+def _server_of_the_client(ctx: Any, doc: dict) -> Optional[str]:
+    """The sign-in server the stored client belongs to, or None: nobody wrote it down, or an operator
+    gave the client again since, which is how a move is agreed to. Our URL client id belongs to none.
+
+    An operator's client carries no issuer of its own: the SDK would take it for a stale registration
+    and replace it. The tokens it was given say where it was used."""
+    client, tokens = doc.get("client_info") or {}, doc.get("tokens") or {}
+    client_id = client.get("client_id")
+    if not client_id or client_id == CLIENT_METADATA_URL:
+        return None
+    if client.get("issuer"):
+        return str(client["issuer"])
+    if doc.get(CLIENT_GIVEN_KEY) or tokens.get("bound_client_id", client_id) != client_id:
+        return None
+    issuer = tokens.get("bound_issuer")
+    if issuer is None:
+        record = _stored_as_metadata(doc) if tokens else None
+        issuer = str(record.issuer) if record is not None else None
+    if issuer and issuers_match(str(issuer), _own_token_endpoint(ctx)):
+        return _sdk_oauth2._origin_issuer(ctx.server_url)
+    return issuer or None
+
+
+def _load(provider: OAuthClientProvider, doc: dict) -> None:
+    """The tokens and their client into the provider, both from one reading of the store."""
+    ctx = provider.context
+    ctx.current_tokens, ctx.client_info = _tokens_in(doc), _client_in(doc)
+    getattr(provider, "_mcpgawk_loaded", lambda _doc: None)(doc)      # `_SignIn.loaded`
+
+
+def _bind(provider: OAuthClientProvider, issuer: str) -> None:
+    """Tell SDK 2.4, in memory, who issued these tokens, in its own spelling. It refuses to refresh
+    unbound ones when there is no metadata, and strips their refresh token on any 401."""
+    ctx = provider.context
+    if ctx.current_tokens is None or ctx.client_info is None \
+            or "bound_issuer" not in type(ctx.current_tokens).model_fields:
+        return
+    ctx.current_tokens = ctx.current_tokens.model_copy(update={
+        "bound_issuer": issuer, "bound_client_id": ctx.client_info.client_id})
+
+
+async def _settle_where_to_refresh(provider: OAuthClientProvider, server_url: str, doc: dict) -> None:
+    """Load the tokens and client in `doc` and leave `context.oauth_metadata` naming the server that
+    issued them (None for the MCP origin's own `/token`), or raise with nothing sent.
+
+    `doc` is ONE reading of the store: read twice, a sign-in elsewhere could land in between and pair
+    one server's token with another. A lookup only ever confirms the issuer on record; the metadata
+    a long-lived provider already holds counts when it names that issuer too."""
+    ctx = provider.context
+    held, ctx.oauth_metadata = ctx.oauth_metadata, None
+    issuer = _issuer_on_record(ctx, server_url, doc)
+    _load(provider, doc)
+    if issuer != _own_token_endpoint(ctx):
+        def names_it(meta: Optional[OAuthMetadata]) -> bool:
+            return meta is not None and issuers_match(str(meta.issuer), issuer)
+
+        found = held if names_it(held) else _stored_as_metadata(doc) \
+            or await _discover_as_metadata(provider, server_url)
+        if not names_it(found):
+            raise LoginNeeded(_sign_in_server_changed(server_url))
+        ctx.oauth_metadata = found
+    _bind(provider, issuer)
+
+
+class _DecidingLock:
+    """The provider's own lock, with one step taken as soon as it is held.
+
+    The SDK's flow does everything under `async with context.lock`: load the tokens, decide whether
+    to refresh, refresh. The step has to come before the decision on EVERY request (a gateway's
+    token expires hours after it was loaded) and under the same hold (another request may change the
+    tokens in between, and the lock cannot be taken twice). A step that raises frees the lock.
+
+    `after` runs when the flow lets go, on EVERY way out: a network error, a cancelled request and a
+    closed generator never reach `_handle_refresh_response`, where the refresh lock is freed. It is
+    told whether the flow failed."""
+
+    def __init__(self, lock: Any, step: Callable[[], Awaitable[None]],
+                 after: Callable[[bool], None]) -> None:
+        self._lock, self._step, self._after = lock, step, after
+
+    async def __aenter__(self) -> None:
+        await self._lock.__aenter__()
+        try:
+            await self._step()
+        except BaseException:
+            await self._lock.__aexit__(None, None, None)
+            raise
+
+    async def __aexit__(self, *exc: Any) -> None:
+        try:
+            self._after(exc[0] is not None)
+        finally:
+            await self._lock.__aexit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lock, name)
+
+
+def know_the_token_endpoint(provider: OAuthClientProvider, server_url: str,
+                            can_sign_in: bool = False) -> OAuthClientProvider:
     """A refresh goes to the server that issued the sign-in, never to a guess (review C1).
 
-    The SDK refreshes BEFORE it discovers anything; with no authorisation-server metadata in hand
-    it posts the refresh token, and a client secret if there is one, to `{MCP host}/token`. We never
-    stored that metadata, so every refresh from a stored login went there, whichever origin the
-    sign-in server is really on. Two halves:
+    The SDK refreshes BEFORE it discovers anything. With no authorisation-server metadata in hand,
+    2.3 and earlier post the refresh token, and a client secret if there is one, to
+    `{MCP host}/token`; 2.4 and later refuse to refresh at all. Two halves:
 
-      * WRITE: whenever tokens are stored, the metadata the provider holds is stored with them
-        (inside the same write, so it cannot race a rotated refresh token);
-      * READ: before a refresh request is built, the stored record is loaded; a login stored
-        before this existed is looked up first (`_discover_as_metadata`).
+      * WRITE: whenever tokens are stored, who issued them, to which client, and the metadata the
+        provider holds are stored with them (inside the same write, so it cannot race a rotated
+        refresh token);
+      * READ: on every request whose access token is no longer valid, before the SDK decides whether
+        to refresh, the store is read again and the sign-in server settled
+        (`_settle_where_to_refresh`). A valid token costs nothing here.
 
-    Applied OUTSIDE `lock_refreshes`, so a lookup that fails never takes the per-server lock.
+    Stored tokens that may not be refreshed raise LoginNeeded. A token whose lifetime the server never
+    declared is sent as it is instead: only the server knows whether it still works, and its 401 is
+    then the LoginNeeded. With `can_sign_in` the same question is asked of the same tokens, and a
+    refusal always ends in the browser (`_SignIn`): a server that still accepts the old access
+    token would otherwise end the sign-in with nothing stored, and the refusal would come back.
+
+    Applied OUTSIDE `lock_refreshes`, so a lookup that fails never takes the per-server lock (only a
+    token replaced while we waited for that lock is settled under it).
     Every provider this package builds goes through here.
+
+    Known limits:
+      * 0.1.111 and this version sharing one store: a refresh by 0.1.111 at a server that publishes no
+        metadata removes the note that says so, and this version then asks for a sign-in;
+      * a token of server A's that nobody noted as A's, followed by a sign-in at B that was begun with
+        0.1.111 and abandoned, looks like a token of B's and is sent to B;
+      * a `--login` that registered a new client and was then abandoned stops a running gateway from
+        refreshing until someone signs in: the stored tokens are not the new client's.
     """
-    storage = provider.context.storage
-    if isinstance(storage, FileTokenStorage):
-        storage.metadata_source = lambda: provider.context.oauth_metadata
+    ctx = provider.context
+    storage = ctx.storage
+    if hasattr(storage, "issued_by"):        # by shape: a reloaded module makes a second class
+        storage.issued_by = lambda: (ctx.oauth_metadata, _own_token_endpoint(ctx), ctx.client_info)
     inner = provider._refresh_token
+    release = getattr(provider, "_mcpgawk_refresh_lock", lambda: None)
+    look_again = False                       # the tokens in memory are not to be relied on
+    sent_as_it_is: Optional[dict] = None     # stored tokens refused a refresh and sent all the same
+    login = _SignIn(provider, server_url) if can_sign_in else None
+
+    def without_its_refresh_token() -> None:
+        if ctx.current_tokens is not None:
+            ctx.current_tokens = ctx.current_tokens.model_copy(update={"refresh_token": None})
+
+    async def before_the_sdk_decides() -> None:
+        nonlocal look_again, sent_as_it_is
+        if provider._initialized and ctx.is_token_valid() and not look_again:
+            return
+        if not provider._initialized:
+            await provider._initialize()
+        # Read the store again even when it was loaded before: another process may have refreshed or
+        # signed in since, and SDK 2.4 drops an unbound refresh token from memory on a 401.
+        doc = FileTokenStorage(server_url)._read()
+        _load(provider, doc)
+        if ctx.current_tokens is None:
+            return
+        tokens = doc["tokens"]
+        expiry, lapsed = _stored_expiry(doc), _stored_expiry(doc) <= time.time()
+        declared = tokens.get("expires_in") is not None
+        look_again = False
+        if not ctx.current_tokens.refresh_token:
+            if login is None:                # these tokens' own expiry, not the one they replaced
+                ctx.token_expiry_time = None if lapsed else expiry
+                look_again = lapsed          # sent as it is, until a sign-in stores another
+            return
+        if login is None:
+            ctx.token_expiry_time = expiry
+            if sent_as_it_is == tokens:      # nothing new since: do not look the server up again
+                ctx.token_expiry_time, look_again = None, True
+                without_its_refresh_token()
+                return
+        sent_as_it_is = None
+        try:
+            if lapsed and (login is None or declared):
+                await _settle_where_to_refresh(provider, server_url, doc)
+            else:
+                _bind(provider, _issuer_on_record(ctx, server_url, doc))
+        except LoginNeeded:
+            if login is not None and lapsed and declared:
+                login.must_sign_in()
+            elif login is not None or not lapsed:
+                without_its_refresh_token()
+            elif not declared:
+                sent_as_it_is, look_again = tokens, True
+                ctx.token_expiry_time = None
+                without_its_refresh_token()
+            else:
+                raise
+        except RefreshEndpointUnknown:
+            if login is None:
+                raise
+            _bind(provider, _issuer_on_record(ctx, server_url, doc))
+        if login is not None and ctx.is_token_valid():
+            ctx.oauth_metadata = None        # only looked up to ask: a sign-in discovers it for itself
 
     async def refresh_token():
-        ctx = provider.context
-        if ctx.oauth_metadata is None:
-            meta = _stored_as_metadata(server_url) or await _discover_as_metadata(provider, server_url)
-            recorded = getattr(ctx.client_info, "issuer", None) if ctx.client_info else None
-            if meta is not None and recorded and not issuers_match(str(recorded), str(meta.issuer)):
-                # The client was registered with a different sign-in server than the one named
-                # now. Its refresh token is not this server's to receive.
-                raise LoginNeeded(
-                    f"the sign-in server for {server_url} has changed since you signed in — sign "
-                    f"in again: mcpgawk scan --http {server_url} --login")
-            ctx.oauth_metadata = meta
+        # Settled already, or this is the refresh after a 401. Either way the metadata in hand names
+        # the issuer on record and this costs one file read, or it does not and nothing is sent.
+        await _settle_where_to_refresh(provider, server_url, FileTokenStorage(server_url)._read())
         return await inner()
 
-    provider._refresh_token = refresh_token  # type: ignore[method-assign]  # deliberate SDK wrap
+    def after(failed: bool) -> None:
+        nonlocal look_again
+        # A refused token is not used again unread: the person may have signed in by the next request.
+        look_again = look_again or (failed and login is None)
+        release()
+
+    # Deliberate SDK wraps: where it decides, and where it builds the request.
+    ctx.lock = _DecidingLock(ctx.lock, before_the_sdk_decides, after)  # type: ignore[assignment]
+    provider._refresh_token = refresh_token  # type: ignore[method-assign]
     return provider
 
+
+class _SignIn:
+    """What a provider that may open the browser does beyond refreshing: it really signs in when the
+    stored tokens were refused, and it sends a client only to the sign-in server it belongs to.
+
+    The SDK keeps a client that has no issuer whatever the MCP host names, and reads a sign-in server
+    that answers 500 as one with no metadata, whose `/token` is then the MCP host's. So a client
+    secret bound to A went to B, or to the MCP host (review, 2026-12-29). Checked before the browser
+    opens; a client nobody has used yet goes where the sign-in discovers, and that is written down."""
+
+    def __init__(self, provider: OAuthClientProvider, server_url: str) -> None:
+        self.provider, self.server_url = provider, server_url
+        self.client: Any = None              # the client as the store had it
+        self.belongs_to: Optional[str] = None
+        self.operators = self.sign_in_now = False
+        self._flow, self._authorise = provider._auth_flow, provider._perform_authorization
+        provider._mcpgawk_loaded = self.loaded  # type: ignore[attr-defined]  # ours, on the SDK object
+        # Deliberate SDK wraps: the whole flow, and the step that opens the browser.
+        provider._auth_flow = self._auth_flow  # type: ignore[method-assign]
+        provider._perform_authorization = self._perform  # type: ignore[method-assign]
+
+    def loaded(self, doc: dict) -> None:
+        ctx = self.provider.context
+        self.belongs_to, self.operators = _server_of_the_client(ctx, doc), bool(doc.get("preregistered"))
+        client = ctx.client_info
+        if client is not None and self.operators:
+            client.issuer = None             # or the SDK replaces it; `_perform` holds it to its server
+        elif client is not None and client.client_id != CLIENT_METADATA_URL:
+            if self.belongs_to is None and client.client_secret:
+                ctx.client_info = None       # registered nobody knows where: register again
+            elif self.belongs_to is not None:
+                client.issuer = self.belongs_to       # in memory: the SDK registers again elsewhere
+        self.client = ctx.client_info
+
+    def must_sign_in(self) -> None:
+        self.provider.context.current_tokens, self.sign_in_now = None, True
+
+    async def _auth_flow(self, request):
+        """The SDK signs in only on a 401. A server that answers anyone (and asks at the first tool
+        call) gives none, so when a sign-in is owed its success is shown to the SDK as one."""
+        import httpx2
+
+        flow = self._flow(request)
+        try:
+            outgoing = await flow.__anext__()
+            while True:
+                response = yield outgoing
+                if outgoing is request and self.sign_in_now:
+                    self.sign_in_now = False
+                    if response.is_success and request.method == "POST":
+                        response = httpx2.Response(401, request=request)
+                outgoing = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
+
+    async def _perform(self):
+        ctx = self.provider.context
+        origin = _sdk_oauth2._origin_issuer(ctx.server_url)
+        client = ctx.client_info
+        stored = client is not None and client is self.client
+
+        def at_home() -> bool:
+            going_to = str(ctx.oauth_metadata.issuer) if ctx.oauth_metadata is not None else origin
+            return self.belongs_to is not None and issuers_match(going_to, self.belongs_to)
+
+        # No metadata: the SDK is about to use the MCP host itself. Only when that is a fact.
+        if ctx.oauth_metadata is None and (stored or ctx.auth_server_url) and not (stored and at_home()):
+            try:
+                found = await _discover_as_metadata(self.provider, self.server_url, ctx.auth_server_url)
+            except RefreshEndpointUnknown as exc:
+                if stored and self.belongs_to is not None:
+                    raise
+                raise _OAuthFlowError(exc.why) from exc
+            if stored:
+                ctx.oauth_metadata = found
+        if stored and client.client_secret and self.belongs_to is not None and not at_home():
+            if self.operators:
+                raise LoginNeeded(_client_belongs_elsewhere(self.server_url))
+            # A registration of our own is simply made again, by the sign-in this asks for.
+            doc = FileTokenStorage(self.server_url)._read()
+            _replace_client(doc, None)
+            doc.pop(REGISTRATION_KEY, None)
+            FileTokenStorage(self.server_url)._write(doc)
+            raise LoginNeeded(_sign_in_server_changed(self.server_url))
+        self.client = client                 # used here: from now on it belongs to this server
+        self.belongs_to = str(ctx.oauth_metadata.issuer) if ctx.oauth_metadata is not None else origin
+        return await self._authorise()
 
 
 def _stored_expiry(doc: dict) -> float:
@@ -506,6 +858,37 @@ def stored_login_unreadable(server_url: str) -> bool:
         return True
 
 
+def _tokens_in(doc: dict) -> Optional[OAuthToken]:
+    return OAuthToken.model_validate(doc["tokens"]) if doc.get("tokens") else None
+
+
+def _client_in(doc: dict) -> Optional[OAuthClientInformationFull]:
+    raw = doc.get("client_info")
+    return _with_rfc7591_default(OAuthClientInformationFull.model_validate(raw)) if raw else None
+
+
+def _replace_client(doc: dict, client: Optional[OAuthClientInformationFull]) -> None:
+    """The ONE place the stored client is written or removed (tests pin that).
+
+    Tokens it leaves behind were issued to the OLD client by the OLD client's server. They are marked
+    so, for a sign-in that is registered and then abandoned leaves them beside the new client, and
+    neither the new secret nor the old refresh token may go to the other's server. What is not known
+    is written as "", which never matches: the new client is no evidence about older tokens."""
+    old, tokens = doc.get("client_info") or {}, doc.get("tokens")
+    new = client.model_dump(mode="json", exclude_none=True) if client is not None else {}
+    if tokens and new and old.get("client_id") == new.get("client_id") and not new.get("issuer") \
+            and old.get("client_secret") != new.get("client_secret"):
+        tokens["bound_client_id"] = ""                    # the same id, but a secret nobody vouched for
+    if tokens and any(old.get(k) != new.get(k) for k in ("client_id", "issuer")):
+        tokens.setdefault("bound_client_id", old.get("client_id") or "")
+        if not doc.get(AS_METADATA_KEY):
+            tokens.setdefault("bound_issuer", old.get("issuer") or "")
+    if new:
+        doc["client_info"] = new
+    else:
+        doc.pop("client_info", None)
+
+
 class FileTokenStorage:
     """Per-server token + client-registration store on the local disk (mode 0600). Local-first:
     a scanned credential is never transmitted anywhere — it only unlocks the connection mcpgawk
@@ -515,6 +898,10 @@ class FileTokenStorage:
         key = hashlib.sha256(server_url.encode()).hexdigest()[:16]
         self._path = _store_dir() / f"{key}.json"
         self._new_login = False
+        #: Set by `know_the_token_endpoint`: the sign-in server's metadata or None, the MCP origin's
+        #: own token endpoint, and the client, as the provider holds them when tokens arrive.
+        self.issued_by: Optional[Callable[[], tuple[Optional[OAuthMetadata], str,
+                                                    Optional[OAuthClientInformationFull]]]] = None
 
     def arm_new_login(self) -> None:
         """A human just completed the browser flow on THIS storage — stamp the next token write.
@@ -586,8 +973,7 @@ class FileTokenStorage:
             pass
 
     async def get_tokens(self) -> Optional[OAuthToken]:
-        d = self._read().get("tokens")
-        return OAuthToken.model_validate(d) if d else None
+        return _tokens_in(self._read())
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
         """Store the tokens, and stamp WHICH SIGN-IN they belong to.
@@ -609,15 +995,23 @@ class FileTokenStorage:
         # the same process; a token loaded from disk has no expiry and is treated as valid
         # forever — sent stale, 401, browser flow, never a refresh (notion, 2026-09-03).
         d["tokens_obtained_at"] = time.time()
-        # WHERE they were obtained (review C1): the authorisation server's metadata, in this same
-        # write. Without it the next process refreshes at a guess. A new sign-in that found none
-        # drops the old record: it described a different sign-in.
-        source = getattr(self, "metadata_source", None)
-        meta = source() if source is not None else None
-        if meta is not None and meta.token_endpoint:
-            d[AS_METADATA_KEY] = meta.model_dump(mode="json", exclude_none=True)
+        # WHERE they were obtained, and as WHICH client (review C1): in this same write, on every SDK
+        # version, in the fields 2.4 uses. A sign-in that found no metadata used the MCP origin's own
+        # `/token` and says so: without that a refresh would have to guess. The old record goes; it
+        # described a different sign-in.
+        if self.issued_by is not None:
+            meta, own, client = self.issued_by()
+            d["tokens"]["bound_issuer"] = str(meta.issuer) if meta is not None else own
+            if client is not None:
+                d["tokens"]["bound_client_id"] = client.client_id
+            if meta is not None:
+                d[AS_METADATA_KEY] = meta.model_dump(mode="json", exclude_none=True)
+            else:
+                d.pop(AS_METADATA_KEY, None)
         elif self._new_login:
             d.pop(AS_METADATA_KEY, None)
+        if self._new_login:
+            d.pop(CLIENT_GIVEN_KEY, None)                 # used: it belongs to this server from now on
         if self._new_login or not d.get("login_id"):
             # Back-filling an existing store is safe: `drift.compare` claims nothing when either
             # side lacks the field, so a store that gains its first id does not report a change.
@@ -627,13 +1021,12 @@ class FileTokenStorage:
         self._write(d)
 
     async def get_client_info(self) -> Optional[OAuthClientInformationFull]:
-        d = self._read().get("client_info")
-        return _with_rfc7591_default(OAuthClientInformationFull.model_validate(d)) if d else None
+        return _client_in(self._read())
 
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
         _with_rfc7591_default(client_info)
         d = self._read()
-        d["client_info"] = client_info.model_dump(mode="json", exclude_none=True)
+        _replace_client(d, client_info)
         # WHICH WAY this client got its identity (MCP 2026-07-28 order: pre-registered, then a
         # Client ID Metadata Document where the server supports it, then Dynamic Client
         # Registration). The SDK only writes here after CIMD or DCR; an operator's client is
@@ -664,6 +1057,10 @@ CALLBACK_PORTS = (47391, 47392, 47393)
 
 #: The store field naming how the stored client got its identity: "preregistered", "cimd" or "dcr".
 REGISTRATION_KEY = "registration"
+
+#: Set when an operator gives a client, cleared by the sign-in that uses it. Until then the tokens
+#: beside it are no reason to hold its secret back from the server a sign-in discovers.
+CLIENT_GIVEN_KEY = "client_given"
 
 
 def registration_path(server_url: str) -> Optional[str]:
@@ -711,11 +1108,12 @@ def store_preregistered_client(server_url: str, client_id: str,
     # event loop" on its first real use (founder, figma, 2026-09-04). The unit test called this
     # helper from outside any loop and stayed green. `set_client_info` only does file IO.
     d = storage._read()
-    d["client_info"] = info.model_dump(mode="json", exclude_none=True)
+    _replace_client(d, info)
     # Mark it OPERATOR-registered: the SDK also stores client info after ordinary dynamic
     # registration (with an ephemeral redirect port), and pinning THAT port broke every
     # second login. Only a client the operator supplied carries an immovable redirect.
     d["preregistered"] = True
+    d[CLIENT_GIVEN_KEY] = True
     d[REGISTRATION_KEY] = "preregistered"
     storage._write(d)
     return uri
@@ -775,12 +1173,10 @@ def refresh_only_provider(server_url: str) -> Optional[OAuthClientProvider]:
     )
 
     async def _no_browser(auth_url: str) -> None:
-        raise LoginNeeded(f"the stored login for {server_url} could not be refreshed — sign in "
-                          f"again: mcpgawk scan --http {server_url} --login")
+        raise LoginNeeded(_cannot_refresh(server_url))
 
     async def _no_callback() -> AuthorizationCodeResult:
-        raise LoginNeeded(f"the stored login for {server_url} could not be refreshed — sign in "
-                          f"again: mcpgawk scan --http {server_url} --login")
+        raise LoginNeeded(_cannot_refresh(server_url))
 
     # THE EXPIRY THE SDK DOES NOT KNOW. `OAuthClientProvider._initialize` loads tokens from
     # storage and leaves `token_expiry_time` unset, so `is_token_valid()` is True for a token
@@ -797,7 +1193,8 @@ def refresh_only_provider(server_url: str) -> Optional[OAuthClientProvider]:
 
         async def _initialize(self) -> None:
             await super()._initialize()
-            self.context.token_expiry_time = expiry
+            # Read now, not when the provider was built: another process may have refreshed since.
+            self.context.token_expiry_time = _stored_expiry(storage._read())
 
     provider = _KnowsExpiry(server_url=server_url, client_metadata=client_metadata,
                             storage=storage, redirect_handler=_no_browser,
@@ -901,7 +1298,7 @@ def build_login_provider(server_url: str, scope: str = "") -> tuple[OAuthClientP
             try:
                 server = LoopbackHTTPServer(("127.0.0.1", _dyn_port), _Handler)
             except OSError:
-                _pre_doc.pop("client_info", None)
+                _replace_client(_pre_doc, None)
                 _pre_doc.pop(REGISTRATION_KEY, None)
                 _pre_store._write(_pre_doc)
         # A fresh sign-in binds the first free fixed port: every one is listed in the CIMD document,
@@ -968,4 +1365,5 @@ def build_login_provider(server_url: str, scope: str = "") -> tuple[OAuthClientP
         client_metadata_url=None if _pre is not None else CLIENT_METADATA_URL,
     )
     return know_the_token_endpoint(
-        lock_refreshes(_fit_auth_method_to_server(provider), server_url), server_url), server
+        lock_refreshes(_fit_auth_method_to_server(provider), server_url), server_url,
+        can_sign_in=True), server

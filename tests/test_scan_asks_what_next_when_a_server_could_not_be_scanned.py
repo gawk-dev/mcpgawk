@@ -383,7 +383,7 @@ def test_a_closed_port_in_a_real_terminal_asks_and_skip_exits_1(home):
         assert b"nothing-listening" in seen and b"error:" in seen
         wait_for(b"> ", times=2)
         os.write(master, b"s\n")
-        out = proc.stdout.read().decode()
+        out = proc.stdout.read().decode("utf-8")
         rc = proc.wait(timeout=30)
     finally:
         if proc.poll() is None:
@@ -394,7 +394,7 @@ def test_a_closed_port_in_a_real_terminal_asks_and_skip_exits_1(home):
 
     plain = subprocess.run([sys.executable, "-m", "mcpgawk", "scan", "--no-track", "--http", url],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
-                           env=_child_env(home))
+                           encoding="utf-8", env=_child_env(home))
     assert plain.stdout == out, "stdout must not change because a person was asked"
 
 

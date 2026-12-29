@@ -29,6 +29,15 @@ POINTER = (
     "--form registry (the Windows policy key) or --form server (server-managed settings).")
 
 
+@pytest.fixture(autouse=True)
+def _every_account_can_run_it(monkeypatch):
+    """Where this checkout and its Python live says nothing about these tests. On Windows an
+    install inside a user's profile is refused (28 Dec 2026), as one under a closed home is on a
+    Mac; the every-account question is replaced here, as in the other managed-files tests."""
+    from mcpgawk import org_managed
+    monkeypatch.setattr(org_managed, "every_account_problem", lambda *_a: None)
+
+
 @pytest.fixture
 def placed(tmp_path, monkeypatch):
     """The drop-in placed in a managed folder in tmp, with no other managed source."""

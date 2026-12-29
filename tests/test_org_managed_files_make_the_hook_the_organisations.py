@@ -57,7 +57,7 @@ def test_print_gives_the_guards_own_entry_in_organisation_mode(system_dir, capsy
     # Built in ORGANISATION mode whatever this machine is: a missing interpreter blocks too.
     assert command == guard.build_command("claude", sys.executable, str(guard.hook_script_path()),
                                           "organisation") or "|| exit 2" in command
-    assert f"{system_dir}/managed-settings.d/50-mcpgawk-guard.json" in err, err
+    assert str(system_dir / "managed-settings.d" / "50-mcpgawk-guard.json") in err, err
     assert "a user's own settings cannot turn it off" in err, err
     assert "Claude Code only" in err and "If an account cannot run them" in err, err
 

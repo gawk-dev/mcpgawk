@@ -108,6 +108,13 @@ if _anchor_dir or _managed_dir:
         if str(getattr(module, "__file__", "") or "").endswith(os.sep + "report_on_block.py") \
                 and hasattr(module, "_spawn"):
             module._spawn = lambda argv: None
+        # MCPGAWK_TEST_LICENCE_ENDPOINT (29 Dec 2026, scripts/ci/release_e2e.py key-holder): `mcpgawk
+        # login` asks a fixed address the product has no setting for. A child is pointed at a
+        # stand-in on this machine, and nowhere else. Unset = untouched.
+        _licence = os.environ.get("MCPGAWK_TEST_LICENCE_ENDPOINT", "")
+        if _licence.startswith("http://127.0.0.1:") and str(
+                getattr(module, "__file__", "") or "").endswith(os.sep + "engine_fetch.py"):
+            module.ENDPOINT = _licence
         if not _anchor_dir:
             return
         if str(getattr(module, "__file__", "") or "").endswith(os.sep + "approval_lock.py") \

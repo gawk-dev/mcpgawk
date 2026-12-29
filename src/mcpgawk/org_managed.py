@@ -148,7 +148,28 @@ def system_install_command(uv: str | None = None) -> str:
             f"UV_CACHE_DIR={SYSTEM_PREFIX}/cache {uv} tool install mcpgawk'")
 
 
+# Approved 29 Dec 2026 (the founder's "yes")
+#: Windows has no documented machine-wide install of mcpgawk: the one recipe above is POSIX (sudo,
+#: /usr/local). So the fix names no command there.
+WINDOWS_FIX_LINES = (
+    "Fix: install mcpgawk outside any user profile, where every account can run it, then print "
+    "the file from that install.",
+    "mcpgawk does not yet document a machine-wide install for Windows.",
+)
+# Approved 29 Dec 2026 (the founder's "yes")
+#: What happens in the other account, for Windows. The POSIX sentence quotes the shell's
+#: "Permission denied", which was measured on a Mac and not on Windows.
+WINDOWS_PLACED_MACHINE_WIDE = ("Placed machine-wide, every MCP call in an account that cannot "
+                               "open it would be blocked. Nothing was printed.")
+# Approved 29 Dec 2026 (the founder's "yes")
+#: The lead of the reason when it comes from where the files are (hook_access.by_place): "normally".
+WINDOWS_NORMALLY_CANNOT = "and another account on this machine normally cannot run them: {why}."
+
+
 def fix_lines(agent: str = "claude-code", form: str = "file") -> list[str]:
+    from . import hook_access
+    if hook_access._is_windows():
+        return list(WINDOWS_FIX_LINES)
     flag = " --agent codex" if agent == "codex" else ""
     if form != "file":
         flag += f" --form {form}"
@@ -160,17 +181,21 @@ def fix_lines(agent: str = "claude-code", form: str = "file") -> list[str]:
 
 def every_account_problem(python: str, script: str) -> str | None:
     """Why another account on this machine could not run a hook naming `python` and `script`;
-    None when every account can. Windows: not judged (no mode bits to read)."""
-    if sys.platform.startswith("win"):
-        return None
+    None when every account can. POSIX: the mode bits for others. Windows: whether either lies
+    inside a user's profile (hook_access.windows_profile); the access list is not read."""
     from . import hook_access
     return hook_access.install_problem(python, script)
+
+
+def _on_windows() -> bool:
+    from . import hook_access
+    return hook_access._is_windows()
 
 
 def refusal(agent: str = "claude-code", python: str | None = None,
             script: str | None = None, form: str = "file") -> str | None:
     """What `managed-files --print` says instead of printing a file another account cannot run."""
-    from . import guard
+    from . import guard, hook_access
     python = python or sys.executable
     script = script or str(guard.hook_script_path())
     why = every_account_problem(python, script)        # the file system takes the path as it came
@@ -186,7 +211,10 @@ def refusal(agent: str = "claude-code", python: str | None = None,
         first,
         f"  {python}",
         f"  {script}",
-        f"and another account on this machine cannot run them: {why}.",
+        *([WINDOWS_NORMALLY_CANNOT.format(why=why), hook_access.BY_PLACE]
+          if hook_access.by_place(why) else
+          [f"and another account on this machine cannot run them: {why}."]),
+        WINDOWS_PLACED_MACHINE_WIDE if _on_windows() else
         "Placed machine-wide, every MCP call in that account would be blocked with only "
         "\"Permission denied\". Nothing was printed.",
         *fix_lines(agent, form),

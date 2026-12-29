@@ -145,7 +145,8 @@ def test_free_mode_output_is_byte_for_byte_what_it_was(tmp_path, capsys, monkeyp
     capsys.readouterr()
     through = _wrapped(argv, steps)
     assert through == direct, "wrap changed what the agent receives"
-    assert b"debug: listing tools\n" in through and b"[{" in through   # the odd lines were there
+    # the fixture prints that line in text mode, so it ends as this system ends lines
+    assert b"debug: listing tools" + os.linesep.encode() in through and b"[{" in through   # the odd lines were there
     # every call reached the server, held or not: free mode observes
     assert log.read_text().split() == ["order_status"] * 4 + ["never_listed"]
     err = [ln for ln in capsys.readouterr().err.splitlines() if ln.startswith("mcpgawk wrap:")]

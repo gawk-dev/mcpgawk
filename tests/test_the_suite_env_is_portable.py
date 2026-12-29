@@ -63,6 +63,9 @@ def child_env(home: Path | str, *, path: str | None = None, also_on_path: tuple[
     elif path is not None:
         env["PATH"] = path
     env.update(home_env(home, platform=platform))
+    # A scan or a bare `mcpgawk` adds the 15-minute background check. A scratch home does not contain
+    # it: on Windows it is a real Task Scheduler task, which then ran in the real profile.
+    env["MCPGAWK_NO_HOOK_JOB"] = "1"
     return env
 
 
@@ -209,7 +212,7 @@ def test_on_windows_the_child_has_a_home_and_can_start():
 
 def test_on_posix_the_chosen_path_and_only_home_are_set():
     env = child_env("/s/home", path=POSIX_PATH, platform="darwin", environ={"PATH": "/x", "Y": "1"})
-    assert env == {"HOME": "/s/home", "PATH": POSIX_PATH}
+    assert env == {"HOME": "/s/home", "PATH": POSIX_PATH, "MCPGAWK_NO_HOOK_JOB": "1"}
 
 
 def test_on_posix_no_chosen_path_means_no_path():
@@ -257,3 +260,9 @@ def test_installed_script_finds_the_entry_point_in_every_layout(tmp_path, layout
 
 def test_installed_script_names_the_posix_path_when_nothing_is_there(tmp_path):
     assert installed_script("ruff", tmp_path) == tmp_path / "ruff"
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+def test_a_scratch_child_never_adds_a_real_background_job(tmp_path, platform):
+    from mcpgawk import hook_job
+    assert child_env(tmp_path, platform=platform, environ={}).get(hook_job.OFF_ENV)

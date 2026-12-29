@@ -28,6 +28,7 @@ def machine(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))        # what Path.home() reads on Windows
     user = home / ".claude" / "settings.json"
     monkeypatch.setattr(guard, "CLAUDE_USER_SETTINGS", user)
     # Every agent's config in tmp, so neither install nor status reads or rewrites a real one.

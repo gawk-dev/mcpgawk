@@ -84,6 +84,7 @@ def free_install(monkeypatch, tmp_path):
     monkeypatch.setattr(engine_fetch, "_run", run)
     monkeypatch.setattr(engine_fetch, "_reads_stdin", lambda binary: True)   # never run a real binary
     net.captures = captures
+    monkeypatch.setattr(engine_fetch, "_launcher_in_use", lambda: False)     # its own tests set it
     monkeypatch.setattr(engine_fetch, "_download_dir", lambda: tmp_path)
     net.installed = installed
     return net, runs
@@ -99,14 +100,15 @@ def test_login_on_a_free_install_fetches_verifies_installs_and_reexecs(free_inst
     assert KEY not in net.posts[0][0] and all(KEY not in u for u in net.gets)
     # the signed URL was fetched, the bytes verified, and the wheel installed then re-exec'd
     assert net.gets == ["https://bucket.example/signed/mcpgawk-9.9.9.whl?token=abc"]
-    assert len(runs) == 2, runs
-    install, reexec = runs
-    assert install[-1].endswith("mcpgawk-9.9.9-py3-none-any.whl") and net.installed == [WHEEL_BYTES]
+    *installs, reexec = runs
+    install = installs[-1]
+    assert installs == engine_fetch.install_steps(Path(install[-1])), runs
+    assert install[-1].endswith("mcpgawk-9.9.9-py3-none-any.whl") and set(net.installed) == {WHEEL_BYTES}
     assert not Path(install[-1]).exists(), "the downloaded wheel was left on disk after install"
     assert reexec[-2:] == ["login", "--stdin"], reexec
     assert all(KEY not in a for argv in runs for a in argv), "the key is on a child's command line"
     # the install runs CAPTURED (chatter held), the re-exec STREAMS (the user sees login's output)
-    assert net.captures == [True, False], net.captures
+    assert net.captures == [True] * len(installs) + [False], net.captures
     assert "installed" in out.lower()
 
 
@@ -175,6 +177,7 @@ def test_the_wheel_is_installed_where_the_running_interpreter_lives(monkeypatch,
     pipx venv with pipx; anything else with THIS interpreter's pip. No ladder, no guessing."""
     wheel = tmp_path / "w.whl"
     wheel.write_bytes(b"x")
+    monkeypatch.setattr(engine_fetch, "_on_windows", lambda: False)
     # uv tool env
     prefix = tmp_path / "uv" / "tools" / "mcpgawk"
     prefix.mkdir(parents=True)
@@ -254,3 +257,92 @@ def test_the_installer_is_quiet_on_success_and_shows_its_output_on_failure(capsy
     rc = engine_fetch._run([sys.executable, "-c", "import sys; print('BOOM'); sys.exit(2)"], capture=True)
     out = capsys.readouterr()
     assert rc == 2 and "BOOM" in (out.out + out.err), "a failed install must show its output"
+
+
+# ── replacing a mcpgawk that is running (29 Dec 2026, release-check runs 52466474329, 52473088123) ──
+# MEASURED on windows-latest: every kind of install failed, and uv tool, `uv venv` and pipx were left
+# with a mcpgawk that no longer started. `login` runs from the install it replaces, and Windows will
+# not replace a file in use: compiled packages login has loaded, and the launcher that started it.
+
+def test_only_mcpgawk_itself_is_replaced_never_the_packages_login_is_running_on(monkeypatch, tmp_path):
+    """pip: what is missing first (pip puts that back if it fails), then mcpgawk alone."""
+    monkeypatch.setattr(engine_fetch.sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(engine_fetch, "_has_pip", lambda: True)
+    wheel = tmp_path / "w.whl"
+    first, second = engine_fetch.install_steps(wheel)
+    pip = [sys.executable, "-m", "pip", "install", "--quiet"]
+    assert first == [*pip, str(wheel)]
+    assert second == [*pip, "--force-reinstall", "--no-deps", str(wheel)]
+
+
+def test_uv_replaces_only_mcpgawk_in_a_venv_without_pip(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine_fetch.sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(engine_fetch, "_has_pip", lambda: False)
+    monkeypatch.setattr(engine_fetch.shutil, "which", lambda name: "/bin/uv" if name == "uv" else None)
+    (argv,) = engine_fetch.install_steps(tmp_path / "w.whl")
+    assert argv[argv.index("--reinstall-package") + 1] == "mcpgawk" and "--reinstall" not in argv
+
+
+@pytest.mark.parametrize("kind", ["uv tool", "pipx"])
+def test_on_windows_the_tool_never_rebuilds_the_folder_login_runs_from(monkeypatch, tmp_path, kind):
+    """`uv tool install --force` and `pipx install --force` delete the environment first."""
+    prefix = tmp_path / ("uv" if kind == "uv tool" else "pipx") / "mcpgawk"
+    prefix.mkdir(parents=True)
+    if kind == "uv tool":
+        (prefix / "uv-receipt.toml").write_text("[tool]\n", encoding="utf-8")
+    monkeypatch.setattr(engine_fetch.sys, "prefix", str(prefix))
+    monkeypatch.setattr(engine_fetch, "_on_windows", lambda: True)
+    monkeypatch.setattr(engine_fetch, "_has_pip", lambda: False)
+    monkeypatch.setattr(engine_fetch.shutil, "which", lambda name: f"/bin/{name}")
+    (argv,) = engine_fetch.install_steps(tmp_path / "w.whl")
+    assert argv[:3] == ["/bin/uv", "pip", "install"], argv
+    assert argv[argv.index("--python") + 1] == sys.executable
+
+
+def test_a_launcher_windows_will_not_replace_stops_login_before_it_fetches(free_install, monkeypatch, capsys):
+    net, runs = free_install
+    from mcpgawk import install_holders
+    monkeypatch.setattr(engine_fetch, "_launcher_in_use", lambda: True)
+    monkeypatch.setattr(install_holders, "holders", lambda: None)
+    monkeypatch.setattr(sys, "argv", [r"C:\v\Scripts\mcpgawk.exe", "login"])
+    assert cli.main(["login", KEY]) == 4
+    err = capsys.readouterr().err
+    assert net.posts == [] and runs == [], "something was asked for or changed"
+    assert "-m mcpgawk login" in err and sys.executable in err and KEY not in err, err
+
+
+def test_a_first_step_that_fails_stops_there(free_install, monkeypatch, capsys):
+    """The step that replaces mcpgawk never runs when the packages it needs did not go in."""
+    net, runs = free_install
+    monkeypatch.setattr(engine_fetch, "install_steps", lambda wheel: [["one", "w"], ["two", "w"]])
+    monkeypatch.setattr(engine_fetch, "_run",
+                        lambda argv, capture=False, stdin_text=None: (runs.append(argv), 1)[1])
+    assert cli.main(["login", KEY]) == 4 and runs == [["one", "w"]]
+
+
+def test_the_new_binary_is_found_beside_this_interpreter_on_windows(monkeypatch, tmp_path):
+    """It looked for `Scripts\\mcpgawk`, which is never there, and fell back to whatever is on PATH."""
+    exe = tmp_path / "Scripts" / "mcpgawk.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"")
+    monkeypatch.setattr(engine_fetch.sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(engine_fetch, "_on_windows", lambda: True)
+    monkeypatch.setattr(engine_fetch.shutil, "which", lambda name: None)
+    assert engine_fetch._own_binary() == str(exe)
+
+
+@pytest.mark.parametrize("found", [{"claude": 1}, None], ids=["an agent's copy", "cannot tell whose"])
+def test_another_running_copy_is_named_and_the_same_command_is_not_offered_again(
+        free_install, monkeypatch, capsys, found):
+    """`python -m mcpgawk login` while an agent still runs `mcpgawk.exe wrap`: it told the person to
+    run the command they had just run (release-check run 52493894902)."""
+    from mcpgawk import install_holders
+    net, runs = free_install
+    monkeypatch.setattr(engine_fetch, "_launcher_in_use", lambda: True)
+    monkeypatch.setattr(install_holders, "holders", lambda: found)
+    monkeypatch.setattr(sys, "argv", ["/v/site-packages/mcpgawk/__main__.py", "login"])
+    assert cli.main(["login", KEY]) == 4
+    err = capsys.readouterr().err
+    assert net.posts == [] and runs == []
+    assert "close these first" in err and "Run this instead" not in err, err
+    assert ("Claude Code" in err) == bool(found), err

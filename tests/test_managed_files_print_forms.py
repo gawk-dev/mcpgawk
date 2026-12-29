@@ -251,7 +251,9 @@ def test_every_form_carries_the_file_forms_settings(machine, capsys, form):
     assert _settings_of(form, out) == want
     (group,) = want["hooks"]["PreToolUse"]
     (entry,) = group["hooks"]
-    assert PY in entry["command"] and SCRIPT in entry["command"]
+    # The script is named as this system spells the path the fixture gives (backslashes on
+    # Windows, where this line failed on its first run there, 28 Dec 2026).
+    assert PY in entry["command"] and str(Path(SCRIPT)) in entry["command"]
 
 
 WINDOWS_PY = r"C:\Program Files\mcpgawk\python.exe"
@@ -527,10 +529,15 @@ def _saved(tmp_path: Path, form: str, python: str = PY, script: str = SCRIPT,
     home = tmp_path / "child-home"
     home.mkdir(exist_ok=True)
     target = tmp_path / f"saved-{form}"
+    argv = [REAL_PYTHON, "-c", RUNNER, python, script, "org", "managed-files", "--print",
+            "--form", form]
+    if os.name == "posix":
+        # The bytes a UTF-8 file system holds, whatever locale THIS process runs under: under C,
+        # Python could not encode the accented path and the child was never started.
+        argv = [a.encode("utf-8") for a in argv]
     with open(target, "wb") as out:
         done = subprocess.run(
-            [REAL_PYTHON, "-c", RUNNER, python, script, "org", "managed-files", "--print",
-             "--form", form],
+            argv,
             stdout=out, stderr=subprocess.PIPE, timeout=120,
             env={**os.environ, "HOME": str(home), "USERPROFILE": str(home), **env})
     err = done.stderr.decode("utf-8", "replace")
@@ -629,14 +636,24 @@ def test_every_form_is_refused_when_another_account_cannot_run_the_hook(machine,
     assert code == 3 and out == ""
     lines = err.rstrip("\n").split("\n")
     assert "Nothing was printed." in err
-    if form == "file":
-        assert lines[0] == ("mcpgawk org managed-files: refused. The file would name this Python "
-                            "and hook script:")
-        assert lines[-1] == "  /usr/local/bin/mcpgawk org managed-files --print"
+    assert lines[0] == (
+        "mcpgawk org managed-files: refused. The file would name this Python and hook script:"
+        if form == "file" else
+        f"mcpgawk org managed-files: refused. The {form} form would name this Python and hook "
+        "script:")
+    if sys.platform.startswith("win"):
+        # Windows has no documented machine-wide install, so the fix names no command, and
+        # nothing POSIX (28 Dec 2026).
+        assert lines[-2:] == [
+            "Fix: install mcpgawk outside any user profile, where every account can run it, then "
+            "print the file from that install.",
+            "mcpgawk does not yet document a machine-wide install for Windows."]
+        assert "sudo" not in err and "/usr/local/bin" not in err
     else:
-        assert lines[0] == (f"mcpgawk org managed-files: refused. The {form} form would name this "
-                            "Python and hook script:")
-        assert lines[-1] == f"  /usr/local/bin/mcpgawk org managed-files --print --form {form}"
+        # POSIX: the one command that installs for every account, then the print from it.
+        assert lines[-2].startswith("  sudo -H sh -c 'umask 022 && UV_TOOL_DIR=")
+        assert lines[-1] == ("  /usr/local/bin/mcpgawk org managed-files --print"
+                             + ("" if form == "file" else f" --form {form}"))
 
 
 def test_an_unknown_form_is_a_usage_error(machine, capsys):
@@ -768,10 +785,18 @@ def test_a_path_the_locale_mangled_is_written_as_its_real_text():
     mangled_py = NOT_ASCII_PY.encode("utf-8").decode("ascii", "surrogateescape")
     mangled_script = NOT_ASCII_SCRIPT.encode("utf-8").decode("ascii", "surrogateescape")
     assert mangled_py != NOT_ASCII_PY
-    doc = org_managed.document(mangled_py, mangled_script)
-    command = doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert NOT_ASCII_PY in command and NOT_ASCII_SCRIPT in command
-    json.dumps(doc).encode("utf-8")                    # no stand-in character is left to refuse
+    if os.name == "nt":
+        # No locale makes this string on Windows: paths come from the system as UTF-16, and
+        # os.fsencode there keeps a stand-in character as itself (surrogatepass), so the bytes are
+        # not the path's UTF-8. `_whole` is left alone there: a real Windows file name can hold a
+        # lone surrogate, and reading it as bytes of UTF-8 would name another file. It is returned
+        # as it came (first Windows run of this test, 28 Dec 2026).
+        assert org_managed._whole(mangled_py) == mangled_py
+    else:
+        doc = org_managed.document(mangled_py, mangled_script)
+        command = doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        assert NOT_ASCII_PY in command and NOT_ASCII_SCRIPT in command
+        json.dumps(doc).encode("utf-8")                # no stand-in character is left to refuse
     assert org_managed._whole("/usr/bin/python3") == "/usr/bin/python3"
     not_utf8 = b"/opt/\xff/python".decode("ascii", "surrogateescape")
     assert org_managed._whole(not_utf8) == not_utf8    # returned as it came, never a traceback

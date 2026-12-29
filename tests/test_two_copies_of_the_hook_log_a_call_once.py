@@ -12,9 +12,20 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 from test_hook_verdict_matrix import _denied, _event, _run, machine  # noqa: F401 - fixture
 
 ALLOWED, HELD = "srv", "fresh"
+
+
+@pytest.fixture(autouse=True)
+def _every_account_can_run_it(monkeypatch):
+    """Where this checkout and its Python live says nothing about these tests. On Windows an
+    install inside a user's profile is refused (28 Dec 2026), as one under a closed home is on a
+    Mac; the every-account question is replaced here, as in the other managed-files tests."""
+    from mcpgawk import org_managed
+    monkeypatch.setattr(org_managed, "every_account_problem", lambda *_a: None)
 
 
 def _call(server: str, call_id: str | None, session: str = "s-1") -> dict:

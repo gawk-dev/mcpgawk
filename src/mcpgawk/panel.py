@@ -6490,8 +6490,11 @@ def run_scan(only: str | None = None, launch: bool = False) -> dict[str, Any]:
         # created it, while that commit claimed the scan "completes in seconds". It was never run
         # through the button. With no stdin, consent takes its non-interactive default-deny path:
         # remote servers refresh, local ones are not launched, seconds not minutes.
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=120)
+        # UTF-8 because the child writes it whatever the locale is (console.utf8_streams). Read in
+        # the locale's encoding, a cp1252 or Latin-1 machine garbled the result or raised here, on
+        # the background thread, and the page never showed how the scan ended.
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=120)
     except subprocess.TimeoutExpired:
         return {"ok": False, "message": (f"scan of {only} timed out (120s) — it may be waiting on a "
                                          "browser sign-in or not responding; run `mcpgawk scan "
@@ -7292,7 +7295,7 @@ def run_gateway_start() -> dict[str, Any]:
         time.sleep(0.1)
     if proc.poll() is not None:
         try:
-            lines = [ln.strip() for ln in Path(log.name).read_text(errors="replace").splitlines()
+            lines = [ln.strip() for ln in Path(log.name).read_text(encoding="utf-8", errors="replace").splitlines()
                      if ln.strip()]
         except OSError:
             lines = []
@@ -7355,7 +7358,7 @@ def run_monitor_start(include_local: bool = False) -> dict[str, Any]:
         time.sleep(0.1)
     if proc.poll() is not None:
         try:
-            lines = [ln.strip() for ln in Path(log.name).read_text(errors="replace").splitlines()
+            lines = [ln.strip() for ln in Path(log.name).read_text(encoding="utf-8", errors="replace").splitlines()
                      if ln.strip()]
         except OSError:
             lines = []

@@ -175,7 +175,7 @@ def run_captured(argv: list[str], timeout: float | None = None) -> tuple[int, st
     cli_js = resolve_cli_js()
     try:
         proc = subprocess.run([node, str(cli_js), *argv], env={**os.environ}, timeout=timeout,
-                              capture_output=True, text=True, errors="replace")
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
         return proc.returncode, ((proc.stdout or "") + (proc.stderr or ""))
     except subprocess.TimeoutExpired as exc:
         partial = ""

@@ -180,6 +180,15 @@ def _no_real_approval_anchor(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(al, "ANCHOR_DIRS", {plat: d for plat in al.ANCHOR_DIRS})
     monkeypatch.setattr(guard_hook, "_ANCHOR_FALLBACK",
                         {plat: str(d / al.ANCHOR_FILE) for plat in guard_hook._ANCHOR_FALLBACK})
+    # Windows keeps the organisation anchor folder in win_trust (ProgramData\mcpgawk unless this
+    # module setting moves it), in the package's copy and in the guard hook's. Left alone, a test on
+    # Windows read the machine's REAL folder, and one that stood in a trusted anchor made the
+    # machine "managed", so MCPGAWK_HISTORY and its kin were ignored and the test's files went to
+    # the real home (measured 29 Dec 2026, on the first release-check run).
+    from mcpgawk import win_trust
+    for copy in (win_trust, guard_hook._load_sibling("win_trust")):
+        if copy is not None:
+            monkeypatch.setattr(copy, "ANCHOR_DIR", d)
 
 
 @pytest.fixture(autouse=True)

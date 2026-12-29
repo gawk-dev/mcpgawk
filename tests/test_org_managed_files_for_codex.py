@@ -44,6 +44,7 @@ def machine(tmp_path, monkeypatch):
     (home / ".claude").mkdir(parents=True)
     (home / ".codex").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))        # what Path.home() reads on Windows
     monkeypatch.setattr(guard, "CLAUDE_USER_SETTINGS", home / ".claude" / "settings.json")
     fake = {k: dataclasses.replace(a, config=tmp_path / "agents" / k / a.config.name)
             for k, a in agents.ADAPTERS.items()}

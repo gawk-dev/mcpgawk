@@ -74,6 +74,13 @@ def _placed(agent: str) -> tuple[str | None, str | None, str | None]:
     # Every account, not only this one (2026-12-10): the file is machine-wide.
     from . import org_managed
     if m is not None and (why := org_managed.every_account_problem(m.group(1), m.group(2))):
+        from . import hook_access
+        if hook_access.by_place(why):
+            # Approved 29 Dec 2026 (the founder's "yes"). Windows: a rule about where the
+            # file is, so nothing here is said as measured.
+            return where, cmds[0], ("another account on this machine normally cannot run the hook "
+                                    f"it names: {why}. {hook_access.BY_PLACE} In an account that "
+                                    "cannot open it, every MCP call is blocked")
         return where, cmds[0], ("another account on this machine cannot run the hook it names: "
                                 f"{why}. In that account every MCP call is blocked")
     return where, cmds[0], None
@@ -109,7 +116,7 @@ def _run(command: str, stdin: str, timeout: float) -> tuple[int | None, str, str
     """(exit code or None when it did not answer in time, stdout, stderr). Its own process group,
     so a hook that hangs is ended with everything it started."""
     proc = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                             start_new_session=(os.name != "nt"))
     try:
         out, err = proc.communicate(stdin, timeout=timeout)
