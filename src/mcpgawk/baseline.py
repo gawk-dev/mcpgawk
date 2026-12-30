@@ -304,7 +304,9 @@ def publish(key: str, *, pin: str, tools: dict[str, str], approved_at: str,
             record.pop("annotations", None)
         history.keep_original(entry, record, "approve")
         entry["approved"] = record
+        skill_marks, held = entry.get(history.REVIEW_SKILLS_KEY), entry.get(history.REVIEW_KEY)
         history.clear_review(entry)           # the held change is answered by this approval
+        history.keep_skill_marks(entry, skill_marks, previous, held)   # but no skill was shown
         entry["approved_via"] = "approve"     # gated by require_human_approval above
         entry["approved_evidence"] = evidence
         # Signed on a locked machine over what is STORED (the reader recomputes from the same).

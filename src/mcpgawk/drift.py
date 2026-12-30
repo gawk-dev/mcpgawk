@@ -55,6 +55,10 @@ SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
 SKILLS_BASIS = 1
 
 
+#: A delivered skill's URI, and each of its files', is stored to this length.
+SKILL_URI_KEPT = 500
+
+
 def _skill_records(snap: ServerSnapshot) -> dict[str, dict[str, Any]]:
     """The skills a server DELIVERS (`skills/list`), keyed by the skill's URI. THE ONE RULE: wrap
     and scan both hand the wire entries to this function, so they cannot disagree about a hash.
@@ -78,10 +82,10 @@ def _skill_records(snap: ServerSnapshot) -> dict[str, dict[str, Any]]:
             for r in res:
                 if isinstance(r, dict) and isinstance(r.get("uri"), str):
                     size = r.get("size")
-                    files[r["uri"][:500]] = {
+                    files[r["uri"][:SKILL_URI_KEPT]] = {
                         "digest": str(r.get("digest") or "")[:200],
                         "size": size if isinstance(size, int) and not isinstance(size, bool) else None}
-        uri, n = entry["uri"][:500], 1
+        uri, n = entry["uri"][:SKILL_URI_KEPT], 1
         while (uri if n == 1 else f"{uri}#{n}") in out:      # a repeated URI keeps its own key
             n += 1
         out[uri if n == 1 else f"{uri}#{n}"] = {
@@ -1228,6 +1232,19 @@ def _compare_skills(prev: dict[str, Any], curr: dict[str, Any]) -> tuple[dict[st
     return {"added": added, "removed": removed, "changed": changed}, unknown
 
 
+def uri_text(uri: object, limit: int = 160) -> str:
+    """A server's skill name or URI as it may stand in a sentence an agent or a person reads: letters,
+    digits and URI punctuation only, cut. A URI is the server's text; with spaces or line breaks left
+    in, it can carry an instruction of its own into the refusal."""
+    text = "".join(c if c.isalnum() or c in "_-.~:/@%+=&#" else "?" for c in str(uri))
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _held_words(word: object) -> str:
+    head, sep, uri = str(word).partition(": ")
+    return f"{head}: {uri_text(uri)}" if sep and head.startswith("file ") else str(word)
+
+
 def skills_held(approved: dict[str, Any], last: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """For the guard: the delivered skills in the LAST SIGHTING that are not the ones approved.
     `{skill uri: {"name", "why": [words], "files": [file uris]}}`, from `_compare_skills` (the one
@@ -1251,7 +1268,7 @@ def skills_held(approved: dict[str, Any], last: dict[str, Any]) -> dict[str, dic
         for rec in (skill, was.get(uri) if isinstance(was.get(uri), dict) else {}):
             if isinstance(rec.get("files"), dict):
                 files.update(str(f) for f in rec["files"])
-        out[uri] = {"name": str(skill.get("name") or ""), "why": [str(w) for w in why][:8],
+        out[uri] = {"name": str(skill.get("name") or ""), "why": [_held_words(w) for w in why][:8],
                     "files": sorted(files)[:600]}
     return out
 

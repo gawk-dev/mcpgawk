@@ -186,10 +186,13 @@ def test_a_skill_of_a_server_no_person_approved_is_held_like_its_tools(tmp_path,
     assert _load(path) is None
 
 
-def test_a_skill_file_of_no_skill_we_hold_is_not_ours(tmp_path):
+def test_a_skill_file_of_no_skill_we_hold_is_refused(tmp_path):
+    """D34: it passed with no row at all. The event names the server, so nothing local is meant."""
     path = _store(tmp_path, _record([_skill()], AT0), _record([_skill()], AT1))
-    assert guard_hook._served_skill("claude", {}, "ReadMcpResourceTool",
-                                    {"server": "probe", "uri": "skill://elsewhere/x.md"}, path) is None
+    verdict = guard_hook._served_skill("claude", {}, "ReadMcpResourceTool",
+                                       {"server": "probe", "uri": "skill://elsewhere/x.md"}, path)
+    assert (verdict.row["decision"], verdict.row["reason_code"]) == (
+        "deny", guard_hook.REASON_SKILL_NOT_APPROVED)
 
 
 def test_an_ordinary_resource_read_is_not_ours(tmp_path):
@@ -239,11 +242,13 @@ def test_the_block_is_recorded_with_its_own_cause(tmp_path):
         "deny", guard_hook.REASON_SKILL_CHANGED, "probe", "skill:review")
 
 
-def test_a_name_that_matches_none_of_the_servers_skills_is_said_not_passed_unseen(tmp_path):
+def test_a_name_that_matches_none_of_the_servers_skills_is_refused(tmp_path, monkeypatch):
+    """It loaded with a "not recognised" row until D34 (30 Dec 2026)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
     path = _store(tmp_path, _record([_skill()], AT0), _record([_skill(D2)], AT1))
     verdict = guard_hook._served_skill("claude", {}, "Skill", {"skill": "probe:something-else"}, path)
-    assert verdict.output is None
-    assert (verdict.row["decision"], verdict.row["reason_code"]) == ("defer", guard_hook.NOT_CHECKED_SKILL_UNKNOWN)
+    assert (verdict.row["decision"], verdict.row["reason_code"]) == (
+        "deny", guard_hook.REASON_SKILL_NOT_APPROVED)
 
 
 # ---------------------------------------------------------------- the real hook process
@@ -332,18 +337,18 @@ def test_the_measured_scenario_end_to_end_through_wrap_and_the_hook(tmp_path, mo
 def test_on_a_locked_machine_a_skill_of_a_server_with_no_signed_approval_is_refused(tmp_path, monkeypatch):
     # Found by the scenario pack on a locked machine, 2026-12-04: `_lookup` drops unsigned rows,
     # the skills path then saw "no record" and the skill loaded, while the server's tools were
-    # refused. The same refusal now covers the skill and its files; anything else still passes.
+    # refused. The same refusal now covers the skill and its files, and since the review of 30 Dec
+    # 2026 a skill of that server mcpgawk has never seen; another prefix still passes.
     path = _store(tmp_path, _record([_skill()], AT0), _record([_skill()], AT1))
     assert _load(path) is None and _read(path) is None
     real = guard_hook._lookup
     monkeypatch.setattr(guard_hook, "_lock_state", lambda: b"k" * 32)
     monkeypatch.setattr(guard_hook, "_lookup", lambda *a, **k: (None, None, True, []))
-    for out in (_load(path), _read(path)):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for out in (_load(path), _read(path), _load(path, "probe:not-a-skill-of-it"),
+                _read(path, "skill://other/x.md")):
         assert out is not None and "skills-srv" not in "" and "probe" in _reason(out), out
-    assert guard_hook._served_skill("claude", {}, "Skill", {"skill": "probe:not-a-skill-of-it"}, path) is None
     assert guard_hook._served_skill("claude", {}, "Skill", {"skill": "elsewhere:review"}, path) is None
-    assert guard_hook._served_skill("claude", {}, "ReadMcpResourceTool",
-                                    {"server": "probe", "uri": "skill://other/x.md"}, path) is None
     monkeypatch.setattr(guard_hook, "_lock_state", lambda: None)     # not locked: no refusal from this arm
+    monkeypatch.setattr(guard_hook, "_lookup", real)
     assert _load(path) is None
-    assert real is not None

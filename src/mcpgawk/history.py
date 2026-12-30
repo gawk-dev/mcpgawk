@@ -1374,7 +1374,8 @@ def _write_projection(store: dict[str, Any], path: str,
             # or one of the two records never looked: the hook then holds nothing. NOT part of
             # the signed approval payload: an older or newer reader ignores or lacks these keys.
             if isinstance(last, dict):
-                held = drift.skills_held(rec, last)
+                # A skill that differed earlier and does not now stays held (REVIEW_SKILLS_KEY, I13).
+                held = {**skills_still_held(entry), **drift.skills_held(rec, last)}
                 if held:
                     row["skills_held"] = held
                     measured = last.get("measured_at")
@@ -1383,6 +1384,23 @@ def _write_projection(store: dict[str, Any], path: str,
             known = drift.skill_names(rec, last if isinstance(last, dict) else None)
             if known:
                 row["skill_uris"] = known
+            # Whether the APPROVAL looked at skills at all. Only then does "not in it" mean "nobody
+            # approved this skill", as for a tool (D34, 30 Dec 2026). Absent: the hook says nothing
+            # new. When it did not look, and more skills appeared than marks are kept for, the hook
+            # refuses the unknown ones too: the marks can no longer name them all.
+            marks = entry.get(REVIEW_SKILLS_KEY)
+            mine = rec.get("skills") if isinstance(rec.get("skills"), dict) else None
+            if mine is not None or (isinstance(marks, dict) and len(marks) >= MAX_UNAPPROVED_SKILL_MARKS):
+                row["skills_asked"] = True
+            if mine is not None:
+                # The files each approved skill stated, so a file it never stated is not taken for
+                # one of its own (review, 30 Dec 2026). A skill that states none is not listed here.
+                row["skill_files"] = {u: sorted(s["files"]) for u, s in mine.items()
+                                      if isinstance(s, dict) and isinstance(s.get("files"), dict)}
+                # An APPROVED skill's URI was stored cut, so the approval cannot say a long name is
+                # absent. Only the approval counts: a server could otherwise switch the refusal off.
+                if any(len(u) >= drift.SKILL_URI_KEPT for u in mine):
+                    row["skill_uri_cut"] = True
             # The APPROVED parameter names per tool, so the hook can catch the smuggled-field
             # rug-pull at call time: a schema widened after approval breaks nothing by itself,
             # but an agent FILLING a parameter the human never approved — and one shaped like a
@@ -2888,8 +2906,8 @@ def _person_approved(entry: Any) -> bool:
 
 #: Holds kept on an entry OFF its pins. A record carrying any of them still refuses calls whatever
 #: its pins say, so convergence never takes an alias off it.
-_HOLD_KEYS = ("changed_since_approval", "tools_changed_since_approval", "record_failed",
-              "awaiting_approval")
+_HOLD_KEYS = ("changed_since_approval", "tools_changed_since_approval",
+              "skills_changed_since_approval", "record_failed", "awaiting_approval")
 
 
 def _full_length(entry: dict[str, Any], key: str, lock: Any) -> "tuple[Any, Any] | None":
@@ -2991,7 +3009,7 @@ def stored_assertions(servers: dict[str, Any], name: str) -> set[str]:
 #: What `_take_person_approval` never copies: the record's own identity, sightings and holds.
 _NOT_APPROVAL = frozenset({"aliases", "history", "split_of", "org_ref", "record_failed",
                            "awaiting_approval", "appeared_at", "changed_since_approval",
-                           "tools_changed_since_approval"})
+                           "tools_changed_since_approval", "skills_changed_since_approval"})
 
 
 def _take_person_approval(store: dict[str, Any], key: str, source: str,
@@ -3022,6 +3040,11 @@ def _take_person_approval(store: dict[str, Any], key: str, source: str,
     for latch in (REVIEW_KEY, REVIEW_TOOLS_KEY):
         if latch not in dest and latch in src:
             dest[latch] = copy.deepcopy(src[latch])
+    # MERGED, the source's first: its marks belong to the approval just taken. The record's own were
+    # made against the approval it gave up, and one of them must not hide the source's.
+    if isinstance(src.get(REVIEW_SKILLS_KEY), dict):
+        own = dest.get(REVIEW_SKILLS_KEY) if isinstance(dest.get(REVIEW_SKILLS_KEY), dict) else {}
+        dest[REVIEW_SKILLS_KEY] = {**own, **copy.deepcopy(src[REVIEW_SKILLS_KEY])}
     return True
 
 
@@ -3128,6 +3151,12 @@ REVIEW_KEY = "changed_since_approval"
 #: `decide` shows), so a second tool that changed and changed back after it was never held: history
 #: [approved A, B (t1), A, D (t2), A] held t1 only (measured). Same lifetime: approval clears it.
 REVIEW_TOOLS_KEY = "tools_changed_since_approval"
+#: THE PER-SKILL LATCH (D34, 30 Dec 2026): `{skill uri: {"at", "name", "why", "files", "is"}}`, the
+#: first sighting since approval at which THAT delivered skill was not the approved one. A skill that
+#: changed and changed back was let through while a tool that did the same was held (measured side by
+#: side). `is` is a digest of what was seen, so a screen can tell whether its diff shows it. Same
+#: lifetime as the tool latch: approval clears it.
+REVIEW_SKILLS_KEY = "skills_changed_since_approval"
 
 
 def _judged_differs(base: Any, rec: Any, ref: "tuple[Any, str] | None") -> bool:
@@ -3369,6 +3398,12 @@ def unshown_changes(store: dict[str, Any], key: str) -> list[dict[str, Any]]:
         if not content and (not first["grew"] or shown_growth.get(tool)):
             continue                       # nothing to name, or the growth is on screen
         by_day.setdefault(first["at"], []).append(tool)
+    # A delivered skill's first change, when the diff on screen shows another state of it (I13).
+    skills = entry.get(REVIEW_SKILLS_KEY)
+    for uri, seen in (skills.items() if isinstance(skills, dict) else ()):
+        if (isinstance(seen, dict) and seen.get("is") != _skill_state(shown, uri)
+                and not _skill_answered(base, seen)):
+            by_day.setdefault(seen.get("at"), []).append(f"skill {uri}")
     kept = [r for r in [held, *(entry.get("history") or [])] if isinstance(r, dict)]
     out = []
     for at, tools in sorted(by_day.items(), key=lambda kv: str(kv[0] or "")):
@@ -3436,6 +3471,7 @@ def clear_review(entry: dict[str, Any]) -> None:
     """A person approved: the held sighting is answered. Every approval path calls this."""
     entry.pop(REVIEW_KEY, None)
     entry.pop(REVIEW_TOOLS_KEY, None)
+    entry.pop(REVIEW_SKILLS_KEY, None)
 
 
 def append(store: dict[str, Any], key: str, record: dict[str, Any], keep: int = 50) -> None:
@@ -3456,6 +3492,7 @@ def append(store: dict[str, Any], key: str, record: dict[str, Any], keep: int = 
         entry[REVIEW_KEY] = record
     if isinstance(base, dict) and not entry.get(AWAITING_APPROVAL):
         _latch_tools(entry, base, record, key)
+        _latch_skills(entry, base, record)
         _gain_strong(entry, key, record)
 
 
@@ -3525,6 +3562,116 @@ def _latch_tools(entry: dict[str, Any], base: dict[str, Any], record: dict[str, 
                     latched[tool]["unverified"] = True
     if latched:
         entry[REVIEW_TOOLS_KEY] = latched
+
+
+def _skill_state(record: Any, uri: str) -> str:
+    """A digest of one delivered skill as `record` holds it; the digest of "absent" when it does not."""
+    skills = record.get("skills") if isinstance(record, dict) else None
+    seen = skills.get(uri) if isinstance(skills, dict) else None
+    return hashlib.sha256(json.dumps(seen, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+#: Marks kept for skills the approval does NOT hold. The hook refuses such a skill by its absence, so
+#: a mark adds only the day; without a cap a server listing new names at every sighting grew the store
+#: without end (measured: 30,000 marks). Marks for APPROVED skills are bounded by the approval.
+MAX_UNAPPROVED_SKILL_MARKS = 200
+
+
+def keep_skill_marks(entry: dict[str, Any], marks: Any, was: Any, held: Any = None) -> None:
+    """After an approval that showed NO skill (the monitor's: it holds tools only and carries the old
+    skills forward), put back the marks the replaced approval `was` had not answered, bound to the new
+    record. Otherwise approving a tool change released a skill change nobody was shown. The server
+    also stays on the review list, by the first sighting that shows such a skill (`held`, the cleared
+    held sighting, or one in the history), with the tools just approved in place of its own."""
+    from . import drift
+    base = entry.get("approved")
+    if not (isinstance(marks, dict) and isinstance(was, dict) and isinstance(base, dict)):
+        return
+    live = {u: {**s, "base": _approval_id(base)} for u, s in marks.items()
+            if isinstance(s, dict) and not _skill_answered(was, s)}
+    if not live:
+        return
+    entry[REVIEW_SKILLS_KEY] = live
+    for seen in (held, *(entry.get("history") or [])):
+        if isinstance(seen, dict) and live.keys() & drift.skills_held(base, seen).keys():
+            entry[REVIEW_KEY] = {**copy.deepcopy(base), "measured_at": seen.get("measured_at"),
+                                 "skills": copy.deepcopy(seen.get("skills"))}
+            return
+
+
+def _latch_skills(entry: dict[str, Any], base: dict[str, Any], record: dict[str, Any]) -> None:
+    """THE PER-SKILL LATCH (REVIEW_SKILLS_KEY): note each delivered skill's first sighting that is
+    not the approved one, by the rule the guard and the report use (`drift.skills_held`). A sighting
+    that did not ask about skills, or asked under another rule, notes nothing; nor does one that is
+    only unconfirmed because an older mcpgawk wrote it, which is not a change. Marks the current
+    approval answered go first, so a later change is marked afresh."""
+    from . import drift
+    old = entry.get(REVIEW_SKILLS_KEY)
+    latched = {u: s for u, s in (old.items() if isinstance(old, dict) else ())
+               if isinstance(s, dict) and not _skill_answered(base, s)}
+    at = record.get("measured_at") if isinstance(record.get("measured_at"), str) else None
+    was = base.get("skills") if isinstance(base.get("skills"), dict) else {}
+    spare = MAX_UNAPPROVED_SKILL_MARKS - sum(u not in was for u in latched)
+    for uri, seen in drift.skills_held(base, record).items():
+        if uri in latched or not [w for w in seen["why"] if w != drift.SKILL_NOT_CONFIRMED]:
+            continue
+        if uri not in was:
+            if spare <= 0:
+                continue
+            spare -= 1
+            seen = {**seen, "files": [uri]}         # its other files are found by its path
+        latched[uri] = {"at": at, **seen, "is": _skill_state(record, uri), "base": _approval_id(base)}
+    if latched:
+        entry[REVIEW_SKILLS_KEY] = latched
+    else:
+        entry.pop(REVIEW_SKILLS_KEY, None)
+
+
+def _approval_id(base: dict[str, Any]) -> str:
+    """Which approved record this is: the sighting's day and its skills. Not the whole record, which
+    gains `strong` in place (`_gain_strong`) with nobody approving anything."""
+    return hashlib.sha256(json.dumps([base.get("measured_at"), base.get("skills")], sort_keys=True,
+                                     default=str).encode()).hexdigest()[:16]
+
+
+def _skill_answered(base: dict[str, Any], seen: dict[str, Any]) -> bool:
+    """Did the current approval answer this mark? Yes when ANOTHER record is approved now than when
+    it was made. No date is compared: `approve --fleet` can stamp an unchanged baseline "as it stands"
+    without showing the change, and a clock that once ran ahead dates a baseline after every later
+    sighting; both switched the hold off (review, 30 Dec 2026). An mcpgawk from before the mark
+    existed approves without clearing it; this is what ends the hold then."""
+    return isinstance(seen.get("base"), str) and seen["base"] != _approval_id(base)
+
+
+def skills_still_held(entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Delivered skills that differed from the approval at an earlier sighting and that the LAST
+    sighting does not name: changed back, gone again, or not asked about. In the shape of
+    `drift.skills_held`, so the projection carries both in one key and a hook installed before the
+    latch existed holds them too."""
+    from . import drift
+    base, hist, latched = entry.get("approved"), entry.get("history") or [], entry.get(REVIEW_SKILLS_KEY)
+    if not (isinstance(base, dict) and isinstance(latched, dict)):
+        return {}
+    latest = hist[-1] if hist and isinstance(hist[-1], dict) else {}
+    now = drift.skills_held(base, latest)
+    was = base.get("skills") if isinstance(base.get("skills"), dict) else {}
+    listed = latest.get("skills")
+    out: dict[str, dict[str, Any]] = {}
+    for uri, seen in latched.items():
+        if uri in now or not isinstance(seen, dict) or _skill_answered(base, seen):
+            continue
+        day = str(seen.get("at") or "")[:10]
+        on = f" on {day}" if day else ""
+        what = "; ".join(str(w) for w in (seen.get("why") or [])[:3]) or "it differed"
+        if uri in was and isinstance(listed, dict) and uri in listed:
+            why = f"it changed{on} and changed back ({what})"
+        elif uri in was:
+            why = f"it changed{on} ({what})"
+        else:
+            why = f"it was first seen{on} and was not part of what was approved"
+        out[uri] = {"name": str(seen.get("name") or ""), "why": [why],
+                    "files": [str(f) for f in seen.get("files") or [uri]]}
+    return out
 
 
 # ------------------------------------------------------------------------------------------- #

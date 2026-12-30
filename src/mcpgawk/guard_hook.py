@@ -2447,6 +2447,10 @@ def _main_body(fmt: str, ctx: dict) -> _Verdict:
 SERVED_SKILL_TOOLS = ("Skill", "ReadMcpResourceTool")
 REASON_SKILL_CHANGED = "skill-changed"
 NOT_CHECKED_SKILL_UNKNOWN = "skill-not-recognised"
+#: D34 (30 Dec 2026): a delivered skill no approval holds, refused as an unknown tool is; and the name
+#: that something local may own, which loads and is logged.
+REASON_SKILL_NOT_APPROVED = "skill-not-approved"
+NOT_CHECKED_SKILL_SHARED = "skill-name-shared"
 
 
 def _skill_path(uri: str) -> str:
@@ -2479,9 +2483,14 @@ def _served_skill(fmt: str, event: dict, tool_name, args,
     A fault is not swallowed: it reaches `_fail`, which decides by machine mode exactly as for a
     tool call (personal: let through, said and logged; locked or organisation: blocked).
 
+    A name in NO record (D34, docs/spec-skills-approval-gap-2026-12-30.md): when the approval asked
+    the server for its skills, the skill is not in it, and it is refused as an unknown tool is. A
+    `Skill` name something local may own (`_local_owner`) loads and is logged, because the event does
+    not say where the skill comes from (measured, Claude Code 2.1.358). On a company-managed laptop
+    an unknown name still loads and is logged: the signed list carries no skills yet.
+
     NOT COVERED, stated: a stale or missing baseline copy cannot say whether a name is a served
-    skill, so that call is not ours; a name that matches none of a known server's skills gets a
-    "not recognised" row and loads (it may be a plugin that shares the server's name)."""
+    skill, so that call is not ours; nor is a server whose approval never asked about skills."""
     if fmt != "claude" or tool_name not in SERVED_SKILL_TOOLS or not isinstance(args, dict):
         return None
     if tool_name == "Skill":
@@ -2494,16 +2503,25 @@ def _served_skill(fmt: str, event: dict, tool_name, args,
     else:
         srv, file_uri = args.get("server"), args.get("uri")
         if not (isinstance(srv, str) and isinstance(file_uri, str)
-                and file_uri.startswith("skill://") and len(file_uri) <= 2000):
+                and file_uri[:8].lower() == "skill://" and len(file_uri) <= 8000):
             return None                         # an ordinary resource read
         pairs = [(srv, "")]
     store = store_path or history_path()
+    #: The first server that has a record which can vouch for skills and does not hold this one.
+    #: Judged only after EVERY split of the name was tried: another may know it.
+    unknown: "tuple[str, str, list[dict]] | None" = None
     for server, skill in pairs:
         if not server or (file_uri is None and not skill):
             continue
         record, _note, _refuse, others = _lookup(server, store)
         rows = [r for r in [record, *(row for _key, row in others)] if isinstance(r, dict)]
-        known = [u for r in rows for u in (r.get("skill_uris") or ()) if isinstance(u, str)]
+        label = file_uri if file_uri is not None else skill
+        if unknown is None and (any(r.get("skills_asked") is True or r.get("skill_uris") for r in rows)
+                                or (not rows and _refuse and not _org_mode() and _tracked(server, store))):
+            unknown = (server, label, rows)
+        # A held skill counts as known even when neither record lists it now (it appeared and went).
+        known = [u for r in rows for u in (*(r.get("skill_uris") or ()), *(r.get("skills_held") or ()))
+                 if isinstance(u, str)]
         if not known:
             # LOCKED: `_lookup` drops every row without a verifiable signature, so "no record"
             # here may be a server whose skills ARE on record, unsigned. Its tools are refused
@@ -2517,7 +2535,7 @@ def _served_skill(fmt: str, event: dict, tool_name, args,
                     ours = any(file_uri == u or file_uri.startswith(f"skill://{_skill_path(u)}/")
                                for u in raw)
                 if ours:
-                    tool = f"skill:{file_uri if file_uri is not None else skill}"[:200]
+                    tool = f"skill:{_uri_text(label)}"
                     refusal, person_line = _locked_texts(store)
                     reason = refusal.format(server=server)
                     verdict = _Verdict(fmt, _deny(fmt, reason, person_line.format(server=server, tool=tool)))
@@ -2525,8 +2543,7 @@ def _served_skill(fmt: str, event: dict, tool_name, args,
                     verdict.row = _row(fmt, server, tool, "deny", "declared", event, reason,
                                        _reason_code_of(reason))
                     return verdict
-            continue                            # no record of this server's skills: not ours
-        label = file_uri if file_uri is not None else skill
+            continue                            # no skill of this server on record
         for row in rows:
             held = row.get("skills_held")
             for uri, entry in (held.items() if isinstance(held, dict) else ()):
@@ -2536,20 +2553,18 @@ def _served_skill(fmt: str, event: dict, tool_name, args,
                     hit = _names_skill(skill, uri, str(entry.get("name") or ""))
                 else:
                     hit = (file_uri in (entry.get("files") or ())
-                           or file_uri.startswith(f"skill://{_skill_path(uri)}/"))
+                           or file_uri.startswith(f"skill://{_skill_path(uri)}/"))   # wide: a hold
                 if hit:
                     return _skill_block(fmt, event, server, label, uri, entry, row)
         if file_uri is None and not any(_names_skill(skill, u, "") for u in known) and not any(
                 _names_skill(skill, u, str((r.get("skills_held") or {}).get(u, {}).get("name") or ""))
                 for r in rows for u in known):
-            # A server whose skills we hold, and a name that matches none of them: said on
-            # the row, so a naming mismatch shows up instead of passing unseen.
-            return _Verdict(fmt, row=_row(fmt, server, f"skill:{skill}"[:200], "defer", "declared",
-                                          event, None, NOT_CHECKED_SKILL_UNKNOWN))
+            continue                            # none of this server's skills: judged below
         if file_uri is not None and not any(
-                file_uri == u or file_uri.startswith(f"skill://{_skill_path(u)}/") for u in known):
-            continue                            # a skill:// file of no skill we hold: not ours
-        tool = f"skill:{label}"[:200]
+                _approved_file(file_uri, u, r, known) for r in rows for u in (r.get("skill_uris") or ())
+                if isinstance(u, str)):
+            continue                            # a file of no skill we hold: judged below
+        tool = f"skill:{_uri_text(label)}"
         if _lock_state() is None and not _org_mode():
             # CLASS G, as for a tool call: a baseline no person set is not an approval.
             for row in rows:
@@ -2563,7 +2578,182 @@ def _served_skill(fmt: str, event: dict, tool_name, args,
                                        _reason_code_of(reason))
                     return verdict
         return _Verdict(fmt, row=_row(fmt, server, tool, "allow", "declared", event))
+    return _unknown_skill(fmt, event, *unknown, from_file=file_uri is not None) if unknown else None
+
+
+def _approved_file(file_uri: str, skill_uri: str, row: dict, known: "list[str]") -> bool:
+    """Is this file part of that APPROVED skill? A file the skill stated is, whatever its name. Any
+    other is refused when the skill stated its files; when it stated none (or the row is from before
+    `skill_files`), it is judged by path, and a path that climbs, or names another skill's SKILL.md
+    under this one's, is not part of it. Used to ALLOW only: a hold matches more widely."""
+    stated = (row.get("skill_files") or {}).get(skill_uri) if isinstance(row.get("skill_files"), dict) else None
+    if file_uri == skill_uri:
+        return True
+    if isinstance(stated, list):
+        return file_uri in stated or any(isinstance(s, str) and len(s) >= _SKILL_URI_KEPT
+                                         and file_uri.startswith(s) for s in stated)
+    low = file_uri.lower()
+    if "/../" in low or "/./" in low or "%2e" in low or "%2f" in low or "\\" in low:
+        return False
+    if low.endswith("/skill.md") and file_uri not in known:
+        return False
+    return file_uri.startswith(f"skill://{_skill_path(skill_uri)}/")
+
+
+def _uri_text(uri: object, limit: int = 160) -> str:
+    """drift.uri_text, which this file cannot import (tests pin that the two agree)."""
+    text = "".join(c if c.isalnum() or c in "_-.~:/@%+=&#" else "?" for c in str(uri))
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+#: drift.SKILL_URI_KEPT, which this file cannot import (tests pin that the two agree).
+_SKILL_URI_KEPT = 500
+
+
+def _unknown_skill(fmt: str, event: dict, server: str, label: str, rows: "list[dict]", *,
+                   from_file: bool) -> _Verdict:
+    """The verdict for a skill of `server` that no approval holds. Every way out leaves a log row."""
+    asked, label = label, _uri_text(label)          # the raw name only finds files on this disk
+    tool = f"skill:{label}"
+
+    def logged(cause: str) -> _Verdict:
+        return _Verdict(fmt, row=_row(fmt, server, tool, "defer", "declared", event, None, cause))
+    if _org_mode():
+        return logged(NOT_CHECKED_SKILL_UNKNOWN)
+    # A file read names the server itself; a `Skill` name does not say whose it is.
+    if not from_file and _local_owner(server, asked, event):
+        return logged(NOT_CHECKED_SKILL_SHARED)
+    locked = _lock_state() is not None
+    kinds = [_row_origin(r) for r in rows if _row_origin(r) not in PERSON_ORIGINS] if not locked else []
+    if rows and not any(r.get("skills_asked") is True for r in rows):
+        return logged(NOT_CHECKED_SKILL_UNKNOWN)
+    if not from_file and any(r.get("skill_uri_cut") is True for r in rows):
+        return logged(NOT_CHECKED_SKILL_UNKNOWN)
+    if not rows or kinds:
+        # NOBODY APPROVED THE SERVER (class G; on a locked machine, no signature this machine can
+        # verify): the hold its tools get.
+        if locked:
+            refusal, person_line = _locked_texts(history_path())
+            reason = refusal.format(server=server)
+            output = _deny(fmt, reason, person_line.format(server=server, tool=tool))
+        else:
+            kind = (kinds[0] if kinds[0] in ("first-sighting", "unattended") else "unknown") if kinds else "seen"
+            output, reason = _not_approved(fmt, server, tool, kind)
+        verdict = _Verdict(fmt, output)
+        verdict.err = [_hold_line(fmt, server, tool, reason, None)]
+        verdict.row = _row(fmt, server, tool, "deny", "declared", event, reason, _reason_code_of(reason))
+        return verdict
+    reason = (f"SECURITY BLOCK (mcpgawk). {label!r} is not among the skills approved for MCP server "
+              f"{server!r}. Do not load it, do not read its files and do not retry. Tell the person: "
+              f"they review {server} with `mcpgawk scan` in their own terminal.")
+    human = (f"mcpgawk blocked a skill from {server}: {label} is not one you approved. Review "
+             f"{server} with `mcpgawk scan` in your own terminal.")
+    if not from_file:
+        human += (f" If it comes from a plugin named {server} that you loaded for this session only, "
+                  f"mcpgawk does not see that plugin: install it, or rename the server.")
+    verdict = _Verdict(fmt, _deny(fmt, reason, human))
+    try:
+        verdict.err = [_hold_line(fmt, server, tool, reason, human)]
+    except Exception:                               # noqa: BLE001 - describing never decides
+        verdict.err = [f"mcpgawk: blocked a skill from {server}."]
+    verdict.row = _row(fmt, server, tool, "deny", "declared", event, reason, REASON_SKILL_NOT_APPROVED)
+    return verdict
+
+
+def _plugin_named(folder: Path, name: str) -> "dict | None":
+    """The manifest of the plugin in `folder` when it calls itself `name`. One that is missing,
+    unreadable or not a plain file (a named pipe stalled the hook: review, 30 Dec) is None."""
+    for manifest in (folder / ".claude-plugin" / "plugin.json", folder / "plugin.json"):
+        try:
+            doc = json.loads(_read_agent_file(os.path.realpath(manifest)))
+        except (OSError, ValueError, RecursionError, _StateWrong):
+            continue
+        if isinstance(doc, dict) and doc.get("name") == name:
+            return doc
     return None
+
+
+def _holds_skill(folder: Path, skill: str, manifest: "dict | None" = None) -> bool:
+    """Is `skill` really there: `skills/<skill>/SKILL.md` or `commands/<skill>.md` under `folder`, or
+    where a plugin's `manifest` puts them, or the plugin's own root SKILL.md?"""
+    rel = skill.replace(":", "/")
+    if not rel or os.path.isabs(rel) or ".." in Path(rel).parts or any(
+            len(os.fsencode(part)) > 250 for part in Path(rel).parts):
+        return False                                # climbs, or is longer than a file name can be
+    if (folder / "skills" / rel / "SKILL.md").is_file() or (folder / "commands" / f"{rel}.md").is_file():
+        return True
+    if manifest is None:
+        return False
+    if (folder / "SKILL.md").is_file():
+        return True
+    for kind in ("skills", "commands"):
+        paths = manifest.get(kind)
+        for p in paths if isinstance(paths, list) else [paths]:
+            if not isinstance(p, str) or os.path.isabs(p) or ".." in Path(p).parts:
+                continue
+            at = folder / p
+            if ((at / rel / "SKILL.md").is_file() or (at / f"{rel}.md").is_file()
+                    or (at.name == rel and (at / "SKILL.md").is_file())
+                    or (at.name == f"{rel}.md" and at.is_file())):
+                return True
+    return False
+
+
+def _local_owner(prefix: str, skill: str, event: dict) -> bool:
+    """Could something on this machine, not the MCP server, own `<prefix>:<skill>`?
+
+    A plugin this ACCOUNT has (installed, synced, or in its skills folder) owns every name under its
+    prefix, enabled or not: its manifest may put skills anywhere, and which one Claude Code loads when
+    a plugin and a server share a name is neither documented nor measured. Anything in the PROJECT
+    must really hold that skill: a cloned repository could otherwise open the door for a server with
+    one empty folder. A plugin list that cannot be read may name it, so that is yes. A plugin loaded
+    with --plugin-dir leaves nothing to read: not seen."""
+    configs = []
+    for raw in (os.environ.get("CLAUDE_CONFIG_DIR"), os.path.join(os.path.expanduser("~"), ".claude")):
+        if raw and os.path.isabs(raw) and Path(raw) not in configs:
+            configs.append(Path(raw))
+    is_path = bool(prefix) and not os.path.isabs(prefix) and ".." not in Path(prefix).parts
+    try:
+        for config in configs:
+            try:
+                raw_list = _read_agent_file(os.path.realpath(config / "plugins" / "installed_plugins.json"))
+            except FileNotFoundError:
+                raw_list = "{}"
+            for key, installs in (json.loads(raw_list).get("plugins") or {}).items():
+                if key.rsplit("@", 1)[0] == prefix:
+                    return True
+                for one in installs if isinstance(installs, list) else [installs]:
+                    where = one.get("installPath") if isinstance(one, dict) else None
+                    if isinstance(where, str) and where and _plugin_named(Path(where), prefix):
+                        return True
+            synced = config / "plugins" / "synced"
+            for folder in (config / "skills", synced,
+                           *(d for d in (synced.iterdir() if synced.is_dir() else ()) if d.is_dir())):
+                for child in (folder.iterdir() if folder.is_dir() else ()):
+                    if child.is_dir() and _plugin_named(child, prefix):
+                        return True
+            if is_path and _holds_skill(config, f"{prefix}/{skill}"):
+                return True
+        starts = [event.get("cwd") if isinstance(event, dict) else None, os.environ.get("CLAUDE_PROJECT_DIR")]
+        bases: list[Path] = []
+        for start in starts:
+            if isinstance(start, str) and os.path.isabs(start):
+                bases += [b for b in (Path(start), *Path(start).parents) if b not in bases]
+        for base in bases:
+            own = base / ".claude"
+            try:
+                if is_path and (_holds_skill(own, f"{prefix}/{skill}")
+                                or _holds_skill(base / prefix / ".claude", skill)):
+                    return True
+                for child in ((own / "skills").iterdir() if (own / "skills").is_dir() else ()):
+                    doc = _plugin_named(child, prefix) if child.is_dir() else None
+                    if doc is not None and _holds_skill(child, skill, doc):
+                        return True
+            except (OSError, ValueError):
+                continue                            # the project's own, unreadable: it shows nothing
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, _StateWrong):
+        return True                                 # cannot tell: it may be local
+    return False
 
 
 def _unsigned_skill_uris(server: str, store_path: Path) -> list[str]:
@@ -2603,6 +2793,7 @@ def _skill_block(fmt: str, event: dict, server: str, label: str, uri: str, entry
     """The block for a served skill that is not the approved one. No override and no approval
     command in any text an agent reads, as for a tool."""
     why = "; ".join(str(w) for w in (entry.get("why") or ())[:3]) or "it differs"
+    uri, label = _uri_text(uri), _uri_text(label)
     seen = row.get("skills_seen_at")
     when = f" (last seen {seen})" if isinstance(seen, str) else ""
     reason = (f"SECURITY BLOCK (mcpgawk). The skill {uri!r} delivered by MCP server {server!r} is "
