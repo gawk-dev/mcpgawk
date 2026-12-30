@@ -44,8 +44,8 @@ def seeded(tmp_path, monkeypatch):
 
 
 def _block(html: str, tool: str) -> str:
-    """The expanded row for one tool in the 'Needs your attention' table."""
-    start = html.index("Needs your attention")
+    """The expanded row for one tool in the 'Blocked calls' table."""
+    start = html.index("Blocked calls, with the full reason")
     end = html.index("The full record")
     section = html[start:end]
     i = section.index(f"notes.{tool}")

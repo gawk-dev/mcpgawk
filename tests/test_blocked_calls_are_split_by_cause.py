@@ -149,7 +149,7 @@ def activity(request, tmp_path, monkeypatch):
         page = panel.render(panel.collect(), token="T")
         sentence = re.search(r"(\d+ blocked.*?)</span>", page[page.index("<h1>Activity</h1>"):], re.S)
         assert sentence, "the Activity count sentence did not render"
-        table = page[page.index("Needs your attention"):page.index("The full record")]
+        table = page[page.index("Blocked calls, with the full reason"):page.index("The full record")]
         return re.sub(r"\s+", " ", sentence.group(1)), table
 
     return _render

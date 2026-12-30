@@ -125,15 +125,20 @@ def breakdown(counts: object) -> str:
 
 def server_lines(by_server: object, top: int | None = None) -> list[str]:
     """One line per server, largest first: "N to <server>: <cause>", or with each cause counted
-    when one server's calls have more than one."""
-    out = []
+    when one server's calls have more than one. Cut at `top`, the last line says how many calls the
+    servers left out hold, so the lines add up to the count beside them (walk 30 Dec 2026, P3)."""
+    out, sizes = [], []
     for server, counts in (by_server.items() if isinstance(by_server, dict) else []):
         n = total(counts)
         if not n:
             continue
         said = words(next(iter(counts))) if len(counts) == 1 else breakdown(counts)
         out.append(f"{n:,} to {server}: {said}")
-    return out if top is None else out[:top]
+        sizes.append(n)
+    if top is None or len(out) <= top:
+        return out
+    left = len(out) - top
+    return [*out[:top], f"{sum(sizes[top:]):,} to {left} other server{'' if left == 1 else 's'}"]
 
 
 def since(rows: Iterable[Any], first: str) -> list:

@@ -111,7 +111,7 @@ def _sentence(page: str) -> str:
 
 def _meaning(page: str, tool: str) -> str:
     """The 'What it means' line under one blocked call, as markup."""
-    section = page[page.index("Needs your attention"):page.index("The full record")]
+    section = page[page.index("Blocked calls, with the full reason"):page.index("The full record")]
     i = section.index(f"notes.{tool}")
     row = section[i:section.index("</tr>", i)]
     m = re.search(r'<div class="whymeans">(.*?)</div>', row, re.S)
@@ -169,7 +169,7 @@ def test_a_server_not_approved_is_said_in_the_hooks_words_with_the_reason_it_rec
 
 
 def test_a_row_that_kept_no_text_never_shows_a_denial_worked_out_now(page):
-    section = page[page.index("Needs your attention"):page.index("The full record")]
+    section = page[page.index("Blocked calls, with the full reason"):page.index("The full record")]
     i = section.index("notes.silent")
     row = section[i:section.index("</tr>", i)]
     assert "SECURITY BLOCK" not in row and "would say now" not in row, row
@@ -179,7 +179,7 @@ def test_a_row_that_kept_no_text_never_shows_a_denial_worked_out_now(page):
 def test_a_command_in_what_it_means_is_code_never_backticks(page):
     got = _meaning(page, "edit_note")
     assert "<code>mcpgawk decide</code>" in got, got
-    section = page[page.index("Needs your attention"):page.index("The full record")]
+    section = page[page.index("Blocked calls, with the full reason"):page.index("The full record")]
     for m in re.findall(r'<div class="whymeans">(.*?)</div>', section, re.S):
         assert "`" not in m, m
 

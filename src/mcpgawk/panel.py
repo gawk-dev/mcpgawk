@@ -1372,7 +1372,42 @@ def regime_sentence(f: dict[str, Any]) -> str:
     return out
 
 
-def _blocked_call_detail(a: dict) -> str:
+def approved_since(store: dict[str, Any], server: str, when: object) -> str:
+    """What the person has done about `server` SINCE a call to it was blocked, or "". The block log
+    asked for an approval that had already been given (walk 30 Dec 2026, P4). Only an approval the
+    guard accepts here counts: a name-only one in force, or a baseline a person approved
+    (history.baseline_origin, which reads the signature on a locked machine)."""
+    from datetime import datetime
+
+    from . import history as _h
+
+    def _at(stamp: object) -> "datetime | None":
+        try:
+            t = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return t if t.tzinfo else None              # no zone: the order cannot be known
+
+    blocked = _at(when)
+    if blocked is None or not server:
+        return ""
+    try:
+        row = _h.name_only_in_force(store)[0].get(server)
+        at = _at(row.get("approved_at")) if isinstance(row, dict) else None
+        if at and at > blocked:
+            return (f"You allowed {server} by name on {_local_stamp(at.isoformat())}. "
+                    f"Its tools are not checked.")
+        key = _h.resolve(store, server)
+        if key and _h.baseline_origin(store, key) == "approve":
+            at = _at(((store.get("servers") or {}).get(key) or {}).get("approved_at"))
+            if at and at > blocked:
+                return f"You approved {server} on {_local_stamp(at.isoformat())}."
+    except Exception:                               # noqa: BLE001 - say nothing rather than guess
+        return ""
+    return ""
+
+
+def _blocked_call_detail(a: dict, since: str = "") -> str:
     """One blocked call, said three ways (panel ideas 1 and 6): the call as a sentence, what the
     agent was told, and what it means for the person.
 
@@ -1406,7 +1441,9 @@ def _blocked_call_detail(a: dict) -> str:
     # A command in the line renders as code, never as literal backticks (W17, N2).
     means = (f'<div class="wlbl">What it means</div>'
              f'<div class="whymeans">{_code_ticks(meaning)}</div>' if meaning else "")
-    return f'<div class="wby">{byline}</div>{said}{means}'
+    after = (f'<div class="wlbl">Since then</div><div class="whymeans">{_esc(since)}</div>'
+             if since else "")
+    return f'<div class="wby">{byline}</div>{said}{means}{after}'
 
 
 #: A blocked call whose row kept no text. PROPOSED WORDS (was "What the guard would say now", over
@@ -5108,14 +5145,22 @@ def _render_stored(d: dict[str, Any], token: str = "", action: dict | None = Non
         _every_act, _fleet_names, _first_day,
         sum(int(x.get("blocked") or 0) for x in _calls_series) if _calls_series else None)
 
+    _since_memo: dict[tuple[str, str], str] = {}
+
+    def _since(server: str, when: object) -> str:
+        k = (server, str(when))
+        if k not in _since_memo:
+            _since_memo[k] = approved_since(_dict_at(d, "store", {}), server, when)
+        return _since_memo[k]
+
     def _act_row(a: dict, expand_why: bool = False) -> str:
         deny = a.get("decision") == "deny"
         why = a.get("why") or ""
         if deny:
             # Every blocked call says what it means, a row that kept no text included (N2).
-            why_cell = (_blocked_call_detail(a) if expand_why else
-                        f'<details><summary class="whysum">show</summary>'
-                        f'{_blocked_call_detail(a)}</details>')
+            detail = _blocked_call_detail(a, _since(str(a.get("server") or ""), a.get("when")))
+            why_cell = (detail if expand_why else
+                        f'<details><summary class="whysum">show</summary>{detail}</details>')
         else:
             why_cell = _esc(why or "—")
         reps = a.get("repeats") or 0
@@ -6228,9 +6273,9 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
       <div class="chead"><h1>Decisions</h1>
         <div class="tools"><span class="count">mcpgawk decide</span></div></div>
       <div class="filters"><span class="count" style="margin-left:0"><b>{len(pending)}</b> waiting on you</span></div>
-      <div class="note">Approving moves trust, so it is gated: the button below carries this
-      session's token (in your terminal), which an agent that opened this page cannot supply. Review
-      the change in Servers first — approval here is the same act as <code>mcpgawk decide</code>.</div>
+      <div class="note">Approving moves trust, so it asks for the approval code. The code is shown
+      only in the terminal where <code>mcpgawk panel</code> was started, never on a page. Review the
+      change in Servers first — approval here is the same act as <code>mcpgawk decide</code>.</div>
       {f'<div class="note">{_esc(_hold.STANDING_LINE)}'
        + (f' {_esc(_hold.SOME_HOOKED_WORDS)}.' if _cover != _hold.COVER_ALL else '')
        + '</div>' if pending and _cover != _hold.COVER_NONE else ''}
@@ -6289,7 +6334,7 @@ padding:10px 12px;border-radius:10px;overflow-x:auto;white-space:pre}}
       <div class="filters"><span class="count" style="margin-left:0">{_activity_headline(act_summary)}
         · {_esc(blocked_sentence(_blocked))}</span> <span class="count">{_esc(_span)}</span></div>
       {_calls_chart(_calls_series)}
-      <h2>Needs your attention — blocked calls, with the full reason</h2>
+      <h2>Blocked calls, with the full reason</h2>
       <div class="tscroll" tabindex="0" role="region" aria-label="table, scrolls horizontally"><table><thead><tr><th>when</th><th>agent</th><th>server.tool</th><th>decision</th>
       <th>basis</th><th>what happened</th></tr></thead><tbody>{acts_notable}</tbody></table></div>
       <h2>{_esc(_record_head)}</h2>
@@ -6574,8 +6619,10 @@ def panel_urls(port: int, token: str) -> tuple[str, str]:
 def _build_identity() -> tuple[str, str]:
     from datetime import datetime
     try:
-        code_at = datetime.fromtimestamp(Path(__file__).stat().st_mtime).strftime("%d %b %H:%M")
-    except OSError:                                 # noqa: BLE001 - identity must never break the page
+        # The newest module, not this file: the guard changed on 30 Dec 2026 and the page said 29 Dec.
+        newest = max(f.stat().st_mtime for f in Path(__file__).parent.glob("*.py"))
+        code_at = datetime.fromtimestamp(newest).strftime("%d %b %H:%M")
+    except (OSError, ValueError):                   # noqa: BLE001 - identity must never break the page
         code_at = "?"
     # With its date: a panel left running reads "started 16:06:15" on another day (W12).
     return code_at, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -11085,6 +11132,13 @@ def call_outcome_words(obs: dict | None) -> str:
     return "Of those: " + ", ".join(f"{c:,} {w}" for c, w in said) + "." + why
 
 
+def _shlex_quote(name: object) -> str:
+    """A server name as one shell word, for a command the person copies."""
+    import shlex
+    word = shlex.quote(str(name))
+    return f"-- {word}" if str(name).startswith("-") else word
+
+
 def render_next(d: dict[str, Any], token: str = "", action: dict | None = None,
                 fresh_action: bool = False, skip: str = "") -> str:
     """The one-decision screen, as it is SHOWN (X6): no path secret in a stored key leaves here.
@@ -11136,7 +11190,12 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
     #: The eyebrow counts the same queue the header does. It said "1 OF 14" over a header reading
     #: "12 need you" — the same screen, two numbers, one fleet. A terminal item, once reached in
     #: the tail, counts within the terminals.
-    _eyebrow_n = _live_n or _term_n or len(items)
+    #: "Not now" moves the position, not the total: it read "1 OF 7", then "1 OF 6" (walk 30 Dec
+    #: 2026, P6). The items put off are counted within the same kind (live, or terminal).
+    _on_term = bool(items and items[0].get("terminal"))
+    _off = sum(1 for i in next_queue(d)
+               if next_token(i) in skipped and bool(i.get("terminal")) == _on_term)
+    _eyebrow = f"{_off + 1} OF {_off + ((_term_n if _on_term else _live_n) or len(items))}"
     if last_seen:
         facts.append(f"last change {_ago(last_seen)}")
     if skipped:
@@ -11312,7 +11371,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
             _brow = {_hold.HELD: "HELD", _hold.PARTLY: "CHANGED",
                      _hold.PASSING: "CHANGED, STILL PASSING", _hold.NO_HOOK: "CHANGED, NO GUARD HOOK"
                      }.get(_state, "WAITING FOR YOUR SIGN-OFF")
-            eyebrow = (f'1 OF {_eyebrow_n} · TRUST DECISION · {_brow}'
+            eyebrow = (f'{_eyebrow} · TRUST DECISION · {_brow}'
                        + (f' · {n_dec} DECISIONS IN THE QUEUE' if n_dec > 1 else ''))
         elif it["kind"] == "signin":
             head = f'{_esc(it["name"])} cannot be measured until you sign in.'
@@ -11424,11 +11483,11 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                 note = ('Sign in asks the server for its link and opens it here; you come back to '
                         'this item to say the browser said yes. "Not available to me" records that '
                         'this one is not yours to reach — reversible, and it stays listed.')
-            eyebrow = (f'1 OF {_eyebrow_n} · SIGN-IN · BLOCKED BY {_esc(_vl["vendor"].upper())}, NOT BY YOU'
+            eyebrow = (f'{_eyebrow} · SIGN-IN · BLOCKED BY {_esc(_vl["vendor"].upper())}, NOT BY YOU'
                        if _vl else
-                       f'1 OF {_eyebrow_n} · SIGN-IN · SET ASIDE BY YOU'
+                       f'{_eyebrow} · SIGN-IN · SET ASIDE BY YOU'
                        if _sst.get("state") == "set_aside" else
-                       f'1 OF {_eyebrow_n} · SIGN-IN · ONLY YOU CAN')
+                       f'{_eyebrow} · SIGN-IN · ONLY YOU CAN')
         elif it["kind"] == "finding":
             is_cfg = it["class"] == "config"
             what = it["tool"] if it["tool"] and it["tool"] != "—" else ""
@@ -11519,7 +11578,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                      'place. Not now sets it aside for this page only.') if is_cfg else
                     ('Mute records your judgement on this finding id in the trust store; the '
                      'finding keeps rendering as "muted by you" and counts in mcpgawk status.'))
-            eyebrow = f'1 OF {_eyebrow_n} · FINDING TO REVIEW · {_esc(it["severity"].upper() or "?")}'
+            eyebrow = f'{_eyebrow} · FINDING TO REVIEW · {_esc(it["severity"].upper() or "?")}'
         elif it["kind"] == "appeared":
             head = f'{_esc(it["name"])} appeared since your fleet approval.'
             sub = (f'It is in an agent config that was approved on {_esc(it["since"])} without it '
@@ -11546,7 +11605,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                 note = ('A scan records what it declares and keeps that sighting without making it '
                         'a baseline. Then review it and approve it here, or: mcpgawk approve '
                         f'{_esc(it["name"])}')
-            eyebrow = f'1 OF {_eyebrow_n} · TRUST DECISION · APPEARED'
+            eyebrow = f'{_eyebrow} · TRUST DECISION · APPEARED'
         elif it["kind"] == "unmeasured":
             head = f'{_esc(it["name"])} has never been measured.'
             who = ", ".join(it.get("clients") or [])
@@ -11562,9 +11621,13 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                    + (f' Reachable from {_esc(who)}.' if who else ''))
             evidence = ('<h2>What a scan does</h2><div class="ev"><div class="lbl">'
                         + ('Launches it once on this machine' if it["transport"] == "local" else 'Connects to it')
-                        + ', records the tools it declares, and approves that surface as its baseline.'
-                        '</div><div class="was">From then on a scan reports what CHANGED — the one '
-                        'thing looking at the server today can never tell you.</div></div>')
+                        # A FIRST SCAN APPROVES NOTHING (walk 30 Dec 2026, P1): history records it as
+                        # a first sighting, and the guard blocks that until a person approves it.
+                        + ', and records the tools it declares as its first baseline.'
+                        '</div><div class="was">Later scans report what changed since then. '
+                        'A scan does not approve the server. To approve it afterwards, run '
+                        f'<code>mcpgawk approve {_esc(_shlex_quote(it["name"]))}</code> in your own '
+                        'terminal.</div></div>')
             started = _started(f"scan · {it['key']}", "Scan")
             acts = (started or _form("scan", it["key"], "Scan it",
                                      extra='<input type="hidden" name="launch" value="1">')
@@ -11572,7 +11635,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
             note = ('A local server runs its own code when scanned — the same as your agent '
                     'running it. Scan runs in the background; this screen refreshes while it runs '
                     'and the item leaves the queue once the baseline is recorded.')
-            eyebrow = f'1 OF {_eyebrow_n} · NEVER MEASURED · {_esc(it["transport"].upper())}'
+            eyebrow = f'{_eyebrow} · NEVER MEASURED · {_esc(it["transport"].upper())}'
         elif it["kind"] == "unverified":
             # "could not be verified" is true of an error; a run that finished 78 of 80 checks
             # DID verify most of the server (browserstack, 2026-09-05) — say what happened.
@@ -11590,7 +11653,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
             started = _started(f"verify · {it['key']}", "Verify")
             acts = (started or _form("verify", it["key"], "Re-run verify")) + f'<a class="btn" href="{_skip_url(it)}">Not now</a>'
             note = 'Verify runs this one server in the sandbox, in the background, and archives its evidence.'
-            eyebrow = f'1 OF {_eyebrow_n} · COULD NOT VERIFY' + (f' · LAST TRY {_esc(run_time_words(d, [*record_names(d, it["name"], _key_for_name(d, it["name"])), str(_key_for_name(d, it["name"]) or "")], it["at"]))}' if it["at"] else '')
+            eyebrow = f'{_eyebrow} · COULD NOT VERIFY' + (f' · LAST TRY {_esc(run_time_words(d, [*record_names(d, it["name"], _key_for_name(d, it["name"])), str(_key_for_name(d, it["name"]) or "")], it["at"]))}' if it["at"] else '')
         elif it["kind"] == "unwatched":
             n_ap = it["approved"]
             words = it.get("words") or "at a baseline"
@@ -11613,7 +11676,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                     + f'<a class="btn" href="{_skip_url(it)}">Not now</a>')
             note = ('Local servers are not polled by default — polling one spawns it every interval '
                     'with the credentials in its config. "incl. local" is that consent.')
-            eyebrow = f'1 OF {_eyebrow_n} · UNWATCHED'
+            eyebrow = f'{_eyebrow} · UNWATCHED'
         elif it["kind"] == "observed":
             # The one gap no other surface could show. Deliberately NOT offered a Scan button:
             # nothing on this machine declares how to launch it, so a Scan button would be a
@@ -11642,7 +11705,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
             note = ('There is no button here on purpose: nothing on this machine can launch this '
                     'server, so mcpgawk will not offer an action it cannot complete. The item is '
                     'the honest answer — these calls are not covered.')
-            eyebrow = f'1 OF {_eyebrow_n} · CALLED, NEVER MEASURED'
+            eyebrow = f'{_eyebrow} · CALLED, NEVER MEASURED'
         else:  # unhooked
             n_s = it["servers"]
             head = f'{_esc(it["name"])} reaches {n_s} server{"s" if n_s != 1 else ""} with no check.'
@@ -11660,7 +11723,7 @@ def _render_next_stored(d: dict[str, Any], token: str = "", action: dict | None 
                 acts = (f'<a class="btn primary" href="/?{q_t}tab=n7">See the gateway</a>'
                         f'<a class="btn" href="{_skip_url(it)}">Not now</a>')
                 note = 'Scan and discovery still cover its servers; the calls themselves are unchecked.'
-            eyebrow = f'1 OF {_eyebrow_n} · UNHOOKED AGENT'
+            eyebrow = f'{_eyebrow} · UNHOOKED AGENT'
         _kind_words = {"decision": "changed since its baseline", "signin": "needs your sign-in",
                        "finding": "has a finding to review", "unmeasured": "has never been measured",
                        "unverified": "could not be verified", "unwatched": "monitoring is off",
@@ -12193,7 +12256,7 @@ def serve(port: int = 7718, open_browser: bool = True, log=print) -> int:
                     _k = (form.get("key") or [""])[0]
                     _msg = (("That code does not match. " if supplied else "")
                             + f"{then} needs the approval code from the terminal where you ran "
-                              "`mcpgawk panel`. An agent cannot see it there.")
+                              "`mcpgawk panel`.")
                     if _ACTION.get("running"):
                         _ACTION.update(notice=_msg)
                         self.send_response(303)

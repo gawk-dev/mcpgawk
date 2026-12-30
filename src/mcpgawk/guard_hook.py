@@ -1007,6 +1007,20 @@ LOCKED_HUMAN_NO_KEY = ("mcpgawk blocked {server}.{tool} — this machine is lock
                        "has no approval key, so nothing can be approved from this account.")
 
 
+#: The same block for a server whose tools mcpgawk has NEVER SEEN, for the PERSON only (FOUNDER
+#: 30 Dec 2026 approved the words). LOCKED_HUMAN's "review it, then approve it" cannot be followed
+#: when no config file declares the server: no scan finds it. "No record" would be untrue of a name
+#: allowed before a re-lock. It names approval commands, so it goes only where NOT_APPROVED_PERSON
+#: goes (`_deny`, `person`). The flag comes before the name: a name that opens with "-" is passed
+#: after "--" (`_shell_arg`).
+LOCKED_UNSEEN_PERSON = (
+    "mcpgawk blocked {server}.{tool}: this machine is locked, and mcpgawk has never seen {server}'s "
+    "tools. Run `mcpgawk scan` in your own terminal. If the scan finds {server}, review it, then run "
+    "`mcpgawk approve {arg}`. If it does not, no config file mcpgawk reads lists {server}. You can "
+    "still allow it by name with `mcpgawk approve --name-only {arg}`, but mcpgawk then checks none "
+    "of its calls for drift.")
+
+
 def _no_key_here(store_path) -> bool:
     """True ONLY when this account's approval key file is known not to exist: one stat of the
     path beside the store (approval_lock.key_path's own rule, without its package import, which
@@ -1914,6 +1928,7 @@ def _decide(event: dict, store_path: Path | None, fmt: str, *,
     # chose by locking (FOUNDER 2026-11-06 "1 yes"), independent of `guard install --strict`.
     # BEFORE the core load: on a locked machine an unloadable core must not turn into a defer.
     if strict_refuse and _lock_state() is not None:
+        person = None
         cause = _unreadable_cause(note)
         if cause:
             reason = LOCKED_UNREADABLE.format(server=server, cause=cause)
@@ -1922,8 +1937,12 @@ def _decide(event: dict, store_path: Path | None, fmt: str, *,
             refusal, person_line = _locked_texts(store)
             reason = refusal.format(server=server)
             human = person_line.format(server=server, tool=tool)
+            # Only where the command it names can work: this account holds the key, and the CLI
+            # takes --name-only only for a server with no record (cli._approve_name_only).
+            if person_line == LOCKED_HUMAN and not _tracked(server, store):
+                person = LOCKED_UNSEEN_PERSON.format(server=server, tool=tool, arg=_shell_arg(server))
         # The stderr note travels too (it was dropped here): it is the operator's diagnostic.
-        return _deny(fmt, reason, human), note, "declared", True, reason, None
+        return _deny(fmt, reason, human, person=person), note, "declared", True, reason, None
 
     # STRICT + STALE (review G4): see STRICT_STALE. Before the core load, like the locked refusal:
     # the reason is the projection, not anything the core decides.

@@ -128,7 +128,9 @@ def test_declined_at_the_relock_every_listing_agrees_with_the_hook(machine, monk
 
     denied, _note, hook_out = _hook(machine)
     assert denied, hook_out                                    # the hook blocks it
-    assert "--name-only" not in str(hook_out)                  # and names no command to an agent
+    # and names no command to an agent: the person's own field may (systemMessage; the agent does
+    # not read it), the agent's may not.
+    assert "--name-only" not in str(hook_out["hookSpecificOutput"])
 
     _rc, listing, _ = _run(monkeypatch, capsys, ["approve", "--list"])
     assert LIST_NOT_IN_FORCE in listing, listing
